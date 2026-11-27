@@ -138,6 +138,31 @@ TEST_F(LatchTest, WaitForTimesOut) {
   EXPECT_GE(ELAPSED, std::chrono::milliseconds(40));
 }
 
+/** @test A timeout too long to add to the clock waits for the countdown instead of giving up at
+ * once: the largest nanosecond and hour counts, and three centuries. */
+TEST_F(LatchTest, WaitForWithATimeoutBeyondTheClockWaitsForTheCountdown) {
+  struct Shared : CrewState {
+    Latch latch{1};
+    std::atomic<int> triggered{0};
+    std::atomic<int> returned{0};
+  };
+  const auto AWAIT = [](auto timeout) {
+    return [timeout](Shared& shared) {
+      shared.triggered.fetch_add(shared.latch.waitFor(timeout) ? 1 : 0);
+      shared.returned.fetch_add(1);
+    };
+  };
+  Crew<Shared> crew;
+  crew.start(AWAIT(std::chrono::nanoseconds::max()));
+  crew.start(AWAIT(std::chrono::hours::max()));
+  crew.start(AWAIT(std::chrono::hours(24 * 365 * 300)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(crew->returned.load(), 0) << "a timed wait gave up with its timeout far off";
+  crew->latch.countDown();
+  ASSERT_TRUE(crew.finish());
+  EXPECT_EQ(crew->triggered.load(), 3);
+}
+
 /** @test waitFor succeeds when triggered during wait */
 TEST_F(LatchTest, WaitForSucceedsOnTrigger) {
   Latch latch(1);

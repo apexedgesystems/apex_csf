@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -127,6 +128,31 @@ TEST_F(SemaphoreTest, TryAcquireForTimesOut) {
   EXPECT_FALSE(RESULT);
   EXPECT_GE(ELAPSED, std::chrono::milliseconds(40)); // Allow some tolerance
   EXPECT_EQ(sem.count(), 0U);
+}
+
+/** @test A timeout too long to add to the clock waits for the permit instead of giving up at
+ * once: the largest nanosecond and hour counts, and three centuries. */
+TEST_F(SemaphoreTest, TryAcquireForWithATimeoutBeyondTheClockWaitsForThePermit) {
+  struct Shared : CrewState {
+    Semaphore sem{0};
+    std::atomic<int> acquired{0};
+    std::atomic<int> returned{0};
+  };
+  const auto TAKE = [](auto timeout) {
+    return [timeout](Shared& shared) {
+      shared.acquired.fetch_add(shared.sem.tryAcquireFor(timeout) ? 1 : 0);
+      shared.returned.fetch_add(1);
+    };
+  };
+  Crew<Shared> crew;
+  crew.start(TAKE(std::chrono::nanoseconds::max()));
+  crew.start(TAKE(std::chrono::hours::max()));
+  crew.start(TAKE(std::chrono::hours(24 * 365 * 300)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(crew->returned.load(), 0) << "a timed acquire gave up with its timeout far off";
+  crew->sem.release(3);
+  ASSERT_TRUE(crew.finish());
+  EXPECT_EQ(crew->acquired.load(), 3);
 }
 
 /** @test tryAcquireFor succeeds when released during wait */

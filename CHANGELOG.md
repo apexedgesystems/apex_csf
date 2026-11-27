@@ -259,6 +259,9 @@ any such change is called out explicitly in its entry.
   leaves an invalid pool instead of ending the process or hanging.
 - `LockFreeQueue`, `SPSCQueue` and `RingBuffer` refuse a capacity whose
   storage cannot be sized instead of writing into a zero-byte allocation.
+- `Semaphore::tryAcquireFor()`, `Latch::waitFor()` and
+  `Barrier::arriveAndWaitFor()` wait when given a timeout too long to add
+  to the clock (a duration's largest value) instead of returning at once.
 
 ### Security
 

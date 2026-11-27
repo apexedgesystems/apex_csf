@@ -10,6 +10,7 @@
 
 #include "src/utilities/concurrency/inc/Barrier.hpp"
 #include "src/utilities/concurrency/inc/Cache.hpp"
+#include "src/utilities/concurrency/inc/Deadline.hpp"
 #include "src/utilities/concurrency/inc/Delegate.hpp"
 #include "src/utilities/concurrency/inc/Latch.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"

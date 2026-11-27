@@ -17,6 +17,8 @@
  *  - Worker thread coordination.
  */
 
+#include "src/utilities/concurrency/inc/Deadline.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,6 +37,14 @@ namespace concurrency {
  * A barrier synchronizes a fixed number of threads at a rendezvous point.
  * Once all expected threads arrive, they are all released and the barrier
  * resets for the next phase.
+ *
+ * Destruction: the barrier may be destroyed only once every arrival call on
+ * it has returned. The arrival that completes a phase wakes the others
+ * after it has let go of the mutex, so a participant that returns, or a
+ * thread that reads the new generation(), is not the last one inside the
+ * barrier: join the participants, or otherwise know they are all out,
+ * before the barrier goes. (A Latch is the primitive whose waiter may
+ * destroy it on return.)
  *
  * @note Thread-safe: All methods are safe to call from any thread.
  */
@@ -71,7 +81,8 @@ public:
    * A timed-out arrival is withdrawn: the phase no longer counts the caller,
    * so a later retry is one new arrival and the barrier stays usable.
    *
-   * @param timeout Maximum time to wait.
+   * @param timeout Maximum time to wait. One too long to add to the clock waits until the
+   *        clock's last instant (Deadline.hpp).
    * @return True if barrier was reached, false if timeout.
    * @note NOT RT-safe: May block up to timeout.
    */
@@ -132,7 +143,7 @@ bool Barrier::arriveAndWaitFor(const std::chrono::duration<Rep, Period>& timeout
   }
 
   // Wait for this generation to complete
-  const bool COMPLETED = cv_.wait_for(lk, timeout, [this, MY_GEN]() {
+  const bool COMPLETED = cv_.wait_until(lk, deadlineAfter(timeout), [this, MY_GEN]() {
     return generation_.load(std::memory_order_relaxed) != MY_GEN;
   });
   if (!COMPLETED) {

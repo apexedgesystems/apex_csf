@@ -16,6 +16,8 @@
  *  - Signal completion of parallel tasks.
  */
 
+#include "src/utilities/concurrency/inc/Deadline.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -88,7 +90,8 @@ public:
 
   /**
    * @brief Block until counter reaches zero or timeout.
-   * @param timeout Maximum time to wait.
+   * @param timeout Maximum time to wait. One too long to add to the clock waits until the
+   *        clock's last instant (Deadline.hpp).
    * @return True if latch triggered, false if timeout.
    * @note NOT RT-safe: May block up to timeout.
    */
@@ -123,8 +126,8 @@ bool Latch::waitFor(const std::chrono::duration<Rep, Period>& timeout) {
   // when the count is already zero, and a waiter cannot return and destroy
   // the latch while the final countDown() still holds the mutex to notify.
   std::unique_lock<std::mutex> lk(mutex_);
-  return cv_.wait_for(lk, timeout,
-                      [this]() { return count_.load(std::memory_order_relaxed) == 0; });
+  return cv_.wait_until(lk, deadlineAfter(timeout),
+                        [this]() { return count_.load(std::memory_order_relaxed) == 0; });
 }
 
 } // namespace concurrency

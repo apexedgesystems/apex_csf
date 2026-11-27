@@ -747,6 +747,17 @@ lowers the participant count from the next phase on, and `expected()`
 reports that next-phase count. A timed-out `arriveAndWaitFor()` withdraws
 its arrival, so the barrier stays usable and a retry is one new arrival.
 
+Destroy a barrier only once every arrival call on it has returned: the
+arrival that completes a phase wakes the others after it has released the
+mutex, so a participant that has returned, or a reader of `generation()`,
+is not the last thread inside it. Join the participants first. A `Latch`
+is the primitive whose waiter may destroy it on return.
+
+The timed waits of `Semaphore`, `Latch` and `Barrier` take their deadline
+from `deadlineAfter()` (`Deadline.hpp`): a timeout too long to add to the
+steady clock, a duration's largest value for instance, waits until the
+clock's last instant instead of overflowing into the past.
+
 #### RT-Safety
 
 | Method               | RT-Safe | Reason                |
@@ -770,6 +781,7 @@ pool or a queue does not include them directly.
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `PoolConfig` and `PoolBase`: worker start-up and joining, the in-flight tally, the error queue, queries |
 | `RingIndex.hpp`   | `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)      |
+| `Deadline.hpp`    | `deadlineAfter()`: the steady-clock instant a timed wait ends at, saturating where the timeout does not fit the clock              |
 | `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it               |
 
 `threadsRunning()` sums every worker's finished count and then every

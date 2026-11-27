@@ -98,6 +98,33 @@ TEST_F(BarrierTest, ArriveAndWaitForTimesOut) {
   EXPECT_FALSE(barrier.arriveAndWaitFor(std::chrono::milliseconds(10)));
 }
 
+/** @test A timeout too long to add to the clock waits for the last arrival instead of giving up
+ * at once: the largest nanosecond and hour counts, and three centuries. */
+TEST_F(BarrierTest, ArriveAndWaitForWithATimeoutBeyondTheClockWaitsForTheLastArrival) {
+  struct Shared : CrewState {
+    Barrier barrier{4};
+    std::atomic<int> passed{0};
+    std::atomic<int> returned{0};
+  };
+  const auto ARRIVE = [](auto timeout) {
+    return [timeout](Shared& shared) {
+      shared.passed.fetch_add(shared.barrier.arriveAndWaitFor(timeout) ? 1 : 0);
+      shared.returned.fetch_add(1);
+    };
+  };
+  Crew<Shared> crew;
+  crew.start(ARRIVE(std::chrono::nanoseconds::max()));
+  crew.start(ARRIVE(std::chrono::hours::max()));
+  crew.start(ARRIVE(std::chrono::hours(24 * 365 * 300)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(crew->returned.load(), 0) << "a timed arrival gave up with its timeout far off";
+  // The fourth arrival: with the three still counted it completes the phase.
+  EXPECT_TRUE(crew->barrier.arriveAndWaitFor(apex::concurrency::test::BOUND));
+  ASSERT_TRUE(crew.finish());
+  EXPECT_EQ(crew->passed.load(), 3);
+  EXPECT_EQ(crew->barrier.generation(), 1U);
+}
+
 /* ----------------------------- Concurrent Tests ----------------------------- */
 
 /** @test No arrival passes a barrier before the last one arrives, and every thread that passes

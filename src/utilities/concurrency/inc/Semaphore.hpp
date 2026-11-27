@@ -16,6 +16,8 @@
  *  - Task gating and synchronization.
  */
 
+#include "src/utilities/concurrency/inc/Deadline.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -78,7 +80,8 @@ public:
 
   /**
    * @brief Try to acquire with timeout.
-   * @param timeout Maximum time to wait.
+   * @param timeout Maximum time to wait. One too long to add to the clock waits until the
+   *        clock's last instant (Deadline.hpp).
    * @return True if acquired, false if timeout elapsed.
    * @note NOT RT-safe: May block up to timeout.
    */
@@ -126,7 +129,7 @@ bool Semaphore::tryAcquireFor(const std::chrono::duration<Rep, Period>& timeout)
   // Slow path: poll with bounded exponential backoff until the deadline.
   // atomic::wait has no timed overload, so a timed acquire polls rather than
   // parks.
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto deadline = deadlineAfter(timeout);
   std::chrono::nanoseconds backoff{500};
   const std::chrono::nanoseconds maxBackoff{std::chrono::microseconds(100)};
   while (std::chrono::steady_clock::now() < deadline) {

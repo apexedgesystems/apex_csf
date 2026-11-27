@@ -7,7 +7,7 @@
 include(apex/All)
 
 # ------------------------------------------------------------------------------
-# Sources (15 files, plus the thread-launch seam under support/)
+# Sources (16 files, plus the thread-launch seam under support/)
 # ------------------------------------------------------------------------------
 
 set(UNIT_TEST_SOURCES
@@ -24,6 +24,7 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Latch_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Barrier_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Delegate_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Deadline_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Cache_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ThreadConfig_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/support/ThreadStartFault.cpp"
