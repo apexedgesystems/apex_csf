@@ -6,8 +6,10 @@
  *  - LockFreeQueue push/pop (single-thread and MPMC contention)
  *  - SPSCQueue push/pop (single-thread and producer-consumer)
  *  - RingBuffer push/pop (single-thread, no atomics)
- *  - SpinLock lock/unlock (uncontended and contended, vs std::mutex)
- *  - Semaphore acquire/release (uncontended and contended)
+ *  - SpinLock lock/unlock (uncontended and contended, with std::mutex under the
+ *    same contention as the reference)
+ *  - Semaphore tryAcquire/release (uncontended, and contended with fewer
+ *    permits than threads)
  *  - Latch round of four threads and tryWait on a triggered latch
  *  - Barrier phase of four threads and generation query
  *  - ThreadPool / ThreadPoolLockFree enqueue cost with busy workers, time
@@ -19,7 +21,8 @@
  *
  * Every measuring case writes one CSV row. Per-operation times in the summary
  * lines come from the measured call rate. The contention cases run
- * `--threads N` threads, four when the flag is not given.
+ * `--threads N` threads, four when the flag is not given; their threads start
+ * before the measurement, and their figure is one thread's time per operation.
  *
  * Usage:
  *   ./Concurrency_PTEST --csv results.csv
@@ -91,6 +94,71 @@ template <class Ready> void spinUntil(Ready ready) {
   while (!ready()) {
     std::this_thread::yield();
   }
+}
+
+/* ----------------------------- Contended rounds ----------------------------- */
+
+/// What the crew of a contended case and its measuring thread share. Each word is written once
+/// a round, on a line of its own, so none of them rides on a line the operation contends for.
+struct ContendedRounds {
+  apex::concurrency::cache::AlignCl<std::atomic<std::uint64_t>> opened{0}; ///< Rounds opened.
+  apex::concurrency::cache::AlignCl<std::atomic<int>> reported{0};  ///< Threads done this round.
+  apex::concurrency::cache::AlignCl<std::atomic<bool>> stop{false}; ///< Ends the crew.
+};
+
+/**
+ * @brief Wall time of one thread's operation while `threads()` threads run it at once.
+ *
+ * The threads start before the measurement and stay until it is over. A round opens for all of
+ * them at once; each runs `cycles()` operations and reports in, and the round ends when the last
+ * has. A round therefore times the contended operations and no thread start or join. The threads
+ * and the measuring thread wait by offering their cores, so no wake is in the figure.
+ *
+ * The harness divides a round's time by `cycles()`: the result is the time one thread takes for
+ * one operation of its own while the others run theirs, and `threads()` operations complete in
+ * that time across the crew.
+ */
+template <class Op> ub::PerfResult measureContended(ub::PerfCase& perf, Op op, const char* label) {
+  const int THREADS = perf.threads();
+  const int CYCLES = perf.cycles();
+  ContendedRounds rounds;
+
+  std::vector<std::thread> crew;
+  crew.reserve(static_cast<std::size_t>(THREADS));
+  for (int t = 0; t < THREADS; ++t) {
+    crew.emplace_back([&rounds, &op, CYCLES] {
+      std::uint64_t seen = 0;
+      for (;;) {
+        spinUntil([&] {
+          return rounds.opened.value.load(std::memory_order_acquire) != seen ||
+                 rounds.stop.value.load(std::memory_order_acquire);
+        });
+        if (rounds.stop.value.load(std::memory_order_acquire)) {
+          return;
+        }
+        ++seen;
+        for (int i = 0; i < CYCLES; ++i) {
+          op();
+        }
+        rounds.reported.value.fetch_add(1, std::memory_order_release);
+      }
+    });
+  }
+
+  const auto ROUND = [&rounds, THREADS] {
+    rounds.reported.value.store(0, std::memory_order_release);
+    rounds.opened.value.fetch_add(1, std::memory_order_release);
+    spinUntil([&] { return rounds.reported.value.load(std::memory_order_acquire) == THREADS; });
+  };
+
+  ROUND(); // warmup
+  const ub::PerfResult RESULT = perf.measured(ROUND, label);
+
+  rounds.stop.value.store(true, std::memory_order_release);
+  for (std::thread& member : crew) {
+    member.join();
+  }
+  return RESULT;
 }
 
 /* ----------------------------- Pool drain ----------------------------- */
@@ -525,7 +593,8 @@ PERF_TEST(LockFreeQueue, MPMCContention) {
 
   LockFreeQueue<int> queue(4096);
 
-  auto result = perf.contentionRun(
+  const ub::PerfResult RESULT = measureContended(
+      perf,
       [&] {
         if (queue.tryPush(42)) {
           int out = 0;
@@ -534,8 +603,9 @@ PERF_TEST(LockFreeQueue, MPMCContention) {
       },
       "mpmc");
 
-  std::printf("\nLockFreeQueue MPMC (%d threads): %.0f ops/s\n", perf.threads(),
-              result.callsPerSecond);
+  std::printf("\nLockFreeQueue MPMC (%d threads): %.1f ns per push+pop of one thread, "
+              "%.0f pairs/s across the threads\n",
+              perf.threads(), nsPerOp(RESULT), RESULT.callsPerSecond * perf.threads());
 }
 
 /* ----------------------------- SPSCQueue Tests ----------------------------- */
@@ -751,7 +821,8 @@ PERF_TEST(SpinLock, Contended) {
   SpinLock lock;
   long long counter = 0;
 
-  auto result = perf.contentionRun(
+  const ub::PerfResult RESULT = measureContended(
+      perf,
       [&] {
         lock.lock();
         ++counter;
@@ -759,48 +830,33 @@ PERF_TEST(SpinLock, Contended) {
       },
       "contended");
 
-  std::printf("\nSpinLock contended (%d threads): %.0f ops/s, %lld increments under the lock\n",
-              perf.threads(), result.callsPerSecond, counter);
+  std::printf("\nSpinLock contended (%d threads): %.1f ns per lock+unlock of one thread, "
+              "%lld increments under the lock\n",
+              perf.threads(), nsPerOp(RESULT), counter);
 }
 
 /**
- * @brief Compare SpinLock vs std::mutex under contention.
+ * @brief std::mutex around the same increment, under the same contention.
+ *
+ * The figure SpinLock.Contended is read against: the lock a caller would use instead.
  */
-PERF_TEST(SpinLock, VsMutex) {
+PERF_TEST(SpinLock, StdMutexReference) {
   UB_PERF_GUARD(perf);
 
-  SpinLock spinLock;
-  std::mutex stdMutex;
-  long long underSpinLock = 0;
-  long long underMutex = 0;
+  std::mutex mutex;
+  long long counter = 0;
 
-  std::printf("\n=== SpinLock vs std::mutex ===\n");
-
-  // SpinLock: one plain increment is the protected work on both sides.
-  auto spinResult = perf.contentionRun(
+  const ub::PerfResult RESULT = measureContended(
+      perf,
       [&] {
-        spinLock.lock();
-        ++underSpinLock;
-        spinLock.unlock();
-      },
-      "spinlock");
-
-  std::printf("SpinLock:   %.0f ops/s, %lld increments\n", spinResult.callsPerSecond,
-              underSpinLock);
-
-  // std::mutex
-  auto mutexResult = perf.contentionRun(
-      [&] {
-        std::lock_guard<std::mutex> guard(stdMutex);
-        ++underMutex;
+        const std::lock_guard<std::mutex> GUARD(mutex);
+        ++counter;
       },
       "mutex");
 
-  std::printf("std::mutex: %.0f ops/s, %lld increments\n", mutexResult.callsPerSecond, underMutex);
-
-  double speedup = spinResult.callsPerSecond / mutexResult.callsPerSecond;
-  std::printf("SpinLock is %.2fx %s\n", speedup > 1 ? speedup : 1 / speedup,
-              speedup > 1 ? "faster" : "slower");
+  std::printf("\nstd::mutex contended (%d threads): %.1f ns per lock+unlock of one thread, "
+              "%lld increments under the lock\n",
+              perf.threads(), nsPerOp(RESULT), counter);
 }
 
 /* ----------------------------- Semaphore Tests ----------------------------- */
@@ -835,25 +891,30 @@ PERF_TEST(Semaphore, Uncontended) {
 }
 
 /**
- * @brief Contended Semaphore signaling throughput.
+ * @brief Semaphore tryAcquire and release with fewer permits than threads.
  *
- * Threads take and return permits of one semaphore and share nothing else.
+ * Half as many permits as threads, so a try finds the semaphore empty part of the time and the
+ * case covers both outcomes of the exchange. No thread parks: tryAcquire does not wait. The
+ * threads share nothing but the semaphore.
  */
 PERF_TEST(Semaphore, Contended) {
   UB_PERF_GUARD(perf);
 
-  Semaphore sem(4); // Limited permits
+  const int PERMITS = std::max(1, perf.threads() / 2);
+  Semaphore sem(static_cast<std::size_t>(PERMITS));
 
-  auto result = perf.contentionRun(
+  const ub::PerfResult RESULT = measureContended(
+      perf,
       [&] {
         if (sem.tryAcquire()) {
           sem.release();
         }
       },
-      "signaling");
+      "try_release");
 
-  std::printf("\nSemaphore contended (%d threads, 4 permits): %.0f signals/s\n", perf.threads(),
-              result.callsPerSecond);
+  std::printf("\nSemaphore contended (%d threads, %d permits): %.1f ns per try of one thread\n",
+              perf.threads(), PERMITS, nsPerOp(RESULT));
+  EXPECT_EQ(sem.count(), static_cast<std::size_t>(PERMITS));
 }
 
 /* ----------------------------- Latch Tests ----------------------------- */
