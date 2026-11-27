@@ -185,6 +185,21 @@ std::uint8_t holdAtGate(void* context) noexcept {
   return 0;
 }
 
+/// Holds a worker for a whole measurement. It parks until the gate opens, so a held worker
+/// takes no core from the threads being measured.
+std::uint8_t parkAtGate(void* context) noexcept {
+  auto* gate = static_cast<DrainGate*>(context);
+  gate->held.fetch_add(1, std::memory_order_release);
+  gate->open.wait(false, std::memory_order_acquire);
+  return 0;
+}
+
+/// Opens a gate, for workers that spin at it and for workers parked at it.
+void openGate(DrainGate& gate) noexcept {
+  gate.open.store(true, std::memory_order_release);
+  gate.open.notify_all();
+}
+
 std::uint8_t doNothing(void* /*context*/) noexcept { return 0; }
 
 /// Measured rounds plus one warmup round.
@@ -293,15 +308,13 @@ template <class Pool>
 void measureEnqueueFromProducers(ub::PerfCase& perf, Pool& pool, int workers) {
   ASSERT_TRUE(pool.isValid());
 
-  std::atomic<bool> abandon{false};
   DrainGate gate;
-  gate.abandon = &abandon;
   bool held = true;
   for (int w = 0; w < workers; ++w) {
-    held = (pool.tryEnqueue("gate", DelegateU8{&holdAtGate, &gate}) == PoolStatus::SUCCESS) && held;
+    held = (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) == PoolStatus::SUCCESS) && held;
   }
   if (!held) {
-    abandon.store(true, std::memory_order_release);
+    openGate(gate);
     pool.shutdown();
     FAIL() << "the pool refused the gate tasks";
   }
@@ -311,7 +324,7 @@ void measureEnqueueFromProducers(ub::PerfCase& perf, Pool& pool, int workers) {
   const ub::PerfResult RESULT = measureContended(
       perf, [&] { (void)pool.tryEnqueue("task", DelegateU8{&countRun, &ran}); }, "enqueue");
 
-  gate.open.store(true, std::memory_order_release);
+  openGate(gate);
   pool.shutdown();
 
   EXPECT_EQ(ran.load(std::memory_order_acquire), producerTasks(perf))
@@ -325,24 +338,22 @@ void measureEnqueueFromProducers(ub::PerfCase& perf, Pool& pool, int workers) {
 /**
  * @brief Producer cost of an enqueue while every worker is busy.
  *
- * The workers are held at a gate for the whole measurement, so a pass times
- * `cycles()` enqueues and nothing beside them: no worker takes a task or
- * goes idle while the producer runs. The queued tasks run when the gate
+ * The workers are parked at a gate for the whole measurement, so a pass times
+ * `cycles()` enqueues and nothing beside them: no worker takes a task, goes
+ * idle or uses a core while the producer runs. The queued tasks run when the gate
  * opens at the end. The lock-free pool's ring is sized for all of them, so
  * each cell is written once and not reused.
  */
 template <class Pool> void measureEnqueueToBusyPool(ub::PerfCase& perf, Pool& pool, int workers) {
   ASSERT_TRUE(pool.isValid());
 
-  std::atomic<bool> abandon{false};
   DrainGate gate;
-  gate.abandon = &abandon;
   bool held = true;
   for (int w = 0; w < workers; ++w) {
-    held = (pool.tryEnqueue("gate", DelegateU8{&holdAtGate, &gate}) == PoolStatus::SUCCESS) && held;
+    held = (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) == PoolStatus::SUCCESS) && held;
   }
   if (!held) {
-    abandon.store(true, std::memory_order_release);
+    openGate(gate);
     pool.shutdown();
     FAIL() << "the pool refused the gate tasks";
   }
@@ -360,7 +371,7 @@ template <class Pool> void measureEnqueueToBusyPool(ub::PerfCase& perf, Pool& po
   PASS(); // warmup
   const ub::PerfResult RESULT = perf.measured(PASS, "enqueue");
 
-  gate.open.store(true, std::memory_order_release);
+  openGate(gate);
   pool.shutdown();
 
   EXPECT_EQ(refused, 0U) << "the pool refused part of the workload";
@@ -1378,10 +1389,8 @@ PERF_TEST(ThreadPoolLockFree, RefusedEnqueue) {
   ThreadPoolLockFree pool(1, 16);
   ASSERT_TRUE(pool.isValid());
 
-  std::atomic<bool> abandon{false};
   DrainGate gate;
-  gate.abandon = &abandon;
-  if (pool.tryEnqueue("gate", DelegateU8{&holdAtGate, &gate}) != PoolStatus::SUCCESS) {
+  if (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) != PoolStatus::SUCCESS) {
     FAIL() << "the pool refused the gate task";
   }
   spinUntil([&] { return gate.held.load(std::memory_order_acquire) == 1; });
@@ -1403,7 +1412,7 @@ PERF_TEST(ThreadPoolLockFree, RefusedEnqueue) {
   PASS(); // warmup
   const ub::PerfResult RESULT = perf.measured(PASS, "refused");
 
-  gate.open.store(true, std::memory_order_release);
+  openGate(gate);
   pool.shutdown();
 
   EXPECT_EQ(filled, pool.capacity()) << "the ring took a different number of tasks than it holds";
