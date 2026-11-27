@@ -19,6 +19,8 @@
  *    is not fixed
  *  - ThreadPoolLockFree threadsRunning() with parked workers and with task
  *    chains running
+ *  - Both pools' cost of a task's whole trip through a queue that stays in
+ *    cache, with the producer's share
  *  - Both pools' enqueue cost of one producer among several, the lock-free
  *    pool's drain of failing tasks, the queue's refused push and pop, tryLock,
  *    a semaphore hand-off, countDown, and the harness's own cost per call
@@ -57,6 +59,7 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -438,6 +441,91 @@ void measureEnqueueToLiveWorkers(ub::PerfCase& perf, Pool& pool, int workers) {
               "%zu tasks completed\n",
               perf.testName().c_str(), workers, nsPerOp(RESULT), accepted - WARMUP, ATTEMPTS,
               completed.value.load(std::memory_order_acquire) - WARMUP);
+}
+
+/* ----------------------------- Pool round trip ----------------------------- */
+
+/// Slots of the ring the round-trip cases reuse: 4,096 cells of one cache line each are 256 KiB,
+/// which stays in the second-level cache of the hosts these cases run on.
+constexpr std::size_t ROUND_TRIP_RING = 4096;
+
+/// Tasks one round of a round-trip case sends: the ring, less the gate tasks that follow them.
+constexpr int roundTripTasks(int workers) { return static_cast<int>(ROUND_TRIP_RING) - workers; }
+
+/// The harness object of a round-trip case: the run's settings with one round's task count as
+/// the cycles, so the harness's per-call figure is per task whatever `--cycles` says.
+ub::PerfCase roundTripCase(int workers) {
+  ub::PerfConfig cfg = ub::detail::getPerfConfig();
+  cfg.cycles = roundTripTasks(workers);
+  const ::testing::TestInfo* const INFO = ::testing::UnitTest::GetInstance()->current_test_info();
+  return ub::makePerfCaseWithProfiler(std::string(INFO->test_suite_name()) + "." + INFO->name(),
+                                      cfg);
+}
+
+/**
+ * @brief A task's whole trip through a pool whose queue stays in cache.
+ *
+ * The enqueue cases write each queue slot once, in a queue as large as their whole workload, so
+ * every enqueue also pays for memory the producer has not touched; the drain cases walk the same
+ * kind of queue. Here the queue is small and reused. A round starts with the workers parked at a
+ * gate and the queue empty; the producer sends a queue's worth of tasks, then the workers are let
+ * go and the round ends when they have run them all and are parked at the next gate. The slots a
+ * round writes are the ones the round before wrote.
+ *
+ * The harness times the round: its figure is one task's cost from enqueue to completion,
+ * across the producer and the workers, with one wake of each worker spread over the round. The
+ * producer's share is timed beside it and printed.
+ */
+template <class Pool> void measureRoundTrip(ub::PerfCase& perf, Pool& pool, int workers) {
+  ASSERT_TRUE(pool.isValid());
+
+  const int TASKS = roundTripTasks(workers);
+  const std::size_t ROUNDS = drainRounds(perf);
+  std::deque<DrainGate> gates(ROUNDS + 1);
+
+  std::size_t refused = 0;
+  const auto QUEUE = [&](const char* label, DelegateU8 task) {
+    if (pool.tryEnqueue(label, task) != PoolStatus::SUCCESS) {
+      ++refused;
+    }
+  };
+  const auto QUEUE_GATE = [&](DrainGate& gate) {
+    for (int w = 0; w < workers; ++w) {
+      QUEUE("gate", DelegateU8{&parkAtGate, &gate});
+    }
+  };
+
+  QUEUE_GATE(gates[0]);
+  spinUntil([&] { return gates[0].held.load(std::memory_order_acquire) == workers; });
+
+  std::size_t round = 0;
+  std::chrono::steady_clock::duration producing{};
+  const auto ROUND = [&] {
+    const auto START = std::chrono::steady_clock::now();
+    for (int i = 0; i < TASKS; ++i) {
+      QUEUE("task", DelegateU8{&doNothing, nullptr});
+    }
+    producing += std::chrono::steady_clock::now() - START;
+    QUEUE_GATE(gates[round + 1]);
+    openGate(gates[round]);
+    ++round;
+    spinUntil([&] { return gates[round].held.load(std::memory_order_acquire) == workers; });
+  };
+
+  ROUND(); // warmup
+  producing = {};
+  const ub::PerfResult RESULT = perf.measured(ROUND, "round_trip");
+
+  openGate(gates[round]);
+  pool.shutdown();
+
+  EXPECT_EQ(refused, 0U) << "the pool refused part of a round";
+  const double PRODUCER_NS =
+      static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(producing).count()) /
+      (static_cast<double>(perf.repeats()) * TASKS);
+  std::printf("\n%s (%d workers, %d tasks a round): %.1f ns per task for the whole trip, "
+              "%.1f ns of it the producer's enqueue\n",
+              perf.testName().c_str(), workers, TASKS, nsPerOp(RESULT), PRODUCER_NS);
 }
 
 /* ----------------------------- Pool in-flight query ----------------------------- */
@@ -1310,6 +1398,13 @@ PERF_TEST(ThreadPool, EnqueueFromProducers) {
   measureEnqueueFromProducers(perf, pool, 4);
 }
 
+/** @brief ThreadPool: a task's whole trip, four workers, a backlog that stays in cache. */
+PERF_TEST(ThreadPool, TaskRoundTrip) {
+  ub::PerfCase perf = roundTripCase(4);
+  ThreadPool pool(4);
+  measureRoundTrip(perf, pool, 4);
+}
+
 /* ----------------------------- ThreadPoolLockFree Tests ----------------------------- */
 
 /** @brief ThreadPoolLockFree enqueue cost for the producer while its four workers are busy. */
@@ -1427,6 +1522,13 @@ PERF_TEST(ThreadPoolLockFree, EnqueueFromProducers) {
   UB_PERF_GUARD(perf);
   ThreadPoolLockFree pool(4, producerTasks(perf) + 4);
   measureEnqueueFromProducers(perf, pool, 4);
+}
+
+/** @brief ThreadPoolLockFree: a task's whole trip, four workers, a ring that stays in cache. */
+PERF_TEST(ThreadPoolLockFree, TaskRoundTrip) {
+  ub::PerfCase perf = roundTripCase(4);
+  ThreadPoolLockFree pool(4, ROUND_TRIP_RING);
+  measureRoundTrip(perf, pool, 4);
 }
 
 /**
