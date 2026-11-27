@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <cstring>
 
+#include <algorithm>
+#include <array>
+
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -133,11 +136,54 @@ TEST(BufferPool, ReleaseReturnsToPool) {
   EXPECT_EQ(pool.acquired(), 0);
 }
 
-/** @test Release nullptr is safe (defensive). */
-TEST(BufferPool, ReleaseNullIsSafe) {
+/** @test A pointer that is not one of the pool's buffers is refused and changes nothing: null,
+ * another pool's buffer, a buffer that belongs to no pool, and an address inside the pool's own
+ * buffers that is not the start of one. */
+TEST(BufferPool, ReleaseOfAPointerThatIsNotThePoolsIsRefused) {
   BufferPool pool(16, 1024);
+  BufferPool other(16, 1024);
+  MessageBuffer* own = pool.acquire(100);
+  MessageBuffer* foreign = other.acquire(100);
+  ASSERT_NE(own, nullptr);
+  ASSERT_NE(foreign, nullptr);
+  std::array<std::uint8_t, 8> bytes{};
+  MessageBuffer loose;
+  loose.data = bytes.data();
+  loose.capacity = bytes.size();
+  loose.length = 5;
 
-  EXPECT_NO_THROW(pool.release(nullptr));
+  EXPECT_FALSE(pool.release(nullptr));
+  EXPECT_FALSE(pool.release(foreign));
+  EXPECT_FALSE(pool.release(&loose));
+  const auto AT = [](MessageBuffer* base, std::ptrdiff_t bytesFrom) {
+    return reinterpret_cast<MessageBuffer*>(reinterpret_cast<std::intptr_t>(base) + bytesFrom);
+  };
+  const auto SIZE = static_cast<std::ptrdiff_t>(sizeof(MessageBuffer));
+  for (const std::ptrdiff_t BYTES : {std::ptrdiff_t{1}, std::ptrdiff_t{8}, SIZE / 2, SIZE - 1}) {
+    EXPECT_FALSE(pool.release(AT(own, BYTES))) << "offset " << BYTES << " into a buffer";
+  }
+  EXPECT_EQ(pool.available(), 15U);
+  EXPECT_EQ(other.available(), 15U);
+  EXPECT_EQ(foreign->getRefCount(), 1U);
+  EXPECT_EQ(loose.length, 5U) << "a refused buffer was cleared";
+  EXPECT_TRUE(other.release(foreign));
+
+  // With every buffer out, the lowest and highest addresses held bound the array.
+  std::vector<MessageBuffer*> held{own};
+  while (MessageBuffer* next = pool.acquire(100)) {
+    held.push_back(next);
+  }
+  ASSERT_EQ(held.size(), 16U);
+  MessageBuffer* const FIRST = *std::min_element(held.begin(), held.end());
+  MessageBuffer* const LAST = *std::max_element(held.begin(), held.end());
+  EXPECT_FALSE(pool.release(AT(FIRST, -SIZE)));
+  EXPECT_FALSE(pool.release(AT(LAST, SIZE)));
+  EXPECT_FALSE(pool.release(AT(LAST, SIZE * 1000)));
+  EXPECT_EQ(pool.available(), 0U);
+  for (MessageBuffer* each : held) {
+    EXPECT_TRUE(pool.release(each));
+  }
+  EXPECT_EQ(pool.available(), 16U);
 }
 
 /** @test Released buffer can be reacquired. */
@@ -714,32 +760,6 @@ TEST(BufferPool, ReacquiredBufferRefcountReset) {
   EXPECT_EQ(buf2->getRefCount(), 1);
 
   pool.release(buf2);
-}
-
-/** @test decRef returns true only when refcount reaches zero. */
-TEST(BufferPool, DecRefReturnsTrueOnZero) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  buf->setRefCount(3);
-
-  // decRef from 3->2, returns false
-  EXPECT_FALSE(buf->decRef());
-  EXPECT_EQ(buf->getRefCount(), 2);
-
-  // decRef from 2->1, returns false
-  EXPECT_FALSE(buf->decRef());
-  EXPECT_EQ(buf->getRefCount(), 1);
-
-  // decRef from 1->0, returns true
-  EXPECT_TRUE(buf->decRef());
-  EXPECT_EQ(buf->getRefCount(), 0);
-
-  // Reset and release
-  buf->setRefCount(1);
-  pool.release(buf);
 }
 
 /** @test Multicast simulation: same buffer, multiple recipients. */

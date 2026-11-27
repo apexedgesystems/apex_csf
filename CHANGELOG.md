@@ -156,6 +156,10 @@ any such change is called out explicitly in its entry.
   `RingBuffer` are no longer `noexcept`: a ring that cannot be built
   throws (`std::bad_array_new_length`, `std::bad_alloc`, or the element's
   own exception) where it used to end the process.
+- Breaking: `BufferPool::release()` returns whether the reference was given
+  up, `MessageBuffer::decRef()` is removed (release the reference instead),
+  and a `MessageBuffer` is one 64-byte unit. Rebuild consumers of
+  `system_core_interface`.
 
 ### Removed
 
@@ -262,6 +266,8 @@ any such change is called out explicitly in its entry.
 - `Semaphore::tryAcquireFor()`, `Latch::waitFor()` and
   `Barrier::arriveAndWaitFor()` wait when given a timeout too long to add
   to the clock (a duration's largest value) instead of returning at once.
+- `BufferPool::release()` refuses a pointer that is not one of its buffers
+  in every build; a release build used to write outside the pool.
 
 ### Security
 
