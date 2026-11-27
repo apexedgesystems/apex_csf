@@ -9,7 +9,6 @@
 
 #include <array>
 #include <cstdio>
-#include <system_error>
 #include <thread>
 
 namespace apex {
@@ -44,14 +43,19 @@ bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, Wo
         entry(pool, tallies_[started]);
       });
     }
-  } catch (const std::system_error&) {
-    // A thread could not start. The arrivals that will never come are counted
-    // here, so the wait below still ends once every worker that did start has
-    // applied its configuration and let go of the latch.
+  } catch (...) {
+    // A thread could not start: the thread limit, or the allocation of what
+    // the thread carries. Whatever was thrown, the workers already started
+    // hold the latch and are joinable, so nothing may unwind past here. The
+    // arrivals that will never come are counted, so the wait below still
+    // ends once every worker that did start has applied its configuration
+    // and let go of the latch.
     configured.countDown(WORKERS - started);
   }
   configured.wait();
-  return started == WORKERS;
+  // A pool asked for no workers runs nothing: it is refused like one whose
+  // workers could not start.
+  return WORKERS != 0 && started == WORKERS;
 }
 
 void PoolBase::joinWorkers() noexcept {

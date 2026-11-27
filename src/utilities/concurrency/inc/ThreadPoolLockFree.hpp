@@ -53,7 +53,9 @@ class ThreadPoolLockFree : public PoolBase {
 public:
   /**
    * @brief Construct a lock-free thread pool.
-   * @param numThreads Number of worker threads to spawn.
+   * @param numThreads Number of worker threads to spawn. With zero, or when
+   *        a worker cannot start, the pool is invalid (isValid()) and
+   *        refuses every task with POOL_STOPPED.
    * @param queueCapacity Maximum pending tasks (rounded to power-of-two,
    *        at most MAX_QUEUE_CAPACITY).
    * @param config Optional RT configuration applied to all workers at startup.

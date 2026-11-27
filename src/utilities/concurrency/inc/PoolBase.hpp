@@ -206,10 +206,12 @@ protected:
    * @param namePrefix Worker i is named `<namePrefix><i>` (15 characters at most on Linux).
    * @param entry The worker's body.
    * @param pool Passed to `entry` with the worker's tally.
-   * @return True when every worker started. False when a thread could not
-   *         start (the process or thread limit): the workers that did start
-   *         are running `entry`, and the caller stops them and calls
-   *         joinWorkers(), which leaves the pool invalid.
+   * @return True when every worker started and there is at least one. False
+   *         when the pool was given no workers, or when a thread could not
+   *         start (the process or thread limit, or a failed allocation; no
+   *         exception leaves the call once a worker runs): the workers that
+   *         did start are running `entry`, and the caller stops them and
+   *         calls joinWorkers(), which leaves the pool invalid.
    *
    * Returns only once every started worker has applied its configuration, so
    * workerConfigFailures() is final for the owner's start-up log. The workers

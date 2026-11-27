@@ -7,6 +7,9 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
+#include <cstdlib>
+#include <new>
 
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #if defined(__has_feature)
@@ -64,6 +67,33 @@ ThreadStartTally threadStartTally() noexcept {
   return {state.attempted.load(), state.started.load(), state.finished.load()};
 }
 
+namespace detail {
+
+/// One thread's allocation seam: which of its allocations throws, and how
+/// many it has made while armed or counting.
+struct AllocationFault {
+  std::size_t failAt{0}; ///< 0: none fails.
+  std::size_t made{0};
+  bool counting{false};
+};
+
+AllocationFault& allocationFault() noexcept {
+  thread_local AllocationFault fault;
+  return fault;
+}
+
+} // namespace detail
+
+void armAllocationFailure(std::size_t nth) noexcept { detail::allocationFault() = {nth, 0, true}; }
+
+void countAllocations() noexcept { detail::allocationFault() = {0, 0, true}; }
+
+std::size_t disarmAllocationFailure() noexcept {
+  const std::size_t MADE = detail::allocationFault().made;
+  detail::allocationFault() = {};
+  return MADE;
+}
+
 } // namespace test
 } // namespace concurrency
 } // namespace apex
@@ -112,5 +142,23 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
   }
   return RC;
 }
+
+// The plain operator new, with the calling thread's seam in front of malloc.
+// The array form and the nothrow forms reach it through the library's
+// defaults; the aligned forms are not replaced.
+void* operator new(std::size_t size) {
+  apex::concurrency::test::detail::AllocationFault& fault =
+      apex::concurrency::test::detail::allocationFault();
+  if (fault.counting && ++fault.made == fault.failAt) {
+    throw std::bad_alloc();
+  }
+  if (void* const BLOCK = std::malloc(size != 0 ? size : 1)) {
+    return BLOCK;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void* block) noexcept { std::free(block); }
+void operator delete(void* block, std::size_t /*size*/) noexcept { std::free(block); }
 
 #endif // APEX_THREAD_START_FAULT

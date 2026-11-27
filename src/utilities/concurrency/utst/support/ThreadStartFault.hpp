@@ -5,14 +5,18 @@
  * @brief Test seam at the thread-launch boundary: the test binary interposes
  *        pthread_create, so a chosen creation fails with EAGAIN while the
  *        earlier ones start for real and are tallied, including whether each
- *        ran to its end. Nothing in the library knows about it.
+ *        ran to its end. It also replaces the plain operator new, so a chosen
+ *        allocation of one thread throws std::bad_alloc. Nothing in the
+ *        library knows about either.
  *
  * The interposition is a definition of pthread_create in the executable,
  * which the dynamic linker binds ahead of libc's for every shared object in
  * the process. A sanitizer runtime (ASan, TSan, RTSan) owns that symbol
- * itself, so in those builds the seam is absent and
- * threadStartFaultAvailable() is false; tests skip there.
+ * and the allocation functions itself, so in those builds the seam is absent
+ * and threadStartFaultAvailable() is false; tests skip there.
  */
+
+#include <cstddef>
 
 namespace apex {
 namespace concurrency {
@@ -37,6 +41,18 @@ void disarmThreadStartFailure() noexcept;
 
 /// The tally since the last arm.
 [[nodiscard]] ThreadStartTally threadStartTally() noexcept;
+
+/// From now on, the nth allocation (1-based) the calling thread makes with
+/// the plain operator new throws std::bad_alloc; its others go through and
+/// are counted. Resets the count. Other threads are not affected.
+void armAllocationFailure(std::size_t nth) noexcept;
+
+/// Count the calling thread's allocations without failing any. Resets the count.
+void countAllocations() noexcept;
+
+/// Allocations go through uncounted again.
+/// @return The calling thread's allocations since it armed or began counting.
+std::size_t disarmAllocationFailure() noexcept;
 
 } // namespace test
 } // namespace concurrency

@@ -264,7 +264,11 @@ public:
 The constructor returns once every worker has applied its configuration,
 or with an invalid pool (`isValid()` false, `workerCount()` 0) when a worker
 could not start: the workers that had started are joined first, and the
-thread-start failure is reported through invalid state.
+thread-start failure is reported through invalid state, whatever exception
+the start raised. A pool given no workers is invalid too. An invalid pool
+refuses every task with `POOL_STOPPED`. An allocation that fails before any
+worker has started (the worker list, the tallies) leaves the constructor as
+`std::bad_alloc` with nothing running.
 `workerConfigFailures()` counts the workers for which a requested setting
 (name, affinity, policy with priority) did not apply; the settings are
 applied one by one and a failure leaves the others as they are, so a counted

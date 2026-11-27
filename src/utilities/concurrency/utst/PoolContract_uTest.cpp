@@ -21,6 +21,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -431,4 +432,66 @@ TYPED_TEST(PoolContract, WorkerStartFailureLeavesPoolInvalid) {
     EXPECT_TRUE(crew->ownMaskKept) << "the caller's own mask was not restored";
     EXPECT_FALSE(crew->workerSetLeaked) << "the worker set leaked onto the caller";
   }
+}
+
+/** @test An allocation that fails while the pool is being built, whichever one it is, ends in an
+ * exception with no worker left running or in an invalid pool whose constructor returned. The
+ * allocations of a construction that succeeds are counted first and each is failed in turn, the
+ * ones a worker's start makes included. A start that unwinds past a running worker ends the
+ * test binary or never returns; the bound catches the second. Skipped where a sanitizer runtime
+ * owns the allocation functions. */
+TYPED_TEST(PoolContract, AllocationFailureDuringStartUpLeavesNoWorkerRunning) {
+  using namespace apex::concurrency::test;
+  if (!threadStartFaultAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  enum class Outcome : std::uint8_t { NOT_RUN, VALID, INVALID, THREW };
+  struct Attempt : CrewState {
+    explicit Attempt(std::size_t at) : failAt(at) {}
+    std::size_t failAt;
+    Outcome outcome{Outcome::NOT_RUN};
+    std::size_t made{0};
+  };
+  Crew<Attempt> counted(0U);
+  counted.start([](Attempt& attempt) {
+    countAllocations();
+    {
+      TypeParam pool(3);
+    }
+    attempt.made = disarmAllocationFailure();
+  });
+  ASSERT_TRUE(counted.finish());
+  const std::size_t TOTAL = counted->made;
+  ASSERT_GE(TOTAL, 3U) << "each worker's start allocates what the thread carries";
+
+  for (std::size_t failAt = 1; failAt <= TOTAL; ++failAt) {
+    SCOPED_TRACE("allocation " + std::to_string(failAt) + " of " + std::to_string(TOTAL) +
+                 " fails");
+    Crew<Attempt> crew(failAt);
+    crew.start([](Attempt& attempt) {
+      armAllocationFailure(attempt.failAt);
+      try {
+        TypeParam pool(3);
+        attempt.outcome = pool.isValid() ? Outcome::VALID : Outcome::INVALID;
+      } catch (const std::bad_alloc&) {
+        attempt.outcome = Outcome::THREW;
+      }
+      attempt.made = disarmAllocationFailure();
+    });
+    ASSERT_TRUE(crew.finish()) << "construction or destruction did not return";
+    EXPECT_TRUE(crew->outcome == Outcome::INVALID || crew->outcome == Outcome::THREW)
+        << "outcome " << static_cast<int>(crew->outcome);
+  }
+}
+
+/** @test A pool given no workers is invalid and refuses work: a task it accepted would never
+ * run. */
+TYPED_TEST(PoolContract, PoolWithNoWorkersIsInvalidAndRefusesWork) {
+  std::atomic<std::uint32_t> executed{0};
+  TypeParam pool(0);
+  EXPECT_FALSE(pool.isValid());
+  EXPECT_EQ(pool.workerCount(), 0U);
+  EXPECT_EQ(pool.tryEnqueue("orphan", {&countRun, &executed}), PoolStatus::POOL_STOPPED);
+  pool.shutdown();
+  EXPECT_EQ(executed.load(), 0U);
 }

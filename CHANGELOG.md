@@ -250,6 +250,9 @@ any such change is called out explicitly in its entry.
   at the wrong rate silently (600 Hz ticked at 1000 Hz, 300 Hz at
   333 Hz) because the frame period was held in whole milliseconds; the
   boot log and health packet reported the requested rate throughout.
+- A thread pool given no workers refuses tasks instead of accepting ones
+  that never run, and a worker start that fails with any exception
+  leaves an invalid pool instead of ending the process or hanging.
 
 ### Security
 

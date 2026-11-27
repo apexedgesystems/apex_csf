@@ -41,7 +41,9 @@ class ThreadPool : public PoolBase {
 public:
   /**
    * @brief Construct a thread pool with the specified number of workers.
-   * @param numThreads Number of worker threads to spawn.
+   * @param numThreads Number of worker threads to spawn. With zero, or when
+   *        a worker cannot start, the pool is invalid (isValid()) and
+   *        refuses every task with POOL_STOPPED.
    * @param config Optional RT configuration applied to all workers at startup.
    * @note NOT RT-safe: Spawns threads, allocates worker storage.
    */
