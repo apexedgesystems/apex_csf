@@ -5,11 +5,23 @@
 
 #include "src/utilities/concurrency/inc/ThreadPoolLockFree.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <utility>
 
 namespace apex {
 namespace concurrency {
+
+/* ----------------------------- Constants ----------------------------- */
+
+namespace {
+
+/// How long a worker sleeps between looks at a closed ring that a producer
+/// has not finished with. Reached only during shutdown().
+constexpr std::chrono::microseconds DRAIN_POLL{50};
+
+} // namespace
 
 /* ----------------------------- ThreadPoolLockFree Methods ----------------------------- */
 
@@ -27,22 +39,15 @@ ThreadPoolLockFree::ThreadPoolLockFree(std::size_t numThreads, std::size_t queue
 ThreadPoolLockFree::~ThreadPoolLockFree() noexcept { shutdown(); }
 
 PoolStatus ThreadPoolLockFree::tryEnqueue(const char* label, TaskFn task) noexcept {
-  // Enter the producer count and read the shutdown stage in one
-  // read-modify-write: a producer that does not see the close is counted
-  // before shutdown() can observe zero producers, so its publication is
-  // waited for.
-  if ((admission_.value.fetch_add(1, std::memory_order_acq_rel) & CLOSED) != 0) {
-    leaveAdmission();
-    return PoolStatus::POOL_STOPPED;
-  }
-
+  // The ring's claim step is the admission. A push that claimed its cell
+  // before shutdown() closed the ring stores its task and the workers wait
+  // for it; any other is refused.
   TaskItem item{label, task};
-  const bool PUSHED = taskQueue_.tryPush(std::move(item));
-  if (PUSHED) {
+  if (taskQueue_.tryPushOrdered(std::move(item))) {
     signalWork();
+    return PoolStatus::SUCCESS;
   }
-  leaveAdmission();
-  return PUSHED ? PoolStatus::SUCCESS : PoolStatus::QUEUE_FULL;
+  return taskQueue_.closed() ? PoolStatus::POOL_STOPPED : PoolStatus::QUEUE_FULL;
 }
 
 void ThreadPoolLockFree::enqueueTask(const char* label, TaskFn task) noexcept {
@@ -51,50 +56,32 @@ void ThreadPoolLockFree::enqueueTask(const char* label, TaskFn task) noexcept {
 }
 
 void ThreadPoolLockFree::signalWork() noexcept {
-  // Advance, then look for an idle worker. The worker does the mirror
-  // image in workerLoop(): it announces itself idle, then looks at the
-  // ring and at the generation. All four are sequentially consistent, so
-  // either this load sees the announcement and wakes the worker, or the
-  // worker's look comes after this advance and it does not park.
-  wake_.value.generation.fetch_add(ADVANCE, std::memory_order_seq_cst);
+  // The task was published with a sequentially consistent store and this
+  // load is sequentially consistent too. A worker does the mirror image in
+  // workerLoop(): it announces itself idle, then looks at the ring. So
+  // either this load sees the announcement, or the worker's look comes
+  // after the publication and finds the task. The worker read the wake
+  // word before it announced itself, so the advance below is after its
+  // read and it does not park.
   if (wake_.value.idle.load(std::memory_order_seq_cst) != 0) {
+    wake_.value.generation.fetch_add(ADVANCE, std::memory_order_seq_cst);
     wake_.value.generation.notify_one();
   }
 }
 
-void ThreadPoolLockFree::leaveAdmission() noexcept {
-  // The last producer out after the close is the one shutdown() may be
-  // parked on; the release orders this producer's publication before
-  // shutdown()'s acquire of the count.
-  const std::uint32_t BEFORE = admission_.value.fetch_sub(1, std::memory_order_acq_rel);
-  if ((BEFORE & CLOSED) != 0 && (BEFORE & PRODUCERS) == 1) {
-    admission_.value.notify_all();
-  }
-}
-
 void ThreadPoolLockFree::shutdown() noexcept {
-  // Stage one: close admission. From here tryEnqueue() returns POOL_STOPPED.
-  std::uint32_t state = admission_.value.fetch_or(CLOSED, std::memory_order_acq_rel);
-  if ((state & CLOSED) != 0) {
+  // Stage one: close the ring. From here tryEnqueue() returns POOL_STOPPED,
+  // and the ring knows how many cells were ever claimed.
+  if (!taskQueue_.close()) {
     return; // Already stopped.
   }
-  state |= CLOSED;
 
-  // Park until the producers admitted before the close have published.
-  // Each one leaving changes the word and the last one notifies, so this
-  // is a futex wait, not a spin: a producer below this thread's priority
-  // on the same CPU still runs.
-  while ((state & PRODUCERS) != 0) {
-    admission_.value.wait(state, std::memory_order_acquire);
-    state = admission_.value.load(std::memory_order_acquire);
-  }
-
-  // Stage two: every accepted task is published. The mark goes into the
-  // word the workers wait on, in a bit the publication counter never
-  // touches, so the word now differs from every value a worker read before
-  // this point, whatever the counter did in between. A parked worker is
-  // woken; one still on its way to parking finds the word changed; one
-  // that reads the mark exits once it finds the ring empty.
+  // Stage two: the mark goes into the word the workers wait on, in a bit
+  // the publication counter never touches, so the word now differs from
+  // every value a worker read before this point, whatever the counter did
+  // in between. A parked worker is woken; one still on its way to parking
+  // finds the word changed; one that reads the mark exits once every
+  // claimed cell has been taken.
   wake_.value.generation.fetch_or(QUIESCENT, std::memory_order_seq_cst);
   wake_.value.generation.notify_all();
   joinWorkers();
@@ -125,14 +112,20 @@ void ThreadPoolLockFree::workerLoop(WorkerTally& tally) {
       continue;
     }
 
-    // Exit only once every admitted producer has published and the ring is
-    // seen empty after that. The mark read above says the first; the pop
-    // that just failed came after that read, so it saw every accepted task.
+    // Exit only once the ring is closed and every cell claimed before the
+    // close has been taken. The mark read above says the ring is closed.
     // Before the mark, an empty pop may be a publication in progress and
     // the worker parks.
     if ((SEEN & QUIESCENT) != 0) {
       wake_.value.idle.fetch_sub(1, std::memory_order_release);
-      return;
+      if (taskQueue_.drained()) {
+        return;
+      }
+      // A producer claimed a cell before the close and has not stored its
+      // task yet. Sleeping lets it run even below this worker's priority
+      // on the same CPU, where offering the core would not.
+      std::this_thread::sleep_for(DRAIN_POLL);
+      continue;
     }
 
     wake_.value.generation.wait(SEEN, std::memory_order_seq_cst);

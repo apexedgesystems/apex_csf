@@ -41,11 +41,13 @@ namespace concurrency {
  * @brief Lock-free thread pool with bounded MPMC queue.
  *
  * Uses LockFreeQueue for task storage. Task submission takes no lock and
- * allocates nothing; it may issue a futex wake for an idle worker. A worker
- * that finds the ring empty parks until a producer publishes or shutdown()
- * begins. The workers, the in-flight count and the task errors are
- * PoolBase's: isValid(), workerCount(), threadsRunning(),
- * workerConfigFailures(), hasErrors() and collectErrors() are inherited.
+ * allocates nothing; it may issue a futex wake for an idle worker. The
+ * ring's claim step is the admission: shutdown() closes the ring, and the
+ * producers are not counted. A worker that finds the ring empty parks until
+ * a producer publishes or shutdown() begins. The workers, the in-flight
+ * count and the task errors are PoolBase's: isValid(), workerCount(),
+ * threadsRunning(), workerConfigFailures(), hasErrors() and collectErrors()
+ * are inherited.
  */
 class ThreadPoolLockFree : public PoolBase {
 public:
@@ -93,12 +95,17 @@ public:
    *         ring cell the producer cursor has come round to (LockFreeQueue.hpp, "Held cells"):
    *         the queue then refuses with fewer than capacity() tasks waiting, until that worker
    *         runs again.
-   * @note RT-DEPENDS: no allocation and no pool mutex: one read-modify-write
-   *       to enter the producer count, the lock-free push, one to advance the
-   *       wake generation and one to leave. Waking an idle worker issues a
-   *       futex syscall, and the push's compare-and-swap has no per-caller
-   *       retry bound, so enqueue latency is not bounded per caller. SUCCESS
-   *       means a worker runs the task before shutdown() returns.
+   * @note RT-DEPENDS: no allocation and no pool mutex. With every worker
+   *       busy the call is the lock-free push and one load: the ring's
+   *       claim step is the only update of a word the producers share.
+   *       When a worker is idle the call also advances the wake word and
+   *       issues a futex syscall to wake it. The push's compare-and-swap
+   *       has no per-caller retry bound, so enqueue latency is not bounded
+   *       per caller. SUCCESS means a worker runs the task before
+   *       shutdown() returns.
+   * @note The pool must outlive the call: a producer reads the pool's wake
+   *       word after its task is published, and shutdown() does not wait
+   *       for producers to have returned.
    */
   [[nodiscard]] PoolStatus tryEnqueue(const char* label, TaskFn task) noexcept;
 
@@ -114,14 +121,20 @@ public:
   /**
    * @brief Signal shutdown and join all worker threads.
    *
-   * Two stages. Admission closes first, so tryEnqueue() returns POOL_STOPPED;
-   * then shutdown() parks until the producers admitted before the close have
-   * published, sets the quiescent mark in the word the workers wait on and
-   * wakes them. A worker exits only when it finds the ring empty after
-   * seeing that mark, so every task reported as SUCCESS has run when
-   * shutdown() returns.
+   * Two stages. The ring is closed first, so tryEnqueue() returns
+   * POOL_STOPPED; a producer that claimed its cell before the close still
+   * stores its task. Then the quiescent mark is set in the word the workers
+   * wait on and they are woken. A worker exits only once the ring is
+   * drained, that is once every cell claimed before the close has been
+   * taken, so every task reported as SUCCESS has run when shutdown()
+   * returns.
    *
-   * @note NOT RT-safe: parks on the producers, joins threads.
+   * A second call returns at once, whether or not the first has finished:
+   * only the first caller may take its return as the workers having
+   * stopped.
+   *
+   * @note NOT RT-safe: joins threads; a worker waiting for a producer's
+   *       last store sleeps between looks.
    */
   void shutdown() noexcept;
 
@@ -132,40 +145,38 @@ private:
   };
 
   /// White-box access for the lifecycle regressions in utst/, which build
-  /// the admission and ring states the shutdown protocol has to survive.
+  /// the ring and wake states the shutdown protocol has to survive.
   friend struct ThreadPoolLockFreeTestAccess;
 
-  /// admission_ is one word: the low bits count the producers inside
-  /// tryEnqueue(), the top bit is shutdown()'s first stage. A producer
-  /// enters and reads the stage in one read-modify-write, so it either sees
-  /// the close or is counted before shutdown() can see zero producers.
-  static constexpr std::uint32_t CLOSED =
-      1U << 31; ///< tryEnqueue() rejects; nothing new is published.
-  static constexpr std::uint32_t PRODUCERS = CLOSED - 1; ///< The producer count's bits.
-
   /// The wake word's two fields (see WakeState).
-  static constexpr std::uint32_t QUIESCENT = 1U; ///< Every admitted producer has published.
+  static constexpr std::uint32_t QUIESCENT = 1U; ///< shutdown() has closed the ring.
   static constexpr std::uint32_t ADVANCE = 2U;   ///< One publication, in the counter's bits.
 
   /// What an idle worker parks on. `generation` is one 32-bit word, the
   /// width the futex compares: bit 0 is the quiescent mark and the 31 bits
-  /// above it count publications. It is not a count of tasks to work off: a
-  /// producer adds ADVANCE after publishing and a worker parks only while
-  /// the word still equals the value it read before its last look at the
-  /// ring, so a publication either is seen by that look or has moved the
-  /// word. Nothing is stored per task, and a worker that wakes to an empty
-  /// ring parks again after two failed pops, however much it has delivered.
-  /// `idle` counts the workers parked or about to park; a producer issues
-  /// the futex wake only when it is non-zero.
+  /// above it count the publications made while a worker was idle. `idle`
+  /// counts the workers parked or about to park.
+  ///
+  /// A worker reads the word, announces itself in `idle`, looks at the ring
+  /// once more and parks only while the word still equals what it read. A
+  /// producer publishes its task and then reads `idle`; only if it is
+  /// non-zero does it add ADVANCE and issue the futex wake. The task's
+  /// publication, the two accesses of `idle` and the worker's look at the
+  /// ring are sequentially consistent, so either the producer sees the
+  /// announcement, and then moves the word after the worker read it, or the
+  /// worker's look comes after the publication and finds the task. Nothing
+  /// is stored per task, with every worker busy an enqueue does not touch
+  /// this line, and a worker that wakes to an empty ring parks again after
+  /// two failed pops.
   ///
   /// The mark is what ends the wait for good. shutdown() sets it once,
-  /// after the admitted producers have published, and nothing clears it;
-  /// advancing the counter never touches it. Every value a worker read
-  /// before shutdown() has the mark clear and every value after has it
-  /// set, so no count of publications in between, a full turn of the
-  /// counter included, can make the word equal a value saved earlier: a
-  /// worker delayed before its wait finds the word changed, and one that
-  /// reads the mark does not wait.
+  /// after closing the ring, and nothing clears it; advancing the counter
+  /// never touches it. Every value a worker read before shutdown() has the
+  /// mark clear and every value after has it set, so no count of
+  /// publications in between, a full turn of the counter included, can
+  /// make the word equal a value saved earlier: a worker delayed before its
+  /// wait finds the word changed, and one that reads the mark does not
+  /// wait.
   ///
   /// The counter itself turns over after 2^31 advances, and a worker
   /// delayed that long between its last look and its park does park
@@ -189,15 +200,12 @@ private:
   static void workerEntry(void* pool, WorkerTally& tally) {
     static_cast<ThreadPoolLockFree*>(pool)->workerLoop(tally);
   }
-  /// Tell the workers the ring changed: advance the generation, and wake
-  /// one worker if any is parked or parking.
+  /// After a publication: if a worker is parked or parking, advance the
+  /// wake word and wake one.
   void signalWork() noexcept;
-  /// Leave the producer count; the last one out after the close wakes shutdown().
-  void leaveAdmission() noexcept;
   LockFreeQueue<TaskItem> taskQueue_; ///< Task ring (lock-free MPMC).
 
   // Hot atomics isolated to cache lines.
-  cache::AlignCl<std::atomic<std::uint32_t>> admission_{0};
   cache::AlignCl<WakeState> wake_{};
 };
 

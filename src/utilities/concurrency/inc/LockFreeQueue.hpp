@@ -27,6 +27,14 @@
  *  whose users never offer more than capacity() elements can refuse a push
  *  this way.
  *
+ * Closing:
+ *  close() ends the producers' side in one atomic step on the producer
+ *  cursor. A push either claimed its cell before the close, and then stores
+ *  its element as usual, or is refused from then on. The consumers go on
+ *  until drained() says every claimed cell has been taken. An owner that
+ *  must hand over everything that was accepted needs no count of the
+ *  producers in flight: the cursor's value at the close is that count.
+ *
  * Requirements:
  *  - Capacity >= 2 (rounded up to power-of-two internally for performance).
  *  - T must be move-constructible and move-assignable.
@@ -99,6 +107,22 @@ public:
   [[nodiscard]] bool tryPush(T&& value) noexcept { return push(std::move(value)); }
 
   /**
+   * @brief tryPush(T&&) with a sequentially consistent publication.
+   * @param value Value to move into the queue.
+   * @return As tryPush(T&&).
+   *
+   * For a producer that publishes and then reads another atomic to decide whether a consumer
+   * needs waking. With both of the producer's steps and both of the consumer's (announce, then
+   * tryPop()) sequentially consistent, either the producer sees the announcement or the
+   * consumer's tryPop() sees the element.
+   * @note RT-DEPENDS: as tryPush(T&&). The publication is a full barrier on the targets where a
+   *       release store is not one.
+   */
+  [[nodiscard]] bool tryPushOrdered(T&& value) noexcept {
+    return push(std::move(value), std::memory_order_seq_cst);
+  }
+
+  /**
    * @brief Try to pop a value from the queue.
    * @param out Output parameter receiving the popped value.
    * @return True if popped. False if the queue is empty, or if a producer still holds the cell at
@@ -110,6 +134,48 @@ public:
    *       inside the call, and on a lock-free std::atomic<std::size_t>.
    */
   [[nodiscard]] bool tryPop(T& out) noexcept;
+
+  /**
+   * @brief Close the queue to producers.
+   * @return True for the call that closed it, false when a close had begun already.
+   *
+   * The producer cursor moves ahead by CLOSE_JUMP in one read-modify-write. A push whose
+   * exchange on the cursor came first has claimed its cell and stores its element as usual; any
+   * other push finds the cursor moved, and the cell the cursor now names has a sequence number
+   * that far behind it, which a push reads as a full ring: tryPush() returns false from here
+   * on. Elements already pushed stay for the consumers.
+   * @note RT-DEPENDS: two atomic read-modify-writes, no loop in the source; each is bounded
+   *       where the target bounds a single atomic update.
+   * @note A caller that returns false may be ahead of the closing call: closed() and drained()
+   *       turn true when that call has finished.
+   */
+  bool close() noexcept {
+    if (closing_.exchange(true, std::memory_order_acq_rel)) {
+      return false;
+    }
+    closedHead_ = head_.fetch_add(CLOSE_JUMP, std::memory_order_acq_rel);
+    closed_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  /**
+   * @brief Whether close() has completed.
+   * @note RT-safe: one atomic load.
+   */
+  [[nodiscard]] bool closed() const noexcept { return closed_.load(std::memory_order_acquire); }
+
+  /**
+   * @brief After close(): whether every element pushed has been taken.
+   * @return True when the consumers have claimed every cell a producer claimed before the
+   *         close; false before close() has completed. A push that claimed its cell and has
+   *         not stored its element yet keeps this false, and tryPop() refuses until it has.
+   * @note RT-safe: two atomic loads.
+   * @note A consumer claims a cell before it moves the element out: true says no element is
+   *       left to take, not that every consumer has finished with the one it took.
+   */
+  [[nodiscard]] bool drained() const noexcept {
+    return closed() && tail_.load(std::memory_order_acquire) == closedHead_;
+  }
 
   /**
    * @brief Get the fixed capacity of the queue.
@@ -127,9 +193,10 @@ public:
    *       taken, so the estimate counts operations in flight: a result above zero does not
    *       promise that tryPop() succeeds. The two cursor reads are also not one instant: a
    *       consumer can pass the head already read, and that pair gives zero.
+   * @note After close() the producers' side is read from the cursor's value at the close.
    */
   [[nodiscard]] std::size_t sizeApprox() const noexcept {
-    const std::size_t HEAD = head_.load(std::memory_order_relaxed);
+    const std::size_t HEAD = closed() ? closedHead_ : head_.load(std::memory_order_relaxed);
     const std::size_t TAIL = tail_.load(std::memory_order_relaxed);
     return ringOccupancy(HEAD, TAIL, mask_ + 1);
   }
@@ -148,6 +215,10 @@ protected:
   LockFreeQueue(std::size_t capacity, std::size_t firstIndex) noexcept;
 
 private:
+  /// White-box access for the regressions in utst/ that hold a cell between its claim and its
+  /// store, here and in the owners of a queue.
+  friend struct LockFreeQueueTestAccess;
+
   /// One slot of the ring, a whole number of cache lines.
   struct alignas(cache::CACHE_LINE_SIZE) Cell {
     explicit Cell(std::size_t firstSequence) : sequence(firstSequence), data() {}
@@ -156,11 +227,32 @@ private:
     T data;                            ///< Stored value.
   };
 
-  /// The one push: assigns `value` into the claimed cell as the value category it arrived with.
-  template <class U> [[nodiscard]] bool push(U&& value) noexcept;
+  /// The one push: claims a cell, then stores `value` into it as the value category it arrived
+  /// with and releases the cell with `publish`.
+  template <class U>
+  [[nodiscard]] bool push(U&& value,
+                          std::memory_order publish = std::memory_order_release) noexcept;
 
-  std::size_t mask_;                                              ///< capacity - 1 for fast modulo.
-  RingStorage<Cell> buffer_;                                      ///< Ring storage.
+  /// First half of a push: claims the cell at the producer cursor. Returns the cell and sets
+  /// `pos` to its position, or returns nullptr when the ring is full or closed.
+  [[nodiscard]] Cell* claim(std::size_t& pos) noexcept;
+
+  /// Second half of a push: stores the element and releases the cell to the consumers.
+  template <class U> void store(Cell& cell, std::size_t pos, U&& value, std::memory_order publish) {
+    cell.data = std::forward<U>(value);
+    cell.sequence.store(pos + 1, publish);
+  }
+
+  /// How far close() moves the producer cursor: a multiple of every capacity, so the cursor
+  /// still names the cell it named, and a quarter of the index range, so that cell's sequence
+  /// number reads as far behind the cursor whatever the ring holds.
+  static constexpr std::size_t CLOSE_JUMP = std::size_t{1} << (sizeof(std::size_t) * 8 - 2);
+
+  std::size_t mask_;                 ///< capacity - 1 for fast modulo.
+  RingStorage<Cell> buffer_;         ///< Ring storage.
+  std::size_t closedHead_{0};        ///< The producer cursor at close(); read once closed_ is set.
+  std::atomic<bool> closing_{false}; ///< A close() has begun.
+  std::atomic<bool> closed_{false};  ///< close() has completed.
   alignas(cache::CACHE_LINE_SIZE) std::atomic<std::size_t> head_; ///< Producer cursor.
   alignas(cache::CACHE_LINE_SIZE) std::atomic<std::size_t> tail_; ///< Consumer cursor.
 };

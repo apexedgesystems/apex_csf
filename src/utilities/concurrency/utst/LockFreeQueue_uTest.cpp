@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -619,6 +620,225 @@ TEST_F(LockFreeQueueTest, SizeApproxFromAThirdThreadStaysWithinCapacity) {
   ASSERT_TRUE(SEEN.sampled) << "the reader thread never sampled";
   ASSERT_TRUE(SEEN.finished) << "the exchange did not finish";
   EXPECT_LE(SEEN.largest, SEEN.capacity);
+}
+
+/* ----------------------------- Close Tests ----------------------------- */
+
+namespace {
+
+/// How far close() moves the producer cursor: a quarter of the index range.
+constexpr std::size_t CLOSE_JUMP = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 2);
+
+} // namespace
+
+/** @test close() refuses every later push, by copy and by move, and keeps what was pushed: the
+ * elements come out in order, the size counts them, and only the first call reports the close. */
+TEST_F(LockFreeQueueTest, CloseRefusesLaterPushesAndKeepsWhatWasPushed) {
+  LockFreeQueue<int> queue(8);
+  ASSERT_TRUE(queue.tryPush(1));
+  ASSERT_TRUE(queue.tryPush(2));
+  ASSERT_TRUE(queue.tryPush(3));
+  EXPECT_FALSE(queue.closed());
+
+  EXPECT_TRUE(queue.close());
+  EXPECT_TRUE(queue.closed());
+  EXPECT_FALSE(queue.close()) << "a second close reported that it closed the queue";
+
+  const int FOUR = 4;
+  EXPECT_FALSE(queue.tryPush(FOUR)) << "a closed queue took a push by copy";
+  EXPECT_FALSE(queue.tryPush(5)) << "a closed queue took a push by move";
+  EXPECT_FALSE(queue.tryPushOrdered(6)) << "a closed queue took an ordered push";
+  EXPECT_EQ(queue.sizeApprox(), 3U);
+
+  int out = 0;
+  for (int expected = 1; expected <= 3; ++expected) {
+    EXPECT_FALSE(queue.drained());
+    ASSERT_TRUE(queue.tryPop(out));
+    EXPECT_EQ(out, expected);
+    EXPECT_EQ(queue.sizeApprox(), static_cast<std::size_t>(3 - expected));
+  }
+  EXPECT_TRUE(queue.drained());
+  EXPECT_FALSE(queue.tryPop(out));
+  EXPECT_FALSE(queue.tryPush(7)) << "a drained queue took a push";
+}
+
+/** @test drained() is about a closed queue: an open queue is not drained, empty or not, and a
+ * queue closed while empty is drained at once. */
+TEST_F(LockFreeQueueTest, DrainedIsFalseUntilTheQueueIsClosed) {
+  LockFreeQueue<int> open(4);
+  EXPECT_FALSE(open.drained()) << "an open, empty queue reported drained";
+  ASSERT_TRUE(open.tryPush(1));
+  int out = 0;
+  ASSERT_TRUE(open.tryPop(out));
+  EXPECT_FALSE(open.drained()) << "an open queue reported drained after its last pop";
+
+  LockFreeQueue<int> empty(4);
+  EXPECT_TRUE(empty.close());
+  EXPECT_TRUE(empty.drained());
+}
+
+/** @test A full ring closes like any other: no push is taken, every element comes out, and the
+ * queue is drained exactly when the last one has. */
+TEST_F(LockFreeQueueTest, CloseOnAFullRingKeepsEveryElement) {
+  LockFreeQueue<int> queue(4);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(queue.tryPush(i));
+  }
+  ASSERT_FALSE(queue.tryPush(99));
+  EXPECT_TRUE(queue.close());
+  EXPECT_FALSE(queue.tryPush(99));
+  EXPECT_EQ(queue.sizeApprox(), 4U);
+  int out = -1;
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_FALSE(queue.drained());
+    ASSERT_TRUE(queue.tryPop(out));
+    EXPECT_EQ(out, i);
+  }
+  EXPECT_TRUE(queue.drained());
+}
+
+/** @test A push that claimed its cell before the close still stores its element. While it holds
+ * the cell the queue is closed, not drained, and gives nothing; once it has finished, its push
+ * reports success, the element comes out and the queue is drained. */
+TEST_F(LockFreeQueueTest, CloseWaitsForACellAProducerStillHolds) {
+  Crew<HeldCell> crew;
+  crew->gate.closed.store(true, std::memory_order_release);
+  crew.start([](HeldCell& state) {
+    state.returned.store(state.queue.tryPush(Gated{7, &state.gate}), std::memory_order_release);
+  });
+  ASSERT_TRUE(settles([&]() { return crew->gate.reached.load(std::memory_order_acquire); }))
+      << "the producer never reached its cell";
+
+  EXPECT_TRUE(crew->queue.close());
+  EXPECT_TRUE(crew->queue.closed());
+  EXPECT_FALSE(crew->queue.drained()) << "drained with a claimed cell not stored";
+  EXPECT_FALSE(crew->queue.tryPush(Gated{8})) << "a closed queue took a push";
+  Gated out;
+  EXPECT_FALSE(crew->queue.tryPop(out)) << "the pop passed a cell its producer still holds";
+  EXPECT_EQ(crew->queue.sizeApprox(), 1U);
+
+  crew->gate.closed.store(false, std::memory_order_release);
+  ASSERT_TRUE(crew.finish()) << "the held producer did not return";
+  EXPECT_TRUE(crew->returned.load(std::memory_order_acquire))
+      << "a push that claimed its cell before the close reported failure";
+  EXPECT_FALSE(crew->queue.drained());
+  ASSERT_TRUE(crew->queue.tryPop(out));
+  EXPECT_EQ(out.value, 7);
+  EXPECT_TRUE(crew->queue.drained());
+}
+
+/** @test close() works wherever the cursors are in the index range: at the top, where the
+ * cursor's jump wraps; a jump below the top, where the jump lands on the top; and at the sign
+ * boundary of the distance arithmetic. Each queue refuses pushes after the close, keeps its
+ * elements in order and is drained after the last. The operations run on a thread the case
+ * waits for with a bound, because a push whose arithmetic is wrong retries forever. */
+TEST_F(LockFreeQueueTest, CloseWorksAtTheIndexWrapPoints) {
+  struct Wrapping : CrewState {};
+  constexpr std::size_t TOP = std::numeric_limits<std::size_t>::max();
+  for (const std::size_t FIRST : {TOP, TOP - 1, TOP - CLOSE_JUMP, TOP - CLOSE_JUMP + 2, TOP / 2,
+                                  TOP / 2 - 1, TOP - 2 * CLOSE_JUMP + 1}) {
+    SCOPED_TRACE(FIRST);
+    Crew<Wrapping> crew;
+    crew.start([FIRST](Wrapping& /*state*/) {
+      SteppedQueue queue(4, FIRST);
+      ASSERT_TRUE(queue.tryPush(1));
+      ASSERT_TRUE(queue.tryPush(2));
+      ASSERT_TRUE(queue.tryPush(3));
+      int out = 0;
+      ASSERT_TRUE(queue.tryPop(out));
+      EXPECT_EQ(out, 1);
+
+      EXPECT_TRUE(queue.close());
+      EXPECT_FALSE(queue.tryPush(4)) << "a closed queue took a push";
+      EXPECT_FALSE(queue.tryPush(5)) << "a closed queue took a second push";
+      EXPECT_EQ(queue.sizeApprox(), 2U);
+      EXPECT_FALSE(queue.drained());
+      ASSERT_TRUE(queue.tryPop(out));
+      EXPECT_EQ(out, 2);
+      ASSERT_TRUE(queue.tryPop(out));
+      EXPECT_EQ(out, 3);
+      EXPECT_TRUE(queue.drained());
+      EXPECT_FALSE(queue.tryPop(out));
+      EXPECT_FALSE(queue.tryPush(6));
+    });
+    ASSERT_TRUE(crew.finish()) << "an operation around the close did not return";
+  }
+}
+
+/** @test Pushes that race a close are either refused or delivered. Four producers push rising
+ * values until refused, the case closes the queue under them, and a consumer takes everything:
+ * each producer's accepted values come out exactly once and in its order, none beyond the last
+ * it had accepted, and no push is accepted once any has been refused. */
+TEST_F(LockFreeQueueTest, PushesRacingACloseAreEitherRefusedOrDelivered) {
+  constexpr int PRODUCERS = 4;
+  constexpr int LATE_TRIES = 200;
+  struct Racing : CrewState {
+    LockFreeQueue<std::uint64_t> queue{1U << 16};
+    std::atomic<int> started{0};
+    std::array<std::atomic<std::uint64_t>, PRODUCERS> accepted{};
+    std::atomic<int> acceptedAfterRefusal{0};
+  };
+  for (int round = 0; round < 20; ++round) {
+    Crew<Racing> crew;
+    for (int p = 0; p < PRODUCERS; ++p) {
+      crew.start([p](Racing& state) {
+        state.started.fetch_add(1, std::memory_order_release);
+        std::uint64_t next = 0;
+        while (state.queue.tryPush((static_cast<std::uint64_t>(p) << 32) | next)) {
+          ++next;
+          if (next == (1U << 14)) {
+            break; // The ring's share of this producer: stop before the ring could fill.
+          }
+        }
+        state.accepted[static_cast<std::size_t>(p)].store(next, std::memory_order_release);
+        for (int i = 0; i < LATE_TRIES; ++i) {
+          if (next < (1U << 14) &&
+              state.queue.tryPush((static_cast<std::uint64_t>(p) << 32) | next)) {
+            state.acceptedAfterRefusal.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    ASSERT_TRUE(
+        settles([&]() { return crew->started.load(std::memory_order_acquire) == PRODUCERS; }));
+    EXPECT_TRUE(crew->queue.close());
+    ASSERT_TRUE(crew.finish()) << "a producer did not return after the close";
+
+    std::array<std::uint64_t, PRODUCERS> seen{};
+    std::uint64_t value = 0;
+    while (crew->queue.tryPop(value)) {
+      const auto PRODUCER = static_cast<std::size_t>(value >> 32);
+      ASSERT_LT(PRODUCER, static_cast<std::size_t>(PRODUCERS));
+      EXPECT_EQ(value & 0xFFFFFFFFU, seen[PRODUCER]) << "a value was lost, repeated or reordered";
+      ++seen[PRODUCER];
+    }
+    EXPECT_TRUE(crew->queue.drained());
+    for (std::size_t p = 0; p < static_cast<std::size_t>(PRODUCERS); ++p) {
+      EXPECT_EQ(seen[p], crew->accepted[p].load(std::memory_order_acquire))
+          << "producer " << p << ": delivered and accepted differ";
+    }
+    EXPECT_EQ(crew->acceptedAfterRefusal.load(std::memory_order_relaxed), 0)
+        << "a push was accepted after the close had refused one";
+  }
+}
+
+/** @test tryPushOrdered() is tryPush() with another publication: it delivers in order, refuses
+ * on a full ring and leaves a refused value where it was. */
+TEST_F(LockFreeQueueTest, OrderedPushDeliversAndRefusesLikeAPlainPush) {
+  LockFreeQueue<std::unique_ptr<int>> queue(2);
+  ASSERT_TRUE(queue.tryPushOrdered(std::make_unique<int>(1)));
+  ASSERT_TRUE(queue.tryPushOrdered(std::make_unique<int>(2)));
+  auto refused = std::make_unique<int>(3);
+  EXPECT_FALSE(queue.tryPushOrdered(std::move(refused)));
+  ASSERT_NE(refused, nullptr) << "a refused ordered push moved from its argument";
+  EXPECT_EQ(*refused, 3);
+
+  std::unique_ptr<int> out;
+  ASSERT_TRUE(queue.tryPop(out));
+  EXPECT_EQ(*out, 1);
+  ASSERT_TRUE(queue.tryPop(out));
+  EXPECT_EQ(*out, 2);
+  EXPECT_FALSE(queue.tryPop(out));
 }
 
 /* ----------------------------- Storage Alignment Tests ----------------------------- */

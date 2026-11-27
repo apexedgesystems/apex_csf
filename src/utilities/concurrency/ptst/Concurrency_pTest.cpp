@@ -627,7 +627,7 @@ template <class Pool> void measureInFlightQueryBusy(ub::PerfCase& perf, Pool& po
   const ub::PerfResult RESULT = perf.throughputLoop(QUERY, "query");
 
   // Read before the stop: a chain that looked before it and re-enqueues
-  // after admission closes is refused by design.
+  // after the pool closes is refused by design.
   const std::size_t LOST = task.lost.load(std::memory_order_relaxed);
   const std::size_t RETRIED = task.retried.load(std::memory_order_relaxed);
   task.stop.store(true, std::memory_order_release);
@@ -1475,8 +1475,8 @@ PERF_TEST(ThreadPoolLockFree, InFlightQueryBusyFourWorkers) {
  * @brief Cost of an enqueue the full ring refuses.
  *
  * One worker is held at a gate and the ring behind it is filled, so every measured call takes
- * the refusal path: it enters admission, finds the ring full and leaves. Nothing is queued and no
- * worker is signalled. Every call's status is checked.
+ * the refusal path: it finds the ring full and reads that the ring is not closed. Nothing is
+ * queued and no worker is signalled. Every call's status is checked.
  */
 PERF_TEST(ThreadPoolLockFree, RefusedEnqueue) {
   UB_PERF_GUARD(perf);

@@ -68,6 +68,9 @@ any such change is called out explicitly in its entry.
   packager.
 - `MnaSystem::addTransconductance` stamps a voltage-controlled current
   source. ([#195](https://github.com/apexedgesystems/apex_csf/pull/195))
+- `LockFreeQueue::close()`, `closed()` and `drained()` end the producers'
+  side in one step and tell when every accepted element has been taken;
+  `tryPushOrdered()` publishes with a sequentially consistent store.
 
 ### Changed
 
@@ -145,6 +148,10 @@ any such change is called out explicitly in its entry.
 - Build image hierarchy retiered (build-base / dev-base / dev-cuda /
   per-platform); containers run as a non-root user.
 - GitHub Actions pinned to commit SHAs with an automated pin guard.
+- `ThreadPoolLockFree` closes its ring at shutdown instead of counting
+  producers: an enqueue is the queue push plus a wake only for an idle
+  worker. The pool must outlive every `tryEnqueue()` call. Breaking for
+  binaries: rebuild consumers of `utilities_concurrency`.
 
 ### Removed
 

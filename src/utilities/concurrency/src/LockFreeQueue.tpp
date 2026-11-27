@@ -29,29 +29,37 @@ LockFreeQueue<T>::LockFreeQueue(std::size_t capacity, std::size_t firstIndex) no
               }),
       head_(firstIndex), tail_(firstIndex) {}
 
-template <class T> template <class U> bool LockFreeQueue<T>::push(U&& value) noexcept {
-  Cell* cell;
-  std::size_t pos = head_.load(std::memory_order_relaxed);
+template <class T>
+typename LockFreeQueue<T>::Cell* LockFreeQueue<T>::claim(std::size_t& pos) noexcept {
+  pos = head_.load(std::memory_order_relaxed);
   for (;;) {
-    cell = &buffer_[pos & mask_];
-    const std::size_t SEQ = cell->sequence.load(std::memory_order_acquire);
+    Cell* const CELL = &buffer_[pos & mask_];
+    const std::size_t SEQ = CELL->sequence.load(std::memory_order_acquire);
     // The distance from this cursor position to the cell's sequence number, in the indices'
     // modular arithmetic: zero when the cell is free for this position, negative when the ring
-    // is full, positive when another producer has taken the position.
+    // is full or closed, positive when another producer has taken the position.
     const auto AHEAD = static_cast<std::intptr_t>(SEQ - pos);
     if (AHEAD == 0) {
       if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-        break; // This producer owns the cell.
+        return CELL; // This producer owns the cell.
       }
     } else if (AHEAD < 0) {
-      return false; // Full.
+      return nullptr;
     } else {
       pos = head_.load(std::memory_order_relaxed);
     }
   }
-  // Publish the data, then advance the sequence so consumers can observe it.
-  cell->data = std::forward<U>(value);
-  cell->sequence.store(pos + 1, std::memory_order_release);
+}
+
+template <class T>
+template <class U>
+bool LockFreeQueue<T>::push(U&& value, std::memory_order publish) noexcept {
+  std::size_t pos = 0;
+  Cell* const CELL = claim(pos);
+  if (CELL == nullptr) {
+    return false;
+  }
+  store(*CELL, pos, std::forward<U>(value), publish);
   return true;
 }
 
@@ -60,7 +68,9 @@ template <class T> bool LockFreeQueue<T>::tryPop(T& out) noexcept {
   std::size_t pos = tail_.load(std::memory_order_relaxed);
   for (;;) {
     cell = &buffer_[pos & mask_];
-    const std::size_t SEQ = cell->sequence.load(std::memory_order_acquire);
+    // Sequentially consistent, so that a consumer's look at the ring is ordered against a
+    // publication made with tryPushOrdered(); for a plain tryPush() it acts as an acquire.
+    const std::size_t SEQ = cell->sequence.load(std::memory_order_seq_cst);
     // Zero when the cell holds the element for this position, negative when the ring is empty,
     // positive when another consumer has taken the position.
     const auto AHEAD = static_cast<std::intptr_t>(SEQ - (pos + 1));

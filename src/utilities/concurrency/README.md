@@ -325,26 +325,43 @@ setting that did not apply.
 
 #### Shutdown
 
-`shutdown()` has two stages. It closes admission, so `tryEnqueue()` returns
-`POOL_STOPPED`; then it parks until the producers admitted before the close
-have published, marks the pool quiescent and wakes the workers. A worker
-exits only when it finds the ring empty after seeing that mark, so every
-task reported as `SUCCESS` has run when `shutdown()` returns.
+The ring's claim step is the pool's admission: the producers are not
+counted. `shutdown()` has two stages. It closes the ring
+(`LockFreeQueue::close()`), so `tryEnqueue()` returns `POOL_STOPPED`, while
+a producer that claimed its cell before the close still stores its task.
+Then it marks the pool quiescent and wakes the workers. A worker exits only
+once the ring is drained, that is once every cell claimed before the close
+has been taken, so every task reported as `SUCCESS` has run when
+`shutdown()` returns. A worker that finds a claimed cell not stored yet
+sleeps 50 microseconds and looks again.
+
+A second `shutdown()` call returns at once, whether or not the first has
+finished: only the first caller may take its return as the workers having
+stopped. The destructor is a `shutdown()` call.
+
+The pool must outlive every `tryEnqueue()` call. A producer reads the
+pool's wake word after its task is published, and `shutdown()` waits for
+tasks, not for producers to have returned: stop or join the producers
+before the pool is destroyed.
 
 #### Worker wake
 
-A producer advances a wake generation after it publishes and issues a futex
-wake only while a worker is parked or about to park. A worker drains the
+A producer publishes its task and then reads the count of idle workers;
+only when one is parked or about to park does it advance the wake
+generation and issue a futex wake. With every worker busy an enqueue writes
+no word the producers share except the ring's cursor. A worker drains the
 ring until a pop fails, reads the generation, announces itself idle, looks
-at the ring once more and parks only if the generation has not moved. A pop
-can fail while a producer ahead of a published task is still publishing its
-own cell; that producer's signal brings a worker back to drain both. The
-generation is not a count of tasks: nothing is stored per task, so a worker
-that wakes to an empty ring parks again after two failed pops however many
-tasks it delivered before.
+at the ring once more and parks only if the generation has not moved. The
+publication, the announcement and the two reads are sequentially
+consistent, so either the producer sees the announcement or the worker's
+last look finds the task. A pop can fail while a producer ahead of a
+published task is still publishing its own cell; that producer's signal
+brings a worker back to drain both. The generation is not a count of tasks:
+nothing is stored per task, so a worker that wakes to an empty ring parks
+again after two failed pops however many tasks it delivered before.
 
 The word a worker waits on carries the quiescent mark in a bit of its own,
-beside a 31-bit publication counter. `shutdown()` sets the mark once and the
+beside a 31-bit counter of the publications made while a worker was idle. `shutdown()` sets the mark once and the
 counter never touches it, so the word after shutdown differs from every
 value a worker saved before it, a full turn of the counter included.
 
@@ -369,7 +386,7 @@ calls in progress at once.
 | `enqueueTask()`          | Depends | As `tryEnqueue()`                                                                                 |
 | `threadsRunning()`       | Yes     | Two atomic loads per worker                                                                       |
 | `hasErrors()`            | Yes     | Atomic load                                                                                       |
-| `shutdown()`             | No      | Parks on producers, joins threads                                                                 |
+| `shutdown()`             | No      | Joins threads; a worker sleeps between looks at a cell a producer has not stored                  |
 | `collectErrors()`        | No      | Mutex lock                                                                                        |
 
 #### ThreadPool vs ThreadPoolLockFree
@@ -404,7 +421,11 @@ public:
 
   bool tryPush(const T& value) noexcept;
   bool tryPush(T&& value) noexcept;
+  bool tryPushOrdered(T&& value) noexcept;
   bool tryPop(T& out) noexcept;
+  bool close() noexcept;
+  bool closed() const noexcept;
+  bool drained() const noexcept;
   std::size_t sizeApprox() const noexcept;
   std::size_t capacity() const noexcept;
 };
@@ -418,6 +439,10 @@ public:
 | `~LockFreeQueue()` | No      | Deallocates buffer                                                                    |
 | `tryPush()`        | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
 | `tryPop()`         | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
+| `tryPushOrdered()` | Depends | As `tryPush()`, the publication sequentially consistent                               |
+| `close()`          | Depends | Two atomic read-modify-writes, no loop in the source                                  |
+| `closed()`         | Yes     | Atomic load                                                                           |
+| `drained()`        | Yes     | Two atomic loads                                                                      |
 | `sizeApprox()`     | Yes     | Atomic loads                                                                          |
 | `capacity()`       | Yes     | Returns stored value                                                                  |
 
@@ -434,6 +459,14 @@ public:
   calls never wait, but a thread descheduled inside one can stop the others at its cell, so the
   queue is not lock-free in the strict sense. A caller that must not lose an element on a false
   return tries again
+- `close()` ends the producers' side in one step on the producer cursor: a push that claimed its
+  cell first stores its element, any other is refused from then on, and the elements already
+  pushed stay for the consumers. `drained()` turns true when the consumers have claimed every
+  cell claimed before the close, so an owner that must hand over everything accepted needs no
+  count of producers in flight. The first `close()` call returns true; a queue is not reopened
+- `tryPushOrdered()` is for a producer that publishes and then reads another atomic to decide
+  whether a consumer needs waking: with the consumer's announcement and its `tryPop()` in the
+  same order, one of the two sides sees the other
 
 ---
 
@@ -729,7 +762,7 @@ that runs from before the first read to after the last is reported once its
 start is visible to the caller, however work hands over between workers
 during the call; a task queued and not yet taken by a worker is not in
 flight. It is an activity reading, not a completion handshake: closing
-admission and joining the workers is what ends a pool's work.
+the pool and joining the workers is what ends a pool's work.
 
 ---
 
@@ -1068,7 +1101,7 @@ Linux with glibc.
 
 - **LockFreeQueue::tryPush/tryPop** - Lock-free, with no allocation, lock or syscall. The compare-and-swap loop has no per-caller retry bound: a competing producer or consumer, or a spurious failure of the weak exchange, sends the call round again. The call runs `T`'s assignment and needs a lock-free `std::atomic<std::size_t>`
 - **Semaphore::tryAcquire** - Lock-free compare-and-swap loop with no per-caller retry bound while other threads take or return permits
-- **ThreadPoolLockFree::tryEnqueue/enqueueTask** - No allocation and no pool mutex: three atomic read-modify-writes (enter admission, advance the wake generation, leave) around a lock-free queue push. Waking an idle worker issues a futex syscall, and the push has no per-caller retry bound
+- **ThreadPoolLockFree::tryEnqueue/enqueueTask** - No allocation and no pool mutex: a lock-free queue push and one atomic load while every worker is busy. For an idle worker the call also advances the wake generation and issues a futex syscall. The push has no per-caller retry bound
 
 ### NOT RT-Safe Components
 
@@ -1121,9 +1154,9 @@ docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -
 | -------------------- | ------------------------------ | --------------------------------------------------- |
 | Both pools           | `PoolContract_uTest.cpp`       | Lifecycle, task execution, errors, worker identity  |
 | PoolBase             | `PoolBase_uTest.cpp`           | In-flight sweep, one tally per worker, error record |
-| ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | Capacity, producers, admission, wake and shutdown   |
+| ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | Capacity, producers, close, wake and shutdown       |
 | ThreadConfig         | `ThreadConfig_uTest.cpp`       | Affinity, name, refused settings, timer slack       |
-| LockFreeQueue        | `LockFreeQueue_uTest.cpp`      | Push/pop, capacity, MPMC integrity, index wrap      |
+| LockFreeQueue        | `LockFreeQueue_uTest.cpp`      | Push/pop, capacity, index wrap, close, MPMC         |
 | SPSCQueue            | `SPSCQueue_uTest.cpp`          | Push/pop, capacity, index wrap, size, alignment     |
 | RingBuffer           | `RingBuffer_uTest.cpp`         | Push/pop, peek, clear, wraparound, alignment        |
 | ringOccupancy        | `RingIndex_uTest.cpp`          | Cursor distance across index wrap, split snapshots  |
