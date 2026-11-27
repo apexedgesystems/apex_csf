@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,6 +48,42 @@ TEST_F(LockFreeQueueTest, ZeroCapacityRoundsUpToTwo) {
   // Minimum capacity is 2 (power-of-two requirement for fast modulo).
   LockFreeQueue<int> queue(0);
   EXPECT_EQ(queue.capacity(), 2U);
+}
+
+/** @test A capacity the ring cannot be built for leaves the constructor as an exception: one
+ * whose slot count has no power of two to round up to, and one whose cells do not fit the
+ * address space. */
+TEST_F(LockFreeQueueTest, CapacityThatCannotBeBuiltThrows) {
+  constexpr std::size_t TOP = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(LockFreeQueue<int> queue(TOP), std::bad_array_new_length);
+  EXPECT_THROW(LockFreeQueue<int> queue(TOP / 2 + 2), std::bad_array_new_length);
+  EXPECT_THROW(LockFreeQueue<int> queue(std::size_t{1} << 60), std::bad_array_new_length);
+}
+
+namespace {
+
+/// An element whose default constructor throws from the third instance on.
+struct ThrowsOnThird {
+  ThrowsOnThird() {
+    if (++built == 3) {
+      throw std::runtime_error("third element");
+    }
+  }
+  ~ThrowsOnThird() { ++destroyed; }
+  static inline int built = 0;
+  static inline int destroyed = 0;
+};
+
+} // namespace
+
+/** @test An element constructor that throws while the ring is built leaves the queue's
+ * constructor as that exception, with the elements already built destroyed. */
+TEST_F(LockFreeQueueTest, ThrowingElementConstructorLeavesTheConstructor) {
+  ThrowsOnThird::built = 0;
+  ThrowsOnThird::destroyed = 0;
+  EXPECT_THROW(LockFreeQueue<ThrowsOnThird> queue(8), std::runtime_error);
+  EXPECT_EQ(ThrowsOnThird::built, 3);
+  EXPECT_EQ(ThrowsOnThird::destroyed, 2);
 }
 
 /** @test Non-power-of-two capacity rounds up */

@@ -28,6 +28,15 @@ TEST_F(RingBufferTest, CapacityAtLeastRequested) {
   EXPECT_GE(buffer.capacity(), DEFAULT_CAPACITY);
 }
 
+/** @test A capacity the ring cannot be built for leaves the constructor as an exception: one
+ * whose slot count wraps, with the sentinel slot added, and one whose slots do not fit the
+ * address space. */
+TEST_F(RingBufferTest, CapacityThatCannotBeBuiltThrows) {
+  constexpr std::size_t TOP = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(RingBuffer<char> buffer(TOP), std::bad_array_new_length);
+  EXPECT_THROW(RingBuffer<int> buffer(std::size_t{1} << 62), std::bad_array_new_length);
+}
+
 /** @test Buffer with zero capacity rounds up to minimum */
 TEST_F(RingBufferTest, ZeroCapacityRoundsUp) {
   RingBuffer<int> buffer(0);

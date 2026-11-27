@@ -152,6 +152,10 @@ any such change is called out explicitly in its entry.
   producers: an enqueue is the queue push plus a wake only for an idle
   worker. The pool must outlive every `tryEnqueue()` call. Breaking for
   binaries: rebuild consumers of `utilities_concurrency`.
+- Breaking: the constructors of `LockFreeQueue`, `SPSCQueue` and
+  `RingBuffer` are no longer `noexcept`: a ring that cannot be built
+  throws (`std::bad_array_new_length`, `std::bad_alloc`, or the element's
+  own exception) where it used to end the process.
 
 ### Removed
 
@@ -253,6 +257,8 @@ any such change is called out explicitly in its entry.
 - A thread pool given no workers refuses tasks instead of accepting ones
   that never run, and a worker start that fails with any exception
   leaves an invalid pool instead of ending the process or hanging.
+- `LockFreeQueue`, `SPSCQueue` and `RingBuffer` refuse a capacity whose
+  storage cannot be sized instead of writing into a zero-byte allocation.
 
 ### Security
 

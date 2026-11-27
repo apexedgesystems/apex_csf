@@ -420,7 +420,7 @@ fixtures measure it for a given build. No figure here is a budget.
 template <class T>
 class LockFreeQueue {
 public:
-  explicit LockFreeQueue(std::size_t capacity) noexcept;
+  explicit LockFreeQueue(std::size_t capacity);
   ~LockFreeQueue();
 
   bool tryPush(const T& value) noexcept;
@@ -452,7 +452,11 @@ public:
 
 #### Requirements
 
-- `T` must be move-constructible and move-assignable
+- `T` must be default-constructible and move-assignable: every slot holds a `T` from
+  construction, and a push assigns into it
+- The constructor throws when the ring cannot be built: `std::bad_array_new_length` for a
+  capacity whose storage does not fit the address space, `std::bad_alloc` when the allocation
+  fails, and whatever `T`'s default constructor throws. Nothing is left allocated
 - Capacity >= 2 (rounded up to a power of two); the cells are 64-byte aligned, one per cache line
 - `sizeApprox()` may be read from any thread and never exceeds `capacity()`. It is the
   distance between the two cursors, which counts pushes and pops in flight: the element count
@@ -485,7 +489,7 @@ public:
 template <class T>
 class SPSCQueue {
 public:
-  explicit SPSCQueue(std::size_t capacity) noexcept;
+  explicit SPSCQueue(std::size_t capacity);
   ~SPSCQueue();
 
   bool tryPush(const T& value) noexcept;
@@ -512,7 +516,11 @@ public:
 #### Requirements
 
 - Single producer thread, single consumer thread only
-- `T` must be move-constructible and move-assignable
+- `T` must be default-constructible and move-assignable: every slot holds a `T` from
+  construction, and a push assigns into it
+- The constructor throws when the ring cannot be built: `std::bad_array_new_length` for a
+  capacity whose storage does not fit the address space, `std::bad_alloc` when the allocation
+  fails, and whatever `T`'s default constructor throws. Nothing is left allocated
 - Elements are stored at `alignof(T)`, over-aligned types included
 - `sizeApprox()` may be read from any thread and never exceeds `capacity()`
 
@@ -534,7 +542,7 @@ other's cache line.
 template <class T>
 class RingBuffer {
 public:
-  explicit RingBuffer(std::size_t capacity) noexcept;
+  explicit RingBuffer(std::size_t capacity);
   ~RingBuffer();
 
   bool tryPush(const T& value) noexcept;
@@ -567,7 +575,11 @@ public:
 #### Requirements
 
 - **NOT thread-safe** - Single-thread access only
-- `T` must be move-constructible and move-assignable
+- `T` must be default-constructible and move-assignable: every slot holds a `T` from
+  construction, and a push assigns into it
+- The constructor throws when the ring cannot be built: `std::bad_array_new_length` for a
+  capacity whose storage does not fit the address space, `std::bad_alloc` when the allocation
+  fails, and whatever `T`'s default constructor throws. Nothing is left allocated
 - Elements are stored at `alignof(T)`, over-aligned types included
 - Capacity rounded up to power-of-two internally
 

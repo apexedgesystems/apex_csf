@@ -21,13 +21,15 @@ namespace concurrency {
 // Each cell starts with the sequence number of the first cursor position that lands on it: the
 // one value in [firstIndex, firstIndex + slots) whose low bits are the cell's index.
 template <class T>
-LockFreeQueue<T>::LockFreeQueue(std::size_t capacity, std::size_t firstIndex) noexcept
+LockFreeQueue<T>::LockFreeQueue(std::size_t capacity, std::size_t firstIndex)
     : mask_(ringSlots(capacity) - 1),
       buffer_(mask_ + 1,
               [this, firstIndex](void* where, std::size_t i) {
                 ::new (where) Cell(firstIndex + ((i - firstIndex) & mask_));
               }),
-      head_(firstIndex), tail_(firstIndex) {}
+      head_(firstIndex), tail_(firstIndex) {
+  static_assert(std::is_default_constructible_v<T>, "T must be default-constructible");
+}
 
 template <class T>
 typename LockFreeQueue<T>::Cell* LockFreeQueue<T>::claim(std::size_t& pos) noexcept {

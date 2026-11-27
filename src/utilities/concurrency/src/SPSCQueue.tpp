@@ -16,9 +16,11 @@ namespace concurrency {
 /* ----------------------------- SPSCQueue Methods ----------------------------- */
 
 template <class T>
-SPSCQueue<T>::SPSCQueue(std::size_t capacity, std::size_t firstIndex) noexcept
+SPSCQueue<T>::SPSCQueue(std::size_t capacity, std::size_t firstIndex)
     : mask_(ringSlots(capacity) - 1), buffer_(mask_ + 1), head_(firstIndex), tailSeen_(firstIndex),
-      tail_(firstIndex), headSeen_(firstIndex) {}
+      tail_(firstIndex), headSeen_(firstIndex) {
+  static_assert(std::is_default_constructible_v<T>, "T must be default-constructible");
+}
 
 template <class T> template <class U> bool SPSCQueue<T>::push(U&& value) noexcept {
   const std::size_t HEAD = head_.load(std::memory_order_relaxed);

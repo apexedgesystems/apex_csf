@@ -12,7 +12,8 @@
  *
  * Requirements:
  *  - Capacity >= 2 (rounded up to power-of-two internally).
- *  - T must be move-constructible and move-assignable.
+ *  - T must be default-constructible and move-assignable: every slot holds a T from
+ *    construction, and a push assigns into it.
  *  - NOT thread-safe: Use SPSCQueue or LockFreeQueue for multi-threaded access.
  *
  * Performance:
@@ -46,16 +47,18 @@ namespace concurrency {
  * @note NOT thread-safe: Single-threaded use only.
  */
 template <class T> class alignas(2 * sizeof(std::size_t)) RingBuffer {
-  static_assert(std::is_move_constructible_v<T>, "T must be move-constructible");
   static_assert(std::is_move_assignable_v<T>, "T must be move-assignable");
 
 public:
   /**
    * @brief Construct a buffer with fixed capacity.
    * @param capacity Minimum buffer size (rounded up to power-of-two, minimum 2).
+   * @throws std::bad_array_new_length when the ring cannot be sized for `capacity`,
+   *         std::bad_alloc when its allocation fails, and whatever T's default constructor
+   *         throws; nothing is left allocated.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  explicit RingBuffer(std::size_t capacity) noexcept;
+  explicit RingBuffer(std::size_t capacity);
 
   /**
    * @brief Destructor releases internal storage.

@@ -20,7 +20,8 @@ namespace concurrency {
 
 /**
  * @brief Smallest power of two that is not below `value`.
- * @param value A count from 1 to 2^63.
+ * @param value A count from 1 to 2^63. Above 2^63 no such power fits and the result is zero,
+ *        which RingStorage refuses as a slot count.
  * @note RT-safe: bit operations.
  */
 [[nodiscard]] constexpr std::size_t nextPowerOfTwo(std::size_t value) noexcept {

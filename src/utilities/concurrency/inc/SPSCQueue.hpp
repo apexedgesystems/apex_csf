@@ -13,7 +13,8 @@
  *
  * Requirements:
  *  - Capacity >= 2 (rounded up to power-of-two internally).
- *  - T must be move-constructible and move-assignable.
+ *  - T must be default-constructible and move-assignable: every slot holds a T from
+ *    construction, and a push assigns into it.
  *  - Only ONE thread may call tryPush, only ONE thread may call tryPop.
  */
 
@@ -47,16 +48,18 @@ namespace concurrency {
  * @note Thread safety: Exactly one producer thread and one consumer thread.
  */
 template <class T> class SPSCQueue {
-  static_assert(std::is_move_constructible_v<T>, "T must be move-constructible");
   static_assert(std::is_move_assignable_v<T>, "T must be move-assignable");
 
 public:
   /**
    * @brief Construct a queue with fixed capacity.
    * @param capacity Minimum queue size (rounded up to power-of-two, minimum 2).
+   * @throws std::bad_array_new_length when the ring cannot be sized for `capacity`,
+   *         std::bad_alloc when its allocation fails, and whatever T's default constructor
+   *         throws; nothing is left allocated.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  explicit SPSCQueue(std::size_t capacity) noexcept : SPSCQueue(capacity, 0) {}
+  explicit SPSCQueue(std::size_t capacity) : SPSCQueue(capacity, 0) {}
 
   /**
    * @brief Destructor releases internal storage.
@@ -130,7 +133,7 @@ protected:
    * width reaches the wrap within a few operations, which is how the index arithmetic is tested.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  SPSCQueue(std::size_t capacity, std::size_t firstIndex) noexcept;
+  SPSCQueue(std::size_t capacity, std::size_t firstIndex);
 
 private:
   /// The one push: assigns `value` into the slot as the value category it arrived with.

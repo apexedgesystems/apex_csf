@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <cstddef>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -86,6 +88,15 @@ TEST(RingStorageTest, ThrowingSlotConstructorUnwindsWhatWasBuilt) {
   EXPECT_THROW(BUILD(), std::runtime_error);
   EXPECT_EQ(Recorded::built(), (std::vector<int>{0, 1, 2}));
   EXPECT_EQ(Recorded::destroyed(), (std::vector<int>{2, 1, 0}));
+}
+
+/** @test A slot count the storage cannot be sized for is refused before anything is allocated:
+ * zero, which is what a wrapped count looks like, and a count whose size in bytes wraps. */
+TEST(RingStorageTest, RefusesACountItCannotBeSizedFor) {
+  constexpr std::size_t TOP = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(RingStorage<int> storage(0), std::bad_array_new_length);
+  EXPECT_THROW(RingStorage<int> storage(TOP / sizeof(int) + 1), std::bad_array_new_length);
+  EXPECT_THROW(RingStorage<int> storage(TOP), std::bad_array_new_length);
 }
 
 /* ----------------------------- Alignment Tests ----------------------------- */

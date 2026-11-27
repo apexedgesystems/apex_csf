@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -34,6 +35,15 @@ class SPSCQueueTest : public ::testing::Test {
 protected:
   static constexpr std::size_t DEFAULT_CAPACITY = 16;
 };
+
+/** @test A capacity the ring cannot be built for leaves the constructor as an exception: one
+ * whose slot count has no power of two to round up to, and one whose slots do not fit the
+ * address space. */
+TEST_F(SPSCQueueTest, CapacityThatCannotBeBuiltThrows) {
+  constexpr std::size_t TOP = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(SPSCQueue<int> queue(TOP), std::bad_array_new_length);
+  EXPECT_THROW(SPSCQueue<int> queue(std::size_t{1} << 62), std::bad_array_new_length);
+}
 
 /** @test Queue with zero capacity rounds up to 2 (minimum power-of-two) */
 TEST_F(SPSCQueueTest, ZeroCapacityRoundsUpToTwo) {

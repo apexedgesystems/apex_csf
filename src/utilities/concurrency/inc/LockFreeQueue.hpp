@@ -37,7 +37,8 @@
  *
  * Requirements:
  *  - Capacity >= 2 (rounded up to power-of-two internally for performance).
- *  - T must be move-constructible and move-assignable.
+ *  - T must be default-constructible and move-assignable: every cell holds a T from
+ *    construction, and a push assigns into it.
  */
 
 #include "src/utilities/concurrency/inc/Cache.hpp"
@@ -62,16 +63,18 @@ namespace concurrency {
  * sequence counters gating producer/consumer progress.
  */
 template <class T> class LockFreeQueue {
-  static_assert(std::is_move_constructible_v<T>, "T must be move-constructible");
   static_assert(std::is_move_assignable_v<T>, "T must be move-assignable");
 
 public:
   /**
    * @brief Construct a queue with fixed capacity.
    * @param capacity Minimum queue size (rounded up to power-of-two, minimum 2).
+   * @throws std::bad_array_new_length when the ring cannot be sized for `capacity`,
+   *         std::bad_alloc when its allocation fails, and whatever T's default constructor
+   *         throws; nothing is left allocated.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  explicit LockFreeQueue(std::size_t capacity) noexcept : LockFreeQueue(capacity, 0) {}
+  explicit LockFreeQueue(std::size_t capacity) : LockFreeQueue(capacity, 0) {}
 
   /**
    * @brief Destructor releases internal storage.
@@ -212,7 +215,7 @@ protected:
    * which is how the index arithmetic is tested.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  LockFreeQueue(std::size_t capacity, std::size_t firstIndex) noexcept;
+  LockFreeQueue(std::size_t capacity, std::size_t firstIndex);
 
 private:
   /// White-box access for the regressions in utst/ that hold a cell between its claim and its
