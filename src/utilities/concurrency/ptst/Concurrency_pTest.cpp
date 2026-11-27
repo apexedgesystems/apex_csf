@@ -14,8 +14,9 @@
  *  - Barrier phase of four threads and generation query
  *  - ThreadPool / ThreadPoolLockFree enqueue cost with busy workers, time
  *    from an enqueue to the task starting on a sleeping worker, drain time
- *    per queued task (one and four workers), rejection, and an enqueue
- *    diagnostic with live workers whose regime is not fixed
+ *    per queued task (one and four workers), the cost of an enqueue the full
+ *    ring refuses, and an enqueue diagnostic with live workers whose regime
+ *    is not fixed
  *  - ThreadPoolLockFree threadsRunning() with parked workers and with task
  *    chains running
  *
@@ -734,49 +735,6 @@ PERF_TEST(RingBuffer, SingleThreadThroughput) {
               result.callsPerSecond, nsPerOp(result));
 }
 
-/**
- * @brief RingBuffer vs SPSCQueue comparison.
- *
- * Demonstrates the performance benefit of using RingBuffer for single-threaded
- * workloads vs SPSCQueue which has atomic overhead.
- */
-PERF_TEST(RingBuffer, VsSPSCQueue) {
-  UB_PERF_GUARD(perf);
-
-  RingBuffer<int> ringBuffer(1024);
-  SPSCQueue<int> spscQueue(1024);
-
-  std::printf("\n=== RingBuffer vs SPSCQueue (single-thread) ===\n");
-
-  // RingBuffer
-  volatile int sink = 0;
-  auto ringResult = perf.throughputLoop(
-      [&] {
-        (void)ringBuffer.tryPush(42);
-        int out = 0;
-        (void)ringBuffer.tryPop(out);
-        sink = out;
-      },
-      "ringbuffer");
-
-  std::printf("RingBuffer:  %.0f ops/s\n", ringResult.callsPerSecond);
-
-  // SPSCQueue
-  auto spscResult = perf.throughputLoop(
-      [&] {
-        (void)spscQueue.tryPush(42);
-        int out = 0;
-        (void)spscQueue.tryPop(out);
-        sink = out;
-      },
-      "spscqueue");
-
-  std::printf("SPSCQueue:   %.0f ops/s\n", spscResult.callsPerSecond);
-
-  double speedup = ringResult.callsPerSecond / spscResult.callsPerSecond;
-  std::printf("RingBuffer is %.2fx faster (no atomic overhead)\n", speedup);
-}
-
 /* ----------------------------- SpinLock Tests ----------------------------- */
 
 /**
@@ -1174,51 +1132,50 @@ PERF_TEST(ThreadPoolLockFree, InFlightQueryBusyFourWorkers) {
 }
 
 /**
- * @brief ThreadPoolLockFree QUEUE_FULL rejection rate.
+ * @brief Cost of an enqueue the full ring refuses.
  *
- * Tests bounded queue rejection behavior under load.
+ * One worker is held at a gate and the ring behind it is filled, so every measured call takes
+ * the refusal path: it enters admission, finds the ring full and leaves. Nothing is queued and no
+ * worker is signalled. Every call's status is checked.
  */
-PERF_TEST(ThreadPoolLockFree, BoundedQueueRejection) {
+PERF_TEST(ThreadPoolLockFree, RefusedEnqueue) {
   UB_PERF_GUARD(perf);
 
-  // Small queue to force rejections
   ThreadPoolLockFree pool(1, 16);
-  std::atomic<int> executed{0};
-  std::atomic<int> rejected{0};
+  ASSERT_TRUE(pool.isValid());
 
-  // Slow task to create backpressure
-  auto slowTask = DelegateU8{[](void* ctx) noexcept -> std::uint8_t {
-                               auto* c = static_cast<std::atomic<int>*>(ctx);
-                               // Simulate work with atomic increments.
-                               std::atomic<int> dummy{0};
-                               for (int i = 0; i < 1000; ++i) {
-                                 dummy.fetch_add(1, std::memory_order_relaxed);
-                               }
-                               c->fetch_add(1, std::memory_order_relaxed);
-                               return 0;
-                             },
-                             &executed};
+  std::atomic<bool> abandon{false};
+  DrainGate gate;
+  gate.abandon = &abandon;
+  if (pool.tryEnqueue("gate", DelegateU8{&holdAtGate, &gate}) != PoolStatus::SUCCESS) {
+    FAIL() << "the pool refused the gate task";
+  }
+  spinUntil([&] { return gate.held.load(std::memory_order_acquire) == 1; });
 
-  const int ATTEMPTS = 1000;
-  for (int i = 0; i < ATTEMPTS; ++i) {
-    PoolStatus status = pool.tryEnqueue("slow", slowTask);
-    if (status == PoolStatus::QUEUE_FULL) {
-      rejected.fetch_add(1, std::memory_order_relaxed);
-    }
+  std::size_t filled = 0;
+  while (pool.tryEnqueue("fill", DelegateU8{&doNothing, nullptr}) == PoolStatus::SUCCESS) {
+    ++filled;
   }
 
+  std::size_t notRefused = 0;
+  const auto PASS = [&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      if (pool.tryEnqueue("task", DelegateU8{&doNothing, nullptr}) != PoolStatus::QUEUE_FULL) {
+        ++notRefused;
+      }
+    }
+  };
+
+  PASS(); // warmup
+  const ub::PerfResult RESULT = perf.measured(PASS, "refused");
+
+  gate.open.store(true, std::memory_order_release);
   pool.shutdown();
 
-  int total = executed.load() + rejected.load();
-  double rejectRate = 100.0 * rejected.load() / ATTEMPTS;
-
-  std::printf("\nThreadPoolLockFree bounded queue:\n");
-  std::printf("  Attempts: %d, Executed: %d, Rejected: %d (%.1f%%)\n", ATTEMPTS, executed.load(),
-              rejected.load(), rejectRate);
-
-  // Expect some rejections due to bounded queue with slow tasks
-  EXPECT_EQ(total, ATTEMPTS) << "All attempts should be accounted for";
-  EXPECT_GT(rejected.load(), 0) << "Expected some rejections with small queue";
+  EXPECT_EQ(filled, pool.capacity()) << "the ring took a different number of tasks than it holds";
+  EXPECT_EQ(notRefused, 0U) << "a measured enqueue was not refused";
+  std::printf("\n%s (ring of %zu, full): %.1f ns per refused enqueue\n", perf.testName().c_str(),
+              pool.capacity(), nsPerOp(RESULT));
 }
 
 namespace {
