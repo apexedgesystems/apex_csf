@@ -279,7 +279,8 @@ any such change is called out explicitly in its entry.
   SIGQUIT and SIGHUP, the rest of the set the executive waits on.
 - More than one task can post telemetry for the same component at once (the
   telemetry manager and the component itself): the outbox takes several
-  producers and each message takes its sequence number atomically.
+  producers; telemetry frames are numbered where they are framed and
+  commands from an atomic counter.
 
 ### Security
 

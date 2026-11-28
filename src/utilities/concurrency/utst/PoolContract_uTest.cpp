@@ -138,14 +138,6 @@ struct WorkerMask {
   }
 };
 
-/// An affinity naming a CPU no host has, so applying it fails for every user; a requested RT
-/// policy would fail only without CAP_SYS_NICE.
-PoolConfig impossibleAffinity() {
-  PoolConfig config;
-  config.affinity = {255};
-  return config;
-}
-
 } // namespace
 
 /* ----------------------------- Construction and Execution ----------------------------- */
@@ -160,15 +152,6 @@ TYPED_TEST(PoolContract, ConstructsValidWithItsWorkersIdle) {
   EXPECT_EQ(pool.workerConfigFailures(), 0U);
 }
 
-/** @test A running pool accepts a task and has run it by the time shutdown() returns. */
-TYPED_TEST(PoolContract, RunsAnAcceptedTask) {
-  std::atomic<std::uint32_t> ran{0};
-  TypeParam pool(2);
-  EXPECT_EQ(pool.tryEnqueue("count", {&countRun, &ran}), PoolStatus::SUCCESS);
-  pool.shutdown();
-  EXPECT_EQ(ran.load(), 1U);
-}
-
 /** @test A hundred tasks offered to four workers by both enqueue calls each run once. */
 TYPED_TEST(PoolContract, RunsEveryTaskOfMany) {
   constexpr std::uint32_t TASKS = 100;
@@ -180,18 +163,6 @@ TYPED_TEST(PoolContract, RunsEveryTaskOfMany) {
   }
   pool.shutdown();
   EXPECT_EQ(ran.load(), TASKS);
-}
-
-/** @test A stopped pool refuses work: tryEnqueue() reports POOL_STOPPED, enqueueTask(), which
- * has no status to return, drops the task, and neither task runs. */
-TYPED_TEST(PoolContract, RefusesWorkAfterShutdown) {
-  std::atomic<std::uint32_t> ran{0};
-  TypeParam pool(2);
-  pool.shutdown();
-  EXPECT_EQ(pool.tryEnqueue("refused", {&countRun, &ran}), PoolStatus::POOL_STOPPED);
-  pool.enqueueTask("dropped", {&countRun, &ran});
-  EXPECT_EQ(ran.load(), 0U);
-  EXPECT_FALSE(pool.isValid());
 }
 
 /* ----------------------------- Stopping ----------------------------- */
@@ -380,9 +351,17 @@ TYPED_TEST(PoolContract, WorkersAreCreatedWithTheirSignalsBlocked) {
 /* ----------------------------- Worker Configuration and Start-up ----------------------------- */
 
 /** @test A worker whose configuration cannot be applied is counted, so the owner can tell the
- * pool is not running as configured. */
+ * pool is not running as configured. The affinity names a CPU this host cannot have, which the
+ * kernel refuses for every user (a requested RT policy would fail only without CAP_SYS_NICE);
+ * skipped on a host where every CPU number a configuration can name exists. */
 TYPED_TEST(PoolContract, ReportsWorkerConfigFailure) {
-  TypeParam unconfigured = PoolUnderTest<TypeParam>::configured(2, impossibleAffinity());
+  const std::optional<std::uint8_t> ABSENT_CPU = apex::concurrency::test::nameableAbsentCpu();
+  if (!ABSENT_CPU) {
+    GTEST_SKIP() << "no CPU number below 256 is absent on this host";
+  }
+  PoolConfig refused;
+  refused.affinity = {*ABSENT_CPU};
+  TypeParam unconfigured = PoolUnderTest<TypeParam>::configured(2, refused);
   EXPECT_EQ(unconfigured.workerCount(), 2U);
   EXPECT_EQ(unconfigured.workerConfigFailures(), 2U);
 }

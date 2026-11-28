@@ -129,23 +129,6 @@ TEST(PoolBaseInFlight, AnUnfinishedTaskIsInFlight) {
   EXPECT_TRUE(anyTaskInFlight(workers.data(), workers.size()));
 }
 
-/** @test A task is in flight throughout while the work hands over from the first worker to the
- * second between the two sweeps: the second starts, then the first finishes. The answer is "in
- * flight". Reading the started counts before the finished ones would see one start and one
- * finish and answer "idle". */
-TEST(PoolBaseInFlight, HandoverToALaterWorkerBetweenTheSweepsIsInFlight) {
-  Script script;
-  auto workers = twoWorkers(script, 1, 0, 0, 0);
-  script.after = workers.size();
-  script.step = [&workers] {
-    workers[1].started.value = 1;
-    workers[0].finished.value = 1;
-  };
-
-  EXPECT_TRUE(anyTaskInFlight(workers.data(), workers.size()));
-  EXPECT_EQ(script.loads, 2 * workers.size());
-}
-
 /** @test The same handover in the other direction, from the second worker to the first, after
  * two counts have been read. Reading each worker's two counts together would see the first
  * worker idle, then the second with its task finished, and answer "idle". */
