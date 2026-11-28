@@ -209,11 +209,19 @@ old one stays locked.
   runs before that call returns. The lock stops task dispatch only, so
   from the publication until that call returns TaskExecution also runs
   no action phase and delivers no queued command: an action or a command
-  could otherwise read or command the replacement beside its hook. The
-  cycles go on meanwhile and their tasks run; actions and queued
-  commands are taken up on the first cycle after the hook returns. A
-  hook that takes long holds every action and every queued command that
-  long, not only those for the replacement.
+  could otherwise read or command the replacement beside its hook. Over
+  the same span the registry withholds the replacement's registered
+  data: `getData()` finds none, so a task of another component that
+  resolves its source on each run, as the bridge and the telemetry
+  manager do, copies nothing of the replacement while the hook may be
+  writing it, and takes it up on the first run after. The withholding
+  begins on TaskExecution where the swap is published, with no task
+  running, and ends on ExternalIO after the hook, so no run can both
+  obtain a block and use it beside the hook. The cycles go on meanwhile
+  and their tasks run; actions and queued commands are taken up on the
+  first cycle after the hook returns. A hook that takes long holds
+  every action and every queued command that long, not only those for
+  the replacement.
 - **Hardware models.** A reload whose old or new instance is a hardware
   model is refused with `NOT_SWAPPABLE` (`reason=hw_model_transport` in
   the swap log), for a registered hardware model before a library is

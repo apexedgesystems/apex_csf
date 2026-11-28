@@ -318,6 +318,9 @@ Status ApexRegistry::rebindComponent(std::uint32_t fullUid,
 /* ----------------------------- Data Queries ----------------------------- */
 
 DataEntry* ApexRegistry::getData(std::uint32_t fullUid, data::DataCategory category) noexcept {
+  if (fullUid == withheldUid_.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
   for (auto& d : data_) {
     if (d.fullUid == fullUid && d.category == category) {
       return &d;
@@ -328,7 +331,7 @@ DataEntry* ApexRegistry::getData(std::uint32_t fullUid, data::DataCategory categ
 
 DataEntry* ApexRegistry::getData(std::uint32_t fullUid, data::DataCategory category,
                                  const char* name) noexcept {
-  if (name == nullptr) {
+  if (name == nullptr || fullUid == withheldUid_.load(std::memory_order_acquire)) {
     return nullptr;
   }
 

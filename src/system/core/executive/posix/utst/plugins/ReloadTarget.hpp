@@ -16,9 +16,11 @@
  * internal bus and told so before its task first ran, and on which
  * thread it loaded parameters from a file and whether one of its runs
  * was inside the task then, and can hold an instance inside the call
- * that tells it the bus is ready and learns whether a command reached the
- * instance meanwhile. Variants differ from the linked instance in
- * the size of the output block or in how the task is sequenced, for the swaps that must be refused.
+ * that tells it the bus is ready, where the instance keeps writing its
+ * output block, and learns whether a command reached the instance or a
+ * task of another component copied that block meanwhile. Variants differ from the linked instance
+ * in the size of the output block or in how the task is sequenced, for the swaps that must be
+ * refused.
  */
 
 #include "src/system/core/infrastructure/logs/inc/SystemLog.hpp"
@@ -85,6 +87,14 @@ struct ReloadProbe {
   std::array<std::atomic<std::uint32_t>, MAX_INSTANCES + 1> pokes{};
   /// Of those, the ones that arrived while it was being told the bus is ready.
   std::array<std::atomic<std::uint32_t>, MAX_INSTANCES + 1> pokesInBusReady{};
+  /// What a scheduled task of another component saw of the target's
+  /// output block: copies made, lookups that found no block, copies made
+  /// while the instance copied was being told the bus is ready, and the
+  /// instance number in the last copy.
+  std::atomic<std::uint32_t> readerReads{0};
+  std::atomic<std::uint32_t> readerRefused{0};
+  std::atomic<std::uint32_t> readerReadsInBusReady{0};
+  std::atomic<std::uint32_t> readerLastInstance{0};
 
   /// Forget every instance: the next one constructed is number 1 again.
   /// For a test whose executive has stopped and whose instances are gone.
@@ -92,6 +102,10 @@ struct ReloadProbe {
     hold.store(false, std::memory_order_release);
     holdBusReady.store(false, std::memory_order_release);
     constructed.store(0, std::memory_order_release);
+    readerReads.store(0, std::memory_order_release);
+    readerRefused.store(0, std::memory_order_release);
+    readerReadsInBusReady.store(0, std::memory_order_release);
+    readerLastInstance.store(0, std::memory_order_release);
     for (std::size_t n = 0; n <= MAX_INSTANCES; ++n) {
       entered[n].store(0, std::memory_order_release);
       finished[n].store(0, std::memory_order_release);
@@ -249,6 +263,9 @@ public:
     const auto DEADLINE = std::chrono::steady_clock::now() + HOLD_LIMIT;
     while (probe_->holdBusReady.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < DEADLINE) {
+      // A hook may write what the component registered; this one does,
+      // for as long as it is held.
+      ++output_.spare;
       std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     probe_->inBusReady[number_].store(false, std::memory_order_release);

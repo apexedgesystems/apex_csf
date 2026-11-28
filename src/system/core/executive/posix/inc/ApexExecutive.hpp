@@ -777,7 +777,9 @@ private:
   /// external I/O thread once the hook is back. While it is set the task
   /// thread runs no action phase and delivers no queued command, so
   /// neither reads nor commands the replacement beside its hook; the
-  /// clear is the release the next action phase's read acquires.
+  /// clear is the release the next action phase's read acquires. Over
+  /// the same span the registry withholds the replacement's data from
+  /// getData(), which is how the tasks of other components reach it.
   std::atomic<bool> replacementPreparing_{false};
   std::atomic<std::size_t> actionPhaseHolds_{0}; ///< Cycles held for replacementPreparing_.
   /// Target of a RELOAD_LIBRARY that arrived on the task thread and waits

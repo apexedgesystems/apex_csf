@@ -44,6 +44,8 @@
 #include "src/system/core/infrastructure/system_component/posix/inc/DataCategory.hpp"
 #include "src/system/core/infrastructure/system_component/posix/inc/SystemComponentBase.hpp"
 #include "src/system/core/infrastructure/system_component/posix/inc/TprmPayload.hpp"
+#include "src/system/core/infrastructure/system_component/posix/inc/SwModelBase.hpp"
+#include "src/system/core/components/registry/apex/inc/ApexRegistry.hpp"
 #include "src/utilities/compatibility/inc/compat_span.hpp"
 
 #include <gtest/gtest.h>
@@ -89,7 +91,62 @@ constexpr int START_ATTEMPTS = 5;
 constexpr const char* LINKED = "linked into the test";
 constexpr const char* LOADED = "loaded from a library";
 
-/// Executive under test: one linked ReloadTarget, nothing scheduled.
+/**
+ * @brief A model of another component whose scheduled task copies the
+ *        target's output block the way a consumer does: it asks the
+ *        registry for the block on every run and copies what it is
+ *        given. What it saw goes to the probe.
+ */
+class OutputReader final : public system_core::system_component::SwModelBase {
+public:
+  static constexpr std::uint16_t COMPONENT_ID = 252;
+  static constexpr std::uint8_t READ_TASK_UID = 1;
+
+  [[nodiscard]] std::uint16_t componentId() const noexcept override { return COMPONENT_ID; }
+  [[nodiscard]] const char* componentName() const noexcept override { return "OutputReader"; }
+  [[nodiscard]] const char* label() const noexcept override { return "OUTPUT_READER"; }
+
+  /// Whose block to copy, through which registry, reporting to which probe.
+  void bind(system_core::registry::ApexRegistry* registry, std::uint32_t sourceUid,
+            ReloadProbe* probe) noexcept {
+    registry_ = registry;
+    sourceUid_ = sourceUid;
+    probe_ = probe;
+  }
+
+  [[nodiscard]] std::uint8_t read() noexcept {
+    if (registry_ == nullptr || probe_ == nullptr) {
+      return 0;
+    }
+    const auto* entry = registry_->getData(sourceUid_, system_core::data::DataCategory::OUTPUT);
+    if (entry == nullptr || !entry->isValid() || entry->size < sizeof(ReloadTarget::Output)) {
+      probe_->readerRefused.fetch_add(1, std::memory_order_acq_rel);
+      return 0;
+    }
+    ReloadTarget::Output copy{};
+    std::memcpy(&copy, entry->dataPtr, sizeof(copy));
+    const std::size_t NUMBER = (copy.instance <= ReloadProbe::MAX_INSTANCES) ? copy.instance : 0U;
+    if (probe_->inBusReady[NUMBER].load(std::memory_order_acquire)) {
+      probe_->readerReadsInBusReady.fetch_add(1, std::memory_order_acq_rel);
+    }
+    probe_->readerLastInstance.store(copy.instance, std::memory_order_release);
+    probe_->readerReads.fetch_add(1, std::memory_order_acq_rel);
+    return 0;
+  }
+
+protected:
+  [[nodiscard]] std::uint8_t doInit() noexcept override {
+    return registerTask<OutputReader, &OutputReader::read>(READ_TASK_UID, this, "read") ? 0 : 1;
+  }
+
+private:
+  system_core::registry::ApexRegistry* registry_{nullptr};
+  std::uint32_t sourceUid_{0};
+  ReloadProbe* probe_{nullptr};
+};
+
+/// Executive under test: one linked ReloadTarget and a reader of its
+/// output block, nothing scheduled.
 class ReloadExecutive final : public ApexExecutive {
 public:
   explicit ReloadExecutive(const std::filesystem::path& fsRoot)
@@ -100,6 +157,7 @@ public:
                       fsRoot) {}
 
   ReloadTarget target{LINKED};
+  OutputReader reader;
 
   [[nodiscard]] std::filesystem::path logDir() noexcept { return fileSystem().logDir(); }
   [[nodiscard]] std::filesystem::path tprmDir() noexcept { return fileSystem().tprmDir(); }
@@ -168,7 +226,11 @@ public:
 
 protected:
   [[nodiscard]] bool registerComponents() noexcept override {
-    return registerComponent(&target, fileSystem().logDir());
+    if (!registerComponent(&target, fileSystem().logDir())) {
+      return false;
+    }
+    reader.bind(&registry(), target.fullUid(), ReloadProbe::published());
+    return registerComponent(&reader, fileSystem().logDir());
   }
 
   void onWaitDeadlineSelected(std::uint64_t, std::uint64_t) noexcept override {
@@ -337,7 +399,7 @@ bool writeStepSchedule(const std::filesystem::path& dir) {
   sch::SchedulerTprmHeader header{};
   header.numPools = 1;
   header.workersPerPool = 2;
-  header.numTasks = 1;
+  header.numTasks = 2;
   sch::SchedulerTaskEntry step{};
   step.fullUid = TARGET_UID;
   step.taskUid = ReloadTarget::STEP_TASK_UID;
@@ -349,9 +411,22 @@ bool writeStepSchedule(const std::filesystem::path& dir) {
   step.sequenceGroup = ReloadTarget::STEP_GROUP;
   step.sequencePhase = 1;
 
-  std::array<std::uint8_t, sizeof(header) + sizeof(step)> image{};
+  // The reader of the target's output block, on every cycle, unsequenced.
+  sch::SchedulerTaskEntry read{};
+  read.fullUid = static_cast<std::uint32_t>(OutputReader::COMPONENT_ID) << 8;
+  read.taskUid = OutputReader::READ_TASK_UID;
+  read.poolIndex = 0;
+  read.freqN = executive::DEFAULT_CLOCK_FREQUENCY;
+  read.freqD = 1;
+  read.offset = 0;
+  read.priority = -1;
+  read.sequenceGroup = 0xFF;
+  read.sequencePhase = 0;
+
+  std::array<std::uint8_t, sizeof(header) + sizeof(step) + sizeof(read)> image{};
   std::memcpy(image.data(), &header, sizeof(header));
   std::memcpy(&image[sizeof(header)], &step, sizeof(step));
+  std::memcpy(&image[sizeof(header) + sizeof(step)], &read, sizeof(read));
   return writeTprm(dir, SCHEDULER_UID, image.data(), image.size());
 }
 
@@ -1050,6 +1125,50 @@ TEST_F(ReloadRouteTest, ActionsAndCommandsWaitUntilTheReplacementIsToldTheBusIsR
       << probe_.pokes[PLUGIN_NO].load() << " did";
   EXPECT_EQ(probe_.pokesInBusReady[PLUGIN_NO].load(), 0U);
   EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_READY"), 1U) << slurp(swapLog());
+}
+
+/**
+ * @test From the publication of a replacement until it has been told the
+ *       bus is ready, a scheduled task of another component finds none of
+ *       its data. The replacement is held inside onBusReady(), where it
+ *       keeps writing its output block; the reader's task runs on every
+ *       cycle meanwhile and its lookups find no block; once the hook
+ *       returns it copies the replacement's block.
+ */
+TEST_F(ReloadRouteTest, AScheduledReaderFindsNoDataOfAReplacementBeingToldTheBusIsReady) {
+  constexpr std::size_t PLUGIN_NO = 2;
+  constexpr std::uint32_t CYCLES_HELD = 20;
+
+  ASSERT_TRUE(waitFor([&]() { return probe_.readerReads.load() > 0U; }))
+      << "the reader's task is not copying the linked instance's block";
+  EXPECT_EQ(probe_.readerLastInstance.load(), 1U);
+
+  probe_.holdBusReady.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t RELOAD = sendReload();
+  ASSERT_NE(RELOAD, 0u);
+  ASSERT_TRUE(waitFor([&]() { return probe_.inBusReady[PLUGIN_NO].load(); }))
+      << "the replacement was not told the bus is ready:\n"
+      << slurp(swapLog());
+
+  const std::uint32_t REFUSED_BEFORE = probe_.readerRefused.load();
+  ASSERT_TRUE(waitCycles(CYCLES_HELD));
+  EXPECT_TRUE(probe_.inBusReady[PLUGIN_NO].load());
+  EXPECT_GE(probe_.readerRefused.load(), REFUSED_BEFORE + CYCLES_HELD / 2U)
+      << "the reader's task was to run meanwhile and find no block";
+  EXPECT_EQ(probe_.readerReadsInBusReady.load(), 0U)
+      << "a task copied the replacement's block while its hook was writing it";
+  EXPECT_EQ(probe_.readerLastInstance.load(), 1U);
+
+  probe_.holdBusReady.store(false, std::memory_order_release);
+  std::uint8_t status = 0xFF;
+  ASSERT_TRUE(ground_.reply(RELOAD, POLL_LIMIT, status)) << "no reply to the reload";
+  ASSERT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+
+  EXPECT_TRUE(waitFor([&]() { return probe_.readerLastInstance.load() == PLUGIN_NO; }))
+      << "the reader was to copy the replacement's block once it was ready";
+  EXPECT_EQ(probe_.readerReadsInBusReady.load(), 0U);
 }
 
 /**

@@ -122,7 +122,11 @@ void ApexExecutive::serviceLibrarySwap() noexcept {
       // Published, and not yet told the bus is ready: that is the
       // requester's to do, on its thread, once it sees DONE. From here
       // this thread keeps its action phase and its command delivery off
-      // until the requester clears the flag.
+      // until the requester clears the flag, and the registry withholds
+      // the replacement's data from every lookup: no task is running
+      // now, and a task dispatched from here on that resolves the
+      // component's data finds none until the hook has returned.
+      registry_.withholdData(swap_.fullUid);
       replacementPreparing_.store(true, std::memory_order_release);
     }
   }

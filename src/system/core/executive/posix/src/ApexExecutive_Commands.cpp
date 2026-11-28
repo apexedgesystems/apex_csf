@@ -655,11 +655,13 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
     // on this thread, as at start-up, and unlocked: its tasks are
     // dispatched from the next cycle. The instance it replaced stays
     // locked. Since the publication the task thread has run no action
-    // phase and delivered no queued command, and it resumes both once
-    // the flag is cleared, so nothing reads or commands the instance
-    // beside its hook.
+    // phase and delivered no queued command, and the registry has
+    // withheld the instance's data from the tasks of other components;
+    // all three resume once the hook is back, so nothing reads or
+    // commands the instance beside its hook.
     const std::uint64_t HOOK_BEGIN_NS = apex::helpers::cpu::getMonotonicNs();
     newComp->onBusReady();
+    registry_.releaseData();
     replacementPreparing_.store(false, std::memory_order_release);
     newComp->unlock();
     if (auto* sl = fileSystem_.swapLog()) {
