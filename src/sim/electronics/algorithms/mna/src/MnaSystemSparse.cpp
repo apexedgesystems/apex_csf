@@ -78,12 +78,6 @@ void MnaSystemSparse::addConductance(NetID a, NetID b, double g) {
   }
 }
 
-void MnaSystemSparse::addCurrent(NetID a, NetID b, double i) {
-  assert(a < netCount_ && b < netCount_);
-  I_[a] += i;
-  I_[b] -= i;
-}
-
 void MnaSystemSparse::addMatrixEntry(NetID row, NetID col, double value) {
   assert(row < netCount_ && col < netCount_);
   triplets_.push_back({static_cast<int>(row), static_cast<int>(col), value});

@@ -30,6 +30,7 @@ extern "C" {
 #include <klu.h>
 }
 
+#include <cassert>
 #include <cstddef>
 #include <string>
 #include <unordered_map>
@@ -113,7 +114,11 @@ public:
    *
    * @note RT-safe: stamps into pre-allocated vector.
    */
-  void addCurrent(NetID a, NetID b, double i);
+  void addCurrent(NetID a, NetID b, double i) {
+    assert(a < netCount_ && b < netCount_);
+    I_[a] += i;
+    I_[b] -= i;
+  }
 
   /**
    * @brief Stamp a single matrix entry G[row][col] += value.
