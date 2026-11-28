@@ -733,6 +733,95 @@ TEST(MnaSystemSparseTest, GrowthLeftForLaterIsMeasuredByConfirmFactors) {
   }
 }
 
+/**
+ * @test clearToStart() returns to the stamps held by holdStampsAsStart(),
+ *       of every kind, and what is stamped after adds to them as it would
+ *       have after stamping them again.
+ *
+ * The held part is a source, a resistor stamped directly, one through
+ * declared entries and a current; the part that changes is a conductance
+ * through an entry declared after the hold, and a current. Three passes
+ * with different values are solved beside a system that clears to nothing
+ * and stamps both parts each time. The sums are formed in the same order,
+ * so the voltages are equal to the last bit.
+ */
+TEST(MnaSystemSparseTest, ClearToStartReturnsToTheHeldStamps) {
+  MnaSystemSparse anew(4);
+  MnaSystemSparse held(4);
+  const auto UPPER_ANEW = anew.declareConductance(2, 3);
+  const auto UPPER_HELD = held.declareConductance(2, 3);
+  const auto CONSTANT = [](MnaSystemSparse& mna, const MnaSystemSparse::ConductanceEntries& upper) {
+    mna.addVoltageSource(1, 0, 10.0);
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(upper, 5e-4);
+    mna.addCurrent(3, 0, 1e-4);
+  };
+
+  held.clear();
+  CONSTANT(held, UPPER_HELD);
+  held.holdStampsAsStart();
+  const auto LOWER_ANEW = anew.declareConductance(3, 0);
+  const auto LOWER_HELD = held.declareConductance(3, 0);
+
+  for (const double G : {1e-3, 3e-3, 2.5e-4}) {
+    SCOPED_TRACE(G);
+    anew.clear();
+    CONSTANT(anew, UPPER_ANEW);
+    anew.addConductance(LOWER_ANEW, G);
+    anew.addCurrent(2, 0, G);
+    ASSERT_TRUE(anew.factorize());
+    const auto EXPECTED = anew.solve();
+    ASSERT_TRUE(EXPECTED.success);
+
+    held.clearToStart();
+    EXPECT_FALSE(held.isFactorized());
+    held.addConductance(LOWER_HELD, G);
+    held.addCurrent(2, 0, G);
+    ASSERT_TRUE(held.factorize());
+    const auto RESULT = held.solve();
+    ASSERT_TRUE(RESULT.success) << RESULT.errorMessage;
+    for (std::size_t net = 1; net < 4; ++net) {
+      EXPECT_EQ(RESULT.nodeVoltages[net], EXPECTED.nodeVoltages[net]) << "net " << net;
+    }
+    EXPECT_EQ(RESULT.branchCurrents[0], EXPECTED.branchCurrents[0]);
+  }
+  // The circuit is not trivial: the nets sit apart.
+  EXPECT_GT(std::abs(held.solve().nodeVoltages[2] - held.solve().nodeVoltages[3]), 1e-2);
+}
+
+/**
+ * @test clear() goes to nothing whatever is held, a second hold replaces
+ *       the first, and with nothing held clearToStart() is clear().
+ */
+TEST(MnaSystemSparseTest, HeldStartIsReplacedAndLeftAloneByClear) {
+  MnaSystemSparse mna(3);
+  mna.addVoltageSource(1, 0, 10.0);
+  mna.addConductance(1, 2, 1e-3);
+  mna.clearToStart();
+  EXPECT_EQ(mna.nnz(), 0U);
+  EXPECT_EQ(mna.voltageSourceCount(), 0U);
+
+  // Held: 10 V over two equal resistors. The tap is at 5 V.
+  stampDivider(mna, 1000.0, 1000.0);
+  mna.holdStampsAsStart();
+  mna.clearToStart();
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 5.0, TOL);
+
+  // clear() does not bring it back: the same circuit with 3 kOhm below.
+  mna.clear();
+  EXPECT_EQ(mna.voltageSourceCount(), 0U);
+  stampDivider(mna, 1000.0, 3000.0);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 7.5, TOL);
+
+  // Held again, this circuit replaces the first.
+  mna.holdStampsAsStart();
+  mna.clearToStart();
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 7.5, TOL);
+}
+
 /** @test The same conductances with the voltage source on another net are another matrix. */
 TEST(MnaSystemSparseTest, TripletsMatchFalseWhenVoltageSourceMoved) {
   MnaSystemSparse mna(4);

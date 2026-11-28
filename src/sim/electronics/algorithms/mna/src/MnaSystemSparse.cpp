@@ -652,7 +652,7 @@ bool MnaSystemSparse::solveCached(const double* rhs, double* dx, std::size_t dim
 
 /* ----------------------------- Clear ----------------------------- */
 
-void MnaSystemSparse::setStampsAside() {
+void MnaSystemSparse::setStampsAside(bool toStart) {
   // The list being cleared is the one the factors in hand were computed
   // from: it is kept, by exchange and without a copy, for tripletsMatch() to
   // hold the next stamps against. Anything stamped after the factorization
@@ -663,6 +663,17 @@ void MnaSystemSparse::setStampsAside() {
     factoredTripletsHeld_ = true;
     stampsAreFactors_ = false;
   }
+  if (toStart && startHeld_) {
+    // Entries are only ever added: those declared since the hold lie after
+    // the held ones and start from zero.
+    triplets_ = startTriplets_;
+    const auto HELD_END =
+        std::copy(startEntryValue_.begin(), startEntryValue_.end(), entryValue_.begin());
+    std::fill(HELD_END, entryValue_.end(), 0.0);
+    std::copy(startI_.begin(), startI_.end(), I_.begin());
+    vsources_ = startVsources_;
+    return;
+  }
   triplets_.clear();
   std::fill(entryValue_.begin(), entryValue_.end(), 0.0);
   std::fill(I_.begin(), I_.end(), 0.0);
@@ -670,14 +681,27 @@ void MnaSystemSparse::setStampsAside() {
 }
 
 void MnaSystemSparse::clear() {
-  setStampsAside();
+  setStampsAside(false);
   factorized_ = false;
 }
 
 void MnaSystemSparse::clearStamps() {
   // factorized_ is left as it is: the factors in hand stay usable for a
   // back-solve while the stamps are rebuilt.
-  setStampsAside();
+  setStampsAside(false);
+}
+
+void MnaSystemSparse::holdStampsAsStart() {
+  startTriplets_ = triplets_;
+  startEntryValue_ = entryValue_;
+  startI_ = I_;
+  startVsources_ = vsources_;
+  startHeld_ = true;
+}
+
+void MnaSystemSparse::clearToStart() {
+  setStampsAside(true);
+  factorized_ = false;
 }
 
 } // namespace sim::electronics::algorithms::mna

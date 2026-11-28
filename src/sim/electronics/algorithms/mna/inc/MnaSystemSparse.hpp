@@ -304,6 +304,32 @@ public:
    */
   void clearStamps();
 
+  /**
+   * @brief Keep the present stamps as the start of later passes.
+   *
+   * For stamps that stay the same over several assemblies while others
+   * change, such as the reactive elements' during the Newton iterations of
+   * one step: stamp them, hold them, and begin each assembly with
+   * clearToStart() in place of clear(). A later call replaces what is held.
+   *
+   * @note RT-safe once the copy has room, which it has after a call with as
+   *       many stamps: copies, no allocation.
+   */
+  void holdStampsAsStart();
+
+  /**
+   * @brief Clear the stamps to those last held by holdStampsAsStart().
+   *
+   * As clear(), with the held stamps in place of none: the matrix entries,
+   * currents and voltage sources stamped before the hold are there, in the
+   * order they were stamped, and what is stamped next adds to them. An
+   * entry declared since the hold starts from zero. With nothing held this
+   * is clear().
+   *
+   * @note RT-safe: copies without allocation.
+   */
+  void clearToStart();
+
   /* ----------------------------- Accessors ----------------------------- */
 
   /**
@@ -493,6 +519,13 @@ private:
   bool analysisCurrent_ = false;      ///< The symbolic analysis describes the current CSC pattern.
   bool growthUnmeasured_ = false; ///< The factors keep a pivot order whose growth is unmeasured.
 
+  // The stamps held by holdStampsAsStart(), for clearToStart() to return to.
+  bool startHeld_ = false;
+  std::vector<CooEntry> startTriplets_;
+  std::vector<double> startEntryValue_;
+  std::vector<double> startI_;
+  std::vector<StampContext::VoltageSource> startVsources_;
+
   klu_symbolic* kluSymbolic_ = nullptr; ///< KLU symbolic analysis (elimination tree).
   klu_numeric* kluNumeric_ = nullptr;   ///< KLU numeric factorization (LU factors).
   klu_common kluCommon_;                ///< KLU configuration and statistics.
@@ -529,7 +562,8 @@ private:
   bool factorNumeric();  ///< Full numeric factorization under the current analysis.
   bool keptOrderSuits(); ///< Whether the refactorization just made grew its pivots acceptably.
   void markFactorized(); ///< The current stamps are the factors'.
-  void setStampsAside(); ///< Clear the stamps, keeping the factors' list for comparison.
+  /// Clear the stamps, to the held start or to nothing, keeping the factors' list for comparison.
+  void setStampsAside(bool toStart);
   bool kluSolve(double* rhsSolution, std::size_t dim);
   void buildCsc();
   bool patternMatchesCached() const noexcept;
