@@ -682,3 +682,80 @@ TEST(TransientSteppingTest, DualFactorsOfAnotherSourceCountAreNotUsed) {
   }
   EXPECT_NEAR(dualState.voltage(3), 2.0, 1e-12);
 }
+
+/**
+ * @test An iterate that stops moving on factors whose pivot growth fails the
+ *       measure is not the step's solution.
+ *
+ * The first iteration stamps [[1, 1], [1, 2]], the later ones [[e, 1], [1, 1]]
+ * with e = 1e-20, both with the right-hand side [1, 2]. The first solves to
+ * [0, 1]. The second matrix has the solution [1, 1], and on the first's
+ * pivot order returns [0, 1] again: the iterate has stopped moving, on a
+ * wrong answer. The growth of those factors is measured before the iterate
+ * counts as settled; they are given up, the next iteration pivots anew and
+ * the step ends at [1, 1] after four iterations.
+ */
+TEST(TransientSteppingTest, IterateSettledOnFactorsOfPoorGrowthIsNotAccepted) {
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  int call = 0;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        const bool FIRST = call++ == 0;
+        mna.addMatrixEntry(1, 1, FIRST ? 1.0 : 1e-20);
+        mna.addMatrixEntry(1, 2, 1.0);
+        mna.addMatrixEntry(2, 1, 1.0);
+        mna.addMatrixEntry(2, 2, FIRST ? 2.0 : 1.0);
+        mna.addCurrent(1, 0, 1.0);
+        mna.addCurrent(2, 0, 2.0);
+      });
+  solver.prevVoltages().assign(3, 0.0);
+  TransientState state;
+  state.resize(3, 0);
+  state.nodeVoltages.assign(3, 0.0);
+
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.nodeVoltages[1], 1.0, 1e-12);
+  EXPECT_NEAR(state.nodeVoltages[2], 1.0, 1e-12);
+  EXPECT_EQ(solver.unconvergedStepCount(), 0U);
+  EXPECT_EQ(solver.newtonIterationCount(), 4U);
+}
+
+/**
+ * @test The last iterate a step allows, which is accepted unsettled unless
+ *       convergence is required, comes from factors whose growth was
+ *       measured.
+ *
+ * Nine iterations stamp [[1, 1], [1, 2]] with a right-hand side that moves
+ * each time, so none settles. The tenth stamps [[e, 1], [1, 1]] with
+ * [1, 2]: on the kept pivot order it would return [0, 1]; measured at once
+ * it is pivoted anew and the step, counted unconverged, ends at [1, 1].
+ */
+TEST(TransientSteppingTest, LastIterateAllowedComesFromMeasuredFactors) {
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  int call = 0;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        const int CALL = call++;
+        const bool LAST = CALL == 9;
+        mna.addMatrixEntry(1, 1, LAST ? 1e-20 : 1.0);
+        mna.addMatrixEntry(1, 2, 1.0);
+        mna.addMatrixEntry(2, 1, 1.0);
+        mna.addMatrixEntry(2, 2, LAST ? 1.0 : 2.0);
+        mna.addCurrent(1, 0, LAST ? 1.0 : 1.0 + 0.25 * CALL);
+        mna.addCurrent(2, 0, 2.0);
+      });
+  solver.prevVoltages().assign(3, 0.0);
+  TransientState state;
+  state.resize(3, 0);
+  state.nodeVoltages.assign(3, 0.0);
+
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_EQ(call, 10);
+  EXPECT_EQ(solver.unconvergedStepCount(), 1U);
+  EXPECT_NEAR(state.nodeVoltages[1], 1.0, 1e-12);
+  EXPECT_NEAR(state.nodeVoltages[2], 1.0, 1e-12);
+}

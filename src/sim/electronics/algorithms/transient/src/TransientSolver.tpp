@@ -180,7 +180,13 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         }
         companions_.stampAll(*sparseMna_, dt, method_);
 
-        if (!sparseMna_->factorize()) {
+        // Only the iterate that settles is a solution, so the growth of a
+        // kept pivot order is measured for its factors alone, below. The
+        // last iterate allowed is accepted unsettled unless convergence is
+        // required: its factors are measured at once.
+        const bool LAST_ALLOWED = iter + 1 == nrMaxIterations_;
+        if (!sparseMna_->factorize(LAST_ALLOWED ? MnaSystemSparse::GrowthCheck::NOW
+                                                : MnaSystemSparse::GrowthCheck::LATER)) {
           return TransientStatus::ERROR_STEP_FAILED;
         }
 
@@ -236,7 +242,10 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
         std::copy(state.nodeVoltages.begin(), state.nodeVoltages.begin() + n, nrPrevIterV_.begin());
 
-        if (maxDelta == 0.0) {
+        // An iterate that stopped moving on factors whose growth fails the
+        // measure has not settled: the factors are given up and the next
+        // iteration pivots anew.
+        if (maxDelta == 0.0 && sparseMna_->confirmFactors()) {
           converged = true;
           break;
         }
