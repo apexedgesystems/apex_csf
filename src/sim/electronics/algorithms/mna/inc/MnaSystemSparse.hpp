@@ -288,6 +288,52 @@ public:
    */
   [[nodiscard]] std::size_t voltageSourceCount() const noexcept { return vsources_.size(); }
 
+  /** @brief How KLU scales the rows of the matrix before it factors. */
+  enum class RowScaling {
+    NONE,    ///< No scaling.
+    ROW_SUM, ///< Each row divided by the sum of the magnitudes of its entries.
+    ROW_MAX, ///< Each row divided by its largest magnitude (KLU's default).
+  };
+
+  /**
+   * @brief Choose the row scaling of later factorizations.
+   *
+   * Scaling protects pivoting when rows differ by many orders of
+   * magnitude; it is a pass over the whole matrix on every factorization.
+   * The next factorize() starts from a fresh analysis.
+   *
+   * @note NOT RT-safe: the next factorization allocates.
+   */
+  void setRowScaling(RowScaling scaling) noexcept {
+    // KLU: below zero is no scaling and no pass over the matrix at all (at
+    // zero it still walks the matrix to check it); 1 is the row sum, 2 the row maximum.
+    kluCommon_.scale = scaling == RowScaling::NONE ? -1 : (scaling == RowScaling::ROW_SUM ? 1 : 2);
+    analysisCurrent_ = false;
+  }
+
+  /** @brief Size of the matrix KLU factored last and of its factors. */
+  struct FactorStatistics {
+    std::size_t dimension = 0;     ///< Rows of the assembled matrix.
+    std::size_t matrixEntries = 0; ///< Stored entries of the assembled matrix.
+    std::size_t factorEntries = 0; ///< Entries of L and U together, off-diagonal blocks included.
+    std::size_t blocks = 0;        ///< Diagonal blocks of the block triangular form.
+    std::size_t largestBlock = 0;  ///< Dimension of the largest block.
+  };
+
+  /** @brief Statistics of the last factorization; zeros before the first. */
+  [[nodiscard]] FactorStatistics factorStatistics() const noexcept {
+    FactorStatistics stats;
+    if (kluSymbolic_ != nullptr && kluNumeric_ != nullptr) {
+      stats.dimension = static_cast<std::size_t>(kluSymbolic_->n);
+      stats.matrixEntries = static_cast<std::size_t>(kluSymbolic_->nz);
+      stats.factorEntries =
+          static_cast<std::size_t>(kluNumeric_->lnz + kluNumeric_->unz + kluNumeric_->nzoff);
+      stats.blocks = static_cast<std::size_t>(kluSymbolic_->nblocks);
+      stats.largestBlock = static_cast<std::size_t>(kluSymbolic_->maxblock);
+    }
+    return stats;
+  }
+
   /**
    * @brief Get number of non-zero entries in conductance matrix.
    *

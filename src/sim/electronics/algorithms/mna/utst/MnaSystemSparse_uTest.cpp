@@ -327,6 +327,13 @@ TEST(MnaSystemSparseTest, UpdateRhsReusesFactors) {
 
 namespace {
 
+/** @brief 10 V -- R1 -- net 2 -- R2 -- ground. Net 2 sits at 10 * R2 / (R1 + R2). */
+void stampDivider(MnaSystemSparse& mna, double r1, double r2) {
+  mna.addConductance(1, 2, 1.0 / r1);
+  mna.addConductance(2, 0, 1.0 / r2);
+  mna.addVoltageSource(1, 0, 10.0);
+}
+
 // Circuits of four nets (0 is ground) with 10 V held on net 1. Ladders A and
 // C stamp sixteen conductance entries each, at different positions; divider B
 // stamps twelve.
@@ -908,4 +915,99 @@ TEST(MnaSystemSparseTest, TripletsMatchSeesDeclaredEntryValues) {
   EXPECT_NEAR(RESULT.nodeVoltages[2], 2.0, TOL);
   STAMP(3e-3, 10.0);
   EXPECT_FALSE(mna.tripletsMatch());
+}
+
+/* ----------------------------- Row Scaling and Factor Statistics ----------------------------- */
+
+/**
+ * @test The divider solves to the same voltage with each row scaling.
+ *
+ * 10 V across 1 kOhm and 3 kOhm: the tap is at 7.5 V, by the divider rule.
+ */
+TEST(MnaSystemSparseTest, EveryRowScalingSolvesTheDivider) {
+  for (const auto SCALING :
+       {MnaSystemSparse::RowScaling::NONE, MnaSystemSparse::RowScaling::ROW_SUM,
+        MnaSystemSparse::RowScaling::ROW_MAX}) {
+    MnaSystemSparse mna(3);
+    mna.setRowScaling(SCALING);
+    stampDivider(mna, 1000.0, 3000.0);
+    ASSERT_TRUE(mna.factorize());
+    const auto RESULT = mna.solve();
+    ASSERT_TRUE(RESULT.success);
+    EXPECT_NEAR(RESULT.nodeVoltages[2], 7.5, TOL);
+  }
+}
+
+/**
+ * @test Row scaling keeps a row of small entries beside a row with a large
+ *       one, and without it that row is lost: the setting reaches KLU.
+ *
+ * [[1, 1e20], [1, 1]] with the right-hand side [1e20 + 1, 2] has the
+ * solution [1, 1]. Unscaled, the first column's pivot is taken from the
+ * first row, the second row becomes [0, 1 - 1e20] and its own entries are
+ * below the rounding of that: the answer is [0, 1], which satisfies the
+ * first row and misses the second by 1. With either scaling the first row
+ * is divided down, the pivot comes from the second row and the answer is
+ * [1, 1]. The unscaled result is asserted because it is what tells the
+ * settings apart, not as a behaviour to keep. The two scalings are not
+ * told apart from each other here.
+ */
+TEST(MnaSystemSparseTest, RowScalingKeepsASmallRowBesideALargeOne) {
+  const auto SOLVE = [](MnaSystemSparse::RowScaling scaling) {
+    MnaSystemSparse mna(3);
+    mna.setRowScaling(scaling);
+    mna.addMatrixEntry(1, 1, 1.0);
+    mna.addMatrixEntry(1, 2, 1e20);
+    mna.addMatrixEntry(2, 1, 1.0);
+    mna.addMatrixEntry(2, 2, 1.0);
+    mna.addCurrent(1, 0, 1e20 + 1.0);
+    mna.addCurrent(2, 0, 2.0);
+    EXPECT_TRUE(mna.factorize());
+    return mna.solve().nodeVoltages;
+  };
+  for (const auto SCALING :
+       {MnaSystemSparse::RowScaling::ROW_SUM, MnaSystemSparse::RowScaling::ROW_MAX}) {
+    const auto V = SOLVE(SCALING);
+    EXPECT_NEAR(V[1], 1.0, 1e-12);
+    EXPECT_NEAR(V[2], 1.0, 1e-12);
+  }
+  const auto UNSCALED = SOLVE(MnaSystemSparse::RowScaling::NONE);
+  EXPECT_NEAR(UNSCALED[1], 0.0, 1e-12);
+  EXPECT_NEAR(UNSCALED[2], 1.0, 1e-12);
+}
+
+/** @test Changing the scaling after a factorization takes effect on the next one. */
+TEST(MnaSystemSparseTest, RowScalingChangedBetweenFactorizations) {
+  MnaSystemSparse mna(3);
+  stampDivider(mna, 1000.0, 1000.0);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 5.0, TOL);
+
+  mna.setRowScaling(MnaSystemSparse::RowScaling::NONE);
+  mna.clearStamps();
+  stampDivider(mna, 1000.0, 3000.0);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 7.5, TOL);
+}
+
+/**
+ * @test Factor statistics are zero before a factorization and describe the matrix after.
+ *
+ * The system has a row for each of its three nets, ground included, and
+ * one for the source: four rows.
+ */
+TEST(MnaSystemSparseTest, FactorStatisticsDescribeTheFactoredMatrix) {
+  MnaSystemSparse mna(3);
+  EXPECT_EQ(mna.factorStatistics().dimension, 0U);
+
+  stampDivider(mna, 1000.0, 3000.0);
+  ASSERT_TRUE(mna.factorize());
+  const auto STATS = mna.factorStatistics();
+  EXPECT_EQ(STATS.dimension, 4U);
+  // The ground row's diagonal, the four entries of the upper resistor (the
+  // lower one adds to one of them), and the source's row and column.
+  EXPECT_EQ(STATS.matrixEntries, 7U);
+  EXPECT_GE(STATS.factorEntries, STATS.dimension);
+  EXPECT_GE(STATS.blocks, 1U);
+  EXPECT_LE(STATS.largestBlock, STATS.dimension);
 }
