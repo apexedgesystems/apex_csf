@@ -25,13 +25,13 @@ physics.
 
 ## 1. Quick Links
 
-| Domain                       | Purpose                       | Key Modules                                                                                                                                                                                                                   |
-| ---------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [algorithms](algorithms/)    | Numerical methods             | [mna](algorithms/mna/README.md), [nonlinear](algorithms/nonlinear/README.md), [transient](algorithms/transient/README.md), [companions](algorithms/companions/README.md), [spice/ngspice](algorithms/spice/ngspice/README.md) |
-| [circuit](circuit/README.md) | Construction + simulation API | `Circuit`, `CircuitNet`                                                                                                                                                                                                       |
-| [devices](devices/)          | Physical device models        | [linear](devices/linear/README.md), [nonlinear](devices/nonlinear/README.md), [composite](devices/composite/README.md), [descriptors](devices/descriptors/README.md)                                                          |
-| [topologies](topologies/)    | Pre-built circuits            | [gates](topologies/gates/README.md), [filters](topologies/filters/README.md), [amplifiers](topologies/amplifiers/README.md)                                                                                                   |
-| [chips](chips/)              | Chip-scale assemblies         | [intel4004](chips/intel4004/README.md)                                                                                                                                                                                        |
+| Domain                       | Purpose                       | Key Modules                                                                                                                                                                                                                                                                    |
+| ---------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [algorithms](algorithms/)    | Numerical methods             | [mna](algorithms/mna/README.md), [nonlinear](algorithms/nonlinear/README.md), [transient](algorithms/transient/README.md), [companions](algorithms/companions/README.md), [spice/ngspice](algorithms/spice/ngspice/README.md), [switchlevel](algorithms/switchlevel/README.md) |
+| [circuit](circuit/README.md) | Construction + simulation API | `Circuit`, `CircuitNet`                                                                                                                                                                                                                                                        |
+| [devices](devices/)          | Physical device models        | [linear](devices/linear/README.md), [nonlinear](devices/nonlinear/README.md), [composite](devices/composite/README.md), [descriptors](devices/descriptors/README.md)                                                                                                           |
+| [topologies](topologies/)    | Pre-built circuits            | [gates](topologies/gates/README.md), [filters](topologies/filters/README.md), [amplifiers](topologies/amplifiers/README.md)                                                                                                                                                    |
+| [chips](chips/)              | Chip-scale assemblies         | [intel4004](chips/intel4004/README.md)                                                                                                                                                                                                                                         |
 
 ---
 
@@ -71,6 +71,7 @@ physics.
 | [transient](algorithms/transient/README.md)         | Time-domain integration loop (Backward Euler / Trapezoidal / GEAR2)         |
 | [companions](algorithms/companions/README.md)       | `Geq` + `Ieq` companion stamps for capacitors and inductors                 |
 | [spice/ngspice](algorithms/spice/ngspice/README.md) | NGSPICE bridge for cross-validation (verification only)                     |
+| [switchlevel](algorithms/switchlevel/README.md)     | Event-driven evaluation of a network of on/off transistors, with no matrix  |
 
 ### circuit/
 
