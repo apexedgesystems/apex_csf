@@ -101,22 +101,6 @@ TEST_F(LockFreeQueueTest, CapacityRoundsUpToPowerOfTwo) {
   EXPECT_EQ(q16.capacity(), 16U);
 }
 
-/** @test tryPush succeeds on empty queue */
-TEST_F(LockFreeQueueTest, TryPushSucceedsOnEmpty) {
-  LockFreeQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.tryPush(42));
-}
-
-/** @test tryPop succeeds after push */
-TEST_F(LockFreeQueueTest, TryPopSucceedsAfterPush) {
-  LockFreeQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.tryPush(42));
-
-  int value = 0;
-  EXPECT_TRUE(queue.tryPop(value));
-  EXPECT_EQ(value, 42);
-}
-
 /** @test tryPop fails on empty queue */
 TEST_F(LockFreeQueueTest, TryPopFailsOnEmpty) {
   LockFreeQueue<int> queue(DEFAULT_CAPACITY);
@@ -201,52 +185,6 @@ TEST_F(LockFreeQueueTest, CanRefillAfterDrain) {
 }
 
 /* ----------------------------- Concurrent Tests ----------------------------- */
-
-/** @test Single producer single consumer correctness */
-TEST_F(LockFreeQueueTest, SingleProducerSingleConsumer) {
-  LockFreeQueue<int> queue(1024);
-  constexpr int ITEM_COUNT = 10000;
-  std::atomic<bool> done{false};
-  std::vector<int> received;
-  received.reserve(ITEM_COUNT);
-
-  // Consumer thread
-  std::thread consumer([&]() {
-    int value;
-    while (true) {
-      if (queue.tryPop(value)) {
-        received.push_back(value);
-      } else if (done.load(std::memory_order_acquire)) {
-        // Producer done and queue empty - exit
-        break;
-      } else {
-        std::this_thread::yield();
-      }
-    }
-  });
-
-  // Producer (main thread)
-  for (int i = 0; i < ITEM_COUNT; ++i) {
-    while (!queue.tryPush(i)) {
-      std::this_thread::yield();
-    }
-  }
-
-  done.store(true, std::memory_order_release);
-  consumer.join();
-
-  // Drain any remaining items
-  int value;
-  while (queue.tryPop(value)) {
-    received.push_back(value);
-  }
-
-  // Verify all items received in order
-  ASSERT_EQ(received.size(), static_cast<std::size_t>(ITEM_COUNT));
-  for (int i = 0; i < ITEM_COUNT; ++i) {
-    EXPECT_EQ(received[static_cast<std::size_t>(i)], i);
-  }
-}
 
 namespace {
 

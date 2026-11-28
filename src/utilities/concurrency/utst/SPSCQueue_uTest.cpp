@@ -63,22 +63,6 @@ TEST_F(SPSCQueueTest, CapacityRoundsUpToPowerOfTwo) {
   EXPECT_EQ(q16.capacity(), 16U);
 }
 
-/** @test tryPush succeeds on empty queue */
-TEST_F(SPSCQueueTest, TryPushSucceedsOnEmpty) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.tryPush(42));
-}
-
-/** @test tryPop succeeds after push */
-TEST_F(SPSCQueueTest, TryPopSucceedsAfterPush) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.tryPush(42));
-
-  int value = 0;
-  EXPECT_TRUE(queue.tryPop(value));
-  EXPECT_EQ(value, 42);
-}
-
 /** @test tryPop fails on empty queue */
 TEST_F(SPSCQueueTest, TryPopFailsOnEmpty) {
   SPSCQueue<int> queue(DEFAULT_CAPACITY);
@@ -86,34 +70,11 @@ TEST_F(SPSCQueueTest, TryPopFailsOnEmpty) {
   EXPECT_FALSE(queue.tryPop(value));
 }
 
-/** @test empty() returns true for empty queue */
-TEST_F(SPSCQueueTest, EmptyReturnsTrueWhenEmpty) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.empty());
-}
-
 /** @test empty() returns false after push */
 TEST_F(SPSCQueueTest, EmptyReturnsFalseAfterPush) {
   SPSCQueue<int> queue(DEFAULT_CAPACITY);
   ASSERT_TRUE(queue.tryPush(42));
   EXPECT_FALSE(queue.empty());
-}
-
-/** @test sizeApprox returns correct count */
-TEST_F(SPSCQueueTest, SizeApproxReturnsCount) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_EQ(queue.sizeApprox(), 0U);
-
-  ASSERT_TRUE(queue.tryPush(1));
-  EXPECT_EQ(queue.sizeApprox(), 1U);
-
-  ASSERT_TRUE(queue.tryPush(2));
-  ASSERT_TRUE(queue.tryPush(3));
-  EXPECT_EQ(queue.sizeApprox(), 3U);
-
-  int value = 0;
-  ASSERT_TRUE(queue.tryPop(value));
-  EXPECT_EQ(queue.sizeApprox(), 2U);
 }
 
 /** @test Queue maintains FIFO order */

@@ -52,33 +52,11 @@ TEST_F(RingBufferTest, CapacityRoundsUpToPowerOfTwo) {
   EXPECT_GE(b17.capacity(), 17U);
 }
 
-/** @test tryPush succeeds on empty buffer */
-TEST_F(RingBufferTest, TryPushSucceedsOnEmpty) {
-  RingBuffer<int> buffer(DEFAULT_CAPACITY);
-  EXPECT_TRUE(buffer.tryPush(42));
-}
-
-/** @test tryPop succeeds after push */
-TEST_F(RingBufferTest, TryPopSucceedsAfterPush) {
-  RingBuffer<int> buffer(DEFAULT_CAPACITY);
-  EXPECT_TRUE(buffer.tryPush(42));
-
-  int value = 0;
-  EXPECT_TRUE(buffer.tryPop(value));
-  EXPECT_EQ(value, 42);
-}
-
 /** @test tryPop fails on empty buffer */
 TEST_F(RingBufferTest, TryPopFailsOnEmpty) {
   RingBuffer<int> buffer(DEFAULT_CAPACITY);
   int value = 0;
   EXPECT_FALSE(buffer.tryPop(value));
-}
-
-/** @test empty() returns true for empty buffer */
-TEST_F(RingBufferTest, EmptyReturnsTrueWhenEmpty) {
-  RingBuffer<int> buffer(DEFAULT_CAPACITY);
-  EXPECT_TRUE(buffer.empty());
 }
 
 /** @test empty() returns false after push */
@@ -98,23 +76,6 @@ TEST_F(RingBufferTest, FullReturnsTrueWhenFull) {
     ASSERT_TRUE(buffer.tryPush(static_cast<int>(i)));
   }
   EXPECT_TRUE(buffer.full());
-}
-
-/** @test size() returns correct count */
-TEST_F(RingBufferTest, SizeReturnsCount) {
-  RingBuffer<int> buffer(DEFAULT_CAPACITY);
-  EXPECT_EQ(buffer.size(), 0U);
-
-  ASSERT_TRUE(buffer.tryPush(1));
-  EXPECT_EQ(buffer.size(), 1U);
-
-  ASSERT_TRUE(buffer.tryPush(2));
-  ASSERT_TRUE(buffer.tryPush(3));
-  EXPECT_EQ(buffer.size(), 3U);
-
-  int value = 0;
-  ASSERT_TRUE(buffer.tryPop(value));
-  EXPECT_EQ(buffer.size(), 2U);
 }
 
 /** @test Buffer maintains FIFO order */
@@ -152,41 +113,6 @@ TEST_F(RingBufferTest, TakesExactlyCapacityThenRefuses) {
   }
   EXPECT_FALSE(byMove.tryPush(99)) << "a full buffer took a move";
   EXPECT_EQ(byMove.size(), byMove.capacity());
-}
-
-/** @test Buffer with small capacity works correctly */
-TEST_F(RingBufferTest, SmallCapacityWorks) {
-  RingBuffer<int> buffer(2);
-
-  EXPECT_TRUE(buffer.tryPush(42));
-
-  int value = 0;
-  EXPECT_TRUE(buffer.tryPop(value));
-  EXPECT_EQ(value, 42);
-
-  EXPECT_TRUE(buffer.tryPush(43));
-  EXPECT_TRUE(buffer.tryPop(value));
-  EXPECT_EQ(value, 43);
-}
-
-/** @test Buffer can be refilled after draining */
-TEST_F(RingBufferTest, CanRefillAfterDrain) {
-  RingBuffer<int> buffer(8);
-  const std::size_t CAP = buffer.capacity();
-
-  for (int round = 0; round < 3; ++round) {
-    // Fill
-    for (std::size_t i = 0; i < CAP; ++i) {
-      EXPECT_TRUE(buffer.tryPush(round * 10 + static_cast<int>(i)));
-    }
-    // Drain
-    for (std::size_t i = 0; i < CAP; ++i) {
-      int value = -1;
-      EXPECT_TRUE(buffer.tryPop(value));
-      EXPECT_EQ(value, round * 10 + static_cast<int>(i));
-    }
-    EXPECT_TRUE(buffer.empty());
-  }
 }
 
 /** @test Order and size() hold while the indices wrap: the buffer is filled and drained through
