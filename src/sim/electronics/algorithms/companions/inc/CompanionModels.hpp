@@ -521,6 +521,45 @@ public:
   }
 
   /**
+   * @brief Stamp all companion models into a sparse system through declared entries.
+   *
+   * The same stamp as stampAll(): each companion's conductance goes into
+   * matrix entries declared once for this system, instead of the list of
+   * triplets the system sorts into its matrix on every assembly. The
+   * entries are declared on the first call for a system and again when
+   * companions have been added since.
+   *
+   * @note RT-safe after the first call for a system, which allocates.
+   */
+  void stampAllDeclared(MnaSystemSparse& mna, double dt,
+                        IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) {
+    const std::size_t COUNT = capacitors_.size() + inductors_.size();
+    if (declaredFor_ != &mna || declared_.size() != COUNT) {
+      declared_.clear();
+      declared_.reserve(COUNT);
+      for (const auto& cap : capacitors_) {
+        declared_.push_back(mna.declareConductance(cap.posNet, cap.negNet));
+      }
+      for (const auto& ind : inductors_) {
+        declared_.push_back(mna.declareConductance(ind.posNet, ind.negNet));
+      }
+      declaredFor_ = &mna;
+    }
+    GearWeightsOfPass gear(dt);
+    std::size_t index = 0;
+    for (const auto& cap : capacitors_) {
+      const CompanionTerms TERMS = cap.terms(dt, method, gear.of(cap.prevStep));
+      mna.addConductance(declared_[index++], TERMS.geq);
+      mna.addCurrent(cap.posNet, cap.negNet, TERMS.ieq);
+    }
+    for (const auto& ind : inductors_) {
+      const CompanionTerms TERMS = ind.terms(dt, method, gear.of(ind.prevStep));
+      mna.addConductance(declared_[index++], TERMS.geq);
+      mna.addCurrent(ind.negNet, ind.posNet, TERMS.ieq);
+    }
+  }
+
+  /**
    * @brief Stamp only conductances (for matrix building).
    *
    * Used for cached LU optimization: stamp conductances once for matrix
@@ -640,6 +679,7 @@ public:
    * so GEAR2 takes its first step from it as backward Euler.
    * @param nodeVoltages The resting state's voltages.
    * @param inductorSiemens The conductance each inductor was solved as.
+   * @note RT-safe: no allocations.
    */
   void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSiemens = 0.0) {
     const auto AT = [&nodeVoltages](NetID net) {
@@ -717,6 +757,10 @@ private:
 
   std::vector<CapacitorCompanion> capacitors_;
   std::vector<InductorCompanion> inductors_;
+  /// Entries of stampAllDeclared(), one set per companion in stamping
+  /// order, and the system they were declared in.
+  std::vector<MnaSystemSparse::ConductanceEntries> declared_;
+  const MnaSystemSparse* declaredFor_ = nullptr;
 };
 
 } // namespace sim::electronics::algorithms::companions

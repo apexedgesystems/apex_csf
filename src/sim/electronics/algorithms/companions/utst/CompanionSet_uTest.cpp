@@ -452,3 +452,106 @@ TEST(CompanionSetDeterminismTest, StampAllIsRepeatable) {
     EXPECT_DOUBLE_EQ(rhs(first, 1), rhs(repeat, 1));
   }
 }
+
+/* ----------------------------- Declared Entries ----------------------------- */
+
+namespace {
+
+/** @brief 10 V through 1 kOhm onto a net, solved with the companions stamped by @p stamp. */
+template <typename Stamp> std::vector<double> solveDivider(Stamp stamp) {
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  mna.addVoltageSource(1, 0, 10.0);
+  mna.addConductance(1, 2, 1e-3);
+  mna.addConductance(2, 3, 1e-3);
+  stamp(mna);
+  EXPECT_TRUE(mna.factorize());
+  return mna.solve().nodeVoltages;
+}
+
+} // namespace
+
+/**
+ * @test Stamping through declared entries solves to the same voltages as stamping directly.
+ *
+ * A capacitor to ground, one between two nets, and an inductor to ground,
+ * each with a history, at one step length.
+ */
+TEST(CompanionSetTest, DeclaredEntriesStampLikeDirectStamps) {
+  CompanionSet set;
+  set.addCapacitor(2, 0, 1e-9);
+  set.addCapacitor(2, 3, 2e-9);
+  set.addInductor(3, 0, 1e-3);
+  set.capacitor(0).prevVoltage = 2.0;
+  set.capacitor(1).prevVoltage = -1.0;
+  const double DT = 1e-6;
+
+  const auto DIRECT = solveDivider(
+      [&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) { set.stampAll(mna, DT); });
+  const auto DECLARED = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+    set.stampAllDeclared(mna, DT);
+  });
+  ASSERT_EQ(DIRECT.size(), DECLARED.size());
+  for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+    EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
+  }
+  // The circuit is not trivial: the two free nets sit at different voltages.
+  EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
+}
+
+/**
+ * @test By each method, declared entries stamp what direct stamps do for
+ *       elements with two steps of history and a step of another length.
+ *
+ * The step that follows two of 1 us is 0.25 us, so GEAR2 stamps with the
+ * weights of a changed step and the trapezoidal rule with each element's
+ * kept current.
+ */
+TEST(CompanionSetTest, DeclaredEntriesStampLikeDirectStampsByEveryMethod) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::BACKWARD_EULER, IntegrationMethod::TRAPEZOIDAL,
+        IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    CompanionSet set;
+    set.addCapacitor(2, 0, 1e-9);
+    set.addCapacitor(2, 3, 2e-9);
+    set.addInductor(3, 0, 1e-3);
+    set.updateAll({0.0, 5.0, 2.0, -1.0}, 1e-6, METHOD);
+    set.updateAll({0.0, 5.0, 2.5, -0.5}, 1e-6, METHOD);
+    const double DT = 2.5e-7;
+
+    const auto DIRECT = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+      set.stampAll(mna, DT, METHOD);
+    });
+    const auto DECLARED =
+        solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+          set.stampAllDeclared(mna, DT, METHOD);
+        });
+    ASSERT_EQ(DIRECT.size(), DECLARED.size());
+    for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+      EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
+    }
+    EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
+  }
+}
+
+/** @test A companion added after the entries were declared is stamped from the next call on,
+ * and a second system gets its own entries. */
+TEST(CompanionSetTest, DeclaredEntriesFollowAddedCompanionsAndNewSystems) {
+  CompanionSet set;
+  set.addCapacitor(2, 0, 1e-9);
+  const double DT = 1e-6;
+  (void)solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+    set.stampAllDeclared(mna, DT);
+  });
+
+  set.addCapacitor(3, 0, 5e-9);
+  set.capacitor(1).prevVoltage = 4.0;
+  const auto DIRECT = solveDivider(
+      [&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) { set.stampAll(mna, DT); });
+  const auto DECLARED = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+    set.stampAllDeclared(mna, DT);
+  });
+  for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+    EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
+  }
+}
