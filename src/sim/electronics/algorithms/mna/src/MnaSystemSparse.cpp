@@ -397,7 +397,7 @@ void MnaSystemSparse::buildRhsVector() {
 
 /* ----------------------------- Factorize ----------------------------- */
 
-bool MnaSystemSparse::factorize() {
+bool MnaSystemSparse::factorize(GrowthCheck check) {
   buildCsc();
   buildRhsVector();
   // A solve copies the right-hand side here. Sized now, solveInto() allocates
@@ -414,22 +414,42 @@ bool MnaSystemSparse::factorize() {
   // keeps the pivot order and redoes the numeric work only. This is every
   // Newton iteration after the first, where the structure is stable and the
   // values change.
-  if (kluNumeric_ != nullptr &&
-      klu_refactor(cscAp_.data(), cscAi_.data(), cscAx_.data(), kluSymbolic_, kluNumeric_,
-                   &kluCommon_) != 0 &&
-      keptOrderSuits()) {
-    // The values of declared entries are not copied on this path, which a
-    // Newton iteration takes every time: tripletsMatch() then has nothing to
-    // hold them against.
-    factoredEntriesHeld_ = false;
-    markFactorized();
-    return true;
+  if (kluNumeric_ != nullptr && klu_refactor(cscAp_.data(), cscAi_.data(), cscAx_.data(),
+                                             kluSymbolic_, kluNumeric_, &kluCommon_) != 0) {
+    growthUnmeasured_ = check == GrowthCheck::LATER;
+    if (growthUnmeasured_ || keptOrderSuits()) {
+      // The values of declared entries are not copied on this path, which a
+      // Newton iteration takes every time: tripletsMatch() then has nothing
+      // to hold them against.
+      factoredEntriesHeld_ = false;
+      markFactorized();
+      return true;
+    }
   }
 
   // No numeric factor, or a pivot order given up for these values (a zero
   // pivot, a growth that cannot be measured or is below the floor): pivot
   // anew.
   return factorNumeric();
+}
+
+bool MnaSystemSparse::confirmFactors() {
+  if (!growthUnmeasured_) {
+    return true;
+  }
+  // The matrix the factors were computed from is still in the CSC arrays:
+  // only the next factorize() writes them.
+  growthUnmeasured_ = false;
+  if (keptOrderSuits()) {
+    return true;
+  }
+  klu_free_numeric(&kluNumeric_, &kluCommon_);
+  kluNumeric_ = nullptr;
+  factorized_ = false;
+  stampsAreFactors_ = false;
+  factoredTripletsHeld_ = false;
+  factoredEntriesHeld_ = false;
+  return false;
 }
 
 bool MnaSystemSparse::keptOrderSuits() {
@@ -472,6 +492,7 @@ bool MnaSystemSparse::factorNumeric() {
   stampsAreFactors_ = false;
   factoredTripletsHeld_ = false;
   factoredEntriesHeld_ = false;
+  growthUnmeasured_ = false;
 
   // KLU returns no factor for a singular matrix.
   kluNumeric_ = klu_factor(cscAp_.data(), cscAi_.data(), cscAx_.data(), kluSymbolic_, &kluCommon_);
@@ -487,6 +508,12 @@ bool MnaSystemSparse::factorNumeric() {
 }
 
 bool MnaSystemSparse::tripletsMatch() const {
+  // Factors whose growth is unmeasured are not offered for another
+  // right-hand side: the factorize() that follows measures or pivots anew.
+  if (growthUnmeasured_) {
+    return false;
+  }
+
   // A voltage source's nets place rows and columns of the matrix; its value
   // is in the right-hand side only. cachedVsourceRc_ holds the sources of the
   // pattern last built, which is the pattern of the factors in hand.

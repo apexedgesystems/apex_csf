@@ -635,6 +635,104 @@ TEST(MnaSystemSparseTest, FactorizeRepivotsWhenKeptOrderGrowsItsPivots) {
   }
 }
 
+/**
+ * @test factorize(GrowthCheck::LATER) leaves the growth of a kept pivot order
+ *       to confirmFactors(), which gives up factors that fail it.
+ *
+ * The matrices are those of the test above. With e = 1e-20 the kept order
+ * returns v = [0, 1] for [1, 1]: that is what an unmeasured factorization
+ * can hand back, and why confirmFactors() is owed. It refuses those factors:
+ * no solve succeeds until the next factorize(), which pivots anew. With
+ * e = 1e-6 the kept order passes and stays.
+ */
+TEST(MnaSystemSparseTest, GrowthLeftForLaterIsMeasuredByConfirmFactors) {
+  const auto STAMP = [](auto& system, double first, double last) {
+    system.addMatrixEntry(1, 1, first);
+    system.addMatrixEntry(1, 2, 1.0);
+    system.addMatrixEntry(2, 1, 1.0);
+    system.addMatrixEntry(2, 2, last);
+    system.addCurrent(1, 0, 1.0);
+    system.addCurrent(2, 0, 2.0);
+  };
+  using GrowthCheck = MnaSystemSparse::GrowthCheck;
+
+  // Below the floor: usable unmeasured, wrong, and refused when measured.
+  {
+    MnaSystemSparse mna(3);
+    EXPECT_TRUE(mna.confirmFactors()) << "nothing factored, nothing to measure";
+    STAMP(mna, 1.0, 2.0);
+    ASSERT_TRUE(mna.factorize(GrowthCheck::LATER));
+    EXPECT_TRUE(mna.confirmFactors()) << "pivoted anew, nothing to measure";
+
+    mna.clearStamps();
+    STAMP(mna, 1e-20, 1.0);
+    ASSERT_TRUE(mna.factorize(GrowthCheck::LATER));
+    EXPECT_FALSE(mna.tripletsMatch()) << "unmeasured factors are not offered for reuse";
+    const auto UNMEASURED = mna.solve();
+    ASSERT_TRUE(UNMEASURED.success);
+    EXPECT_NEAR(UNMEASURED.nodeVoltages[1], 0.0, 1e-12);
+
+    EXPECT_FALSE(mna.confirmFactors());
+    EXPECT_FALSE(mna.isFactorized());
+    EXPECT_FALSE(mna.solve().success);
+    EXPECT_TRUE(mna.confirmFactors()) << "the refused factors are gone";
+
+    // The stamps are still those of the refused factors.
+    ASSERT_TRUE(mna.factorize(GrowthCheck::LATER));
+    EXPECT_TRUE(mna.confirmFactors());
+    const auto RESULT = mna.solve();
+    ASSERT_TRUE(RESULT.success) << RESULT.errorMessage;
+    EXPECT_NEAR(RESULT.nodeVoltages[1], 1.0, 1e-12);
+    EXPECT_NEAR(RESULT.nodeVoltages[2], 1.0, 1e-12);
+  }
+
+  // Above the floor: measured once, kept.
+  {
+    MnaSystemSparse mna(3);
+    STAMP(mna, 1.0, 2.0);
+    ASSERT_TRUE(mna.factorize());
+    mna.clearStamps();
+    STAMP(mna, 1e-6, 1.0);
+    ASSERT_TRUE(mna.factorize(GrowthCheck::LATER));
+    EXPECT_TRUE(mna.confirmFactors());
+    EXPECT_TRUE(mna.isFactorized());
+    EXPECT_TRUE(mna.tripletsMatch());
+    const auto RESULT = mna.solve();
+    ASSERT_TRUE(RESULT.success) << RESULT.errorMessage;
+    EXPECT_NEAR(RESULT.nodeVoltages[1], 1.0 / (1.0 - 1e-6), 1e-8);
+  }
+
+  // Measured at once, the default, the same values are pivoted anew.
+  {
+    MnaSystemSparse mna(3);
+    STAMP(mna, 1.0, 2.0);
+    ASSERT_TRUE(mna.factorize());
+    mna.clearStamps();
+    STAMP(mna, 1e-20, 1.0);
+    ASSERT_TRUE(mna.factorize());
+    EXPECT_TRUE(mna.confirmFactors());
+    EXPECT_NEAR(mna.solve().nodeVoltages[1], 1.0, 1e-12);
+  }
+
+  // Factors pivoted anew owe no measurement, whatever was left before them:
+  // a kept order left unmeasured, then another pattern, which is analysed
+  // and pivoted.
+  {
+    MnaSystemSparse mna(3);
+    STAMP(mna, 1.0, 2.0);
+    ASSERT_TRUE(mna.factorize());
+    mna.clearStamps();
+    STAMP(mna, 1e-6, 1.0);
+    ASSERT_TRUE(mna.factorize(GrowthCheck::LATER));
+    ASSERT_FALSE(mna.tripletsMatch());
+    mna.clearStamps();
+    STAMP(mna, 1e-6, 1.0);
+    mna.addVoltageSource(2, 0, 1.0);
+    ASSERT_TRUE(mna.factorize(GrowthCheck::LATER));
+    EXPECT_TRUE(mna.tripletsMatch());
+  }
+}
+
 /** @test The same conductances with the voltage source on another net are another matrix. */
 TEST(MnaSystemSparseTest, TripletsMatchFalseWhenVoltageSourceMoved) {
   MnaSystemSparse mna(4);

@@ -196,6 +196,12 @@ public:
 
   /* ----------------------------- Solve ----------------------------- */
 
+  /** @brief When factorize() measures the pivot growth of a kept pivot order. */
+  enum class GrowthCheck {
+    NOW,   ///< Before it returns: the factors it leaves are fit to rely on.
+    LATER, ///< At confirmFactors(), owed before a solution is relied on.
+  };
+
   /**
    * @brief Build sparse matrix from stamped triplets and factorize.
    *
@@ -219,11 +225,30 @@ public:
    * solveInto() on the factors allocates nothing. solve() still allocates
    * the vectors it returns.
    *
+   * With GrowthCheck::LATER the growth of a kept pivot order is not measured
+   * here: the factors serve for solves whose results are not relied on, and
+   * confirmFactors() is owed before one is. A Newton iteration asks for this,
+   * where only the factors of the iterate that settles carry the solution.
+   *
+   * @param check When the growth of a kept pivot order is measured.
    * @return true on success, false if matrix is singular.
    *
    * @note NOT RT-safe: allocates and factorizes.
    */
-  bool factorize();
+  bool factorize(GrowthCheck check = GrowthCheck::NOW);
+
+  /**
+   * @brief Measure the pivot growth that factorize(GrowthCheck::LATER) left.
+   *
+   * @return true when the factors in hand are measured and pass, or need no
+   *         measurement (pivoted anew, measured already, or none in hand).
+   *         false when the growth cannot be measured or is below the floor:
+   *         the factors are given up, solves fail, and the next factorize()
+   *         pivots anew.
+   *
+   * @note NOT RT-safe when it gives the factors up: frees them.
+   */
+  [[nodiscard]] bool confirmFactors();
 
   /**
    * @brief Solve with pre-factorized matrix (fast, O(nnz)).
@@ -374,7 +399,9 @@ public:
    * A system with declared entries also needs their values to be those
    * of the factors. They are copied at a full numeric factorization only:
    * after a factorization that kept its pivot order, such a system does
-   * not match.
+   * not match. Nor does any system whose factors keep a pivot order of
+   * unmeasured growth (factorize(GrowthCheck::LATER) with no confirmFactors()
+   * since).
    *
    * @return true if the factors in hand belong to the current stamps.
    * @note RT-safe: compares, no allocation.
@@ -459,6 +486,7 @@ private:
   std::vector<CooEntry> factoredTriplets_; ///< That list, set aside when the stamps were cleared.
   bool factoredTripletsHeld_ = false; ///< factoredTriplets_ are the stamps of the current factors.
   bool analysisCurrent_ = false;      ///< The symbolic analysis describes the current CSC pattern.
+  bool growthUnmeasured_ = false; ///< The factors keep a pivot order whose growth is unmeasured.
 
   klu_symbolic* kluSymbolic_ = nullptr; ///< KLU symbolic analysis (elimination tree).
   klu_numeric* kluNumeric_ = nullptr;   ///< KLU numeric factorization (LU factors).
