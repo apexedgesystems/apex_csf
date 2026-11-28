@@ -181,6 +181,12 @@ public:
    * The results vector is pre-allocated to params.size() before
    * workers start. Each worker writes to its own slot (no contention).
    *
+   * Calls that overlap on one driver share its pool, which queues one task
+   * per worker. A call the pool takes fewer tasks from completes every run
+   * with that many workers (MonteCarloResults::threadCount says how many).
+   *
+   * @throws std::runtime_error when the pool takes none of the call's tasks;
+   *         no run has been made.
    * @note NOT RT-safe: Allocates, blocks on latch.
    */
   [[nodiscard]] MonteCarloResults<ResultT> execute(std::span<const ParamT> params) {
@@ -208,10 +214,22 @@ public:
     // Time the execution
     const auto START = std::chrono::steady_clock::now();
 
-    // Submit one work-stealing task per pool worker
+    // Submit one work-stealing task per pool worker. The pool's ring has one slot per worker
+    // and calls that overlap share it, so a task can be refused. A refused task is an arrival
+    // the latch will never see: it is counted down here, and the tasks that were taken run its
+    // share, since each one pulls runs until none is left.
+    std::uint32_t accepted = 0;
     for (std::uint32_t t = 0; t < WORKER_COUNT; ++t) {
       const concurrency::DelegateU8 TASK{workerFn, &ctx};
-      pool_->enqueueTask("mc-worker", TASK);
+      if (pool_->tryEnqueue("mc-worker", TASK) == concurrency::PoolStatus::SUCCESS) {
+        ++accepted;
+      } else {
+        latch.countDown();
+      }
+    }
+    if (accepted == 0) {
+      // No worker holds the context, so nothing is left behind.
+      throw std::runtime_error("MonteCarloDriver: the worker pool accepted none of the tasks");
     }
 
     // Wait for completion with optional progress reporting
@@ -240,7 +258,7 @@ public:
     results.wallTimeSeconds = std::chrono::duration<double>(END - START).count();
     results.completedRuns = TOTAL_RUNS - failedCount.load();
     results.failedRuns = failedCount.load();
-    results.threadCount = WORKER_COUNT;
+    results.threadCount = accepted;
 
     return results;
   }

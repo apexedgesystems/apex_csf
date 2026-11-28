@@ -268,6 +268,9 @@ any such change is called out explicitly in its entry.
   to the clock (a duration's largest value) instead of returning at once.
 - `BufferPool::release()` refuses a pointer that is not one of its buffers
   in every build; a release build used to write outside the pool.
+- `MonteCarloDriver::execute()` returns when its pool refuses a worker task
+  (calls that overlap on one driver) instead of waiting for it for good;
+  it throws when the pool takes none.
 
 ### Security
 
