@@ -32,8 +32,7 @@ using apex::concurrency::WorkerTally;
 // bit, and all zero when value-initialized.
 static_assert(std::is_aggregate_v<TaskError>);
 static_assert(std::is_trivially_copyable_v<TaskError>);
-static_assert(TaskError{}.label == nullptr && TaskError{}.errorCode == 0 &&
-              TaskError{}.status == PoolStatus::SUCCESS);
+static_assert(TaskError{}.label == nullptr && TaskError{}.errorCode == 0);
 
 namespace {
 

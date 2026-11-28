@@ -36,7 +36,7 @@ bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, Wo
         // The worker's name: the prefix and its index (15 characters and a terminator on Linux).
         std::array<char, 16> name{};
         std::snprintf(name.data(), name.size(), "%s%zu", namePrefix, started);
-        if (!applyPoolConfig(config, name.data())) {
+        if (!applyThreadConfig(config, name.data())) {
           configFailures_.fetch_add(1, std::memory_order_acq_rel);
         }
         configured.countDown();
@@ -76,7 +76,7 @@ std::queue<TaskError> PoolBase::collectErrors() {
 
 void PoolBase::recordFailure(const char* label, std::uint8_t code) {
   const std::lock_guard<std::mutex> LOCK(errorMutex_);
-  errorQueue_.push(TaskError{label, code, PoolStatus::TASK_FAILED});
+  errorQueue_.push(TaskError{label, code});
   hasErrors_.value.store(true, std::memory_order_release);
 }
 

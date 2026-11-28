@@ -185,26 +185,6 @@ private:
 #endif
 };
 
-/* ----------------------------- Convenience Overloads ----------------------------- */
-
-/**
- * @brief Apply thread configuration from PoolConfig.
- *
- * Convenience overload that accepts PoolConfig (used by ThreadPool).
- *
- * @param config Pool configuration.
- * @param threadName Optional thread name.
- * @return true if successful.
- */
-template <typename PoolConfigT>
-inline bool applyPoolConfig(const PoolConfigT& config, const char* threadName = nullptr) noexcept {
-  ThreadConfig tc{};
-  tc.policy = config.policy;
-  tc.priority = config.priority;
-  tc.affinity = config.affinity;
-  return applyThreadConfig(tc, threadName);
-}
-
 } // namespace concurrency
 } // namespace apex
 

@@ -11,6 +11,7 @@
 
 #include "src/utilities/concurrency/inc/Cache.hpp"
 #include "src/utilities/concurrency/inc/Delegate.hpp"
+#include "src/utilities/concurrency/inc/ThreadConfig.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -27,11 +28,10 @@ namespace concurrency {
 
 /**
  * @enum PoolStatus
- * @brief Status codes for thread pool operations and task errors.
+ * @brief Status codes for thread pool operations.
  */
 enum class PoolStatus : std::uint8_t {
   SUCCESS = 0,      ///< Operation completed successfully.
-  TASK_FAILED = 1,  ///< Task returned non-zero error code.
   POOL_STOPPED = 2, ///< Pool is shutting down, task rejected.
   QUEUE_FULL = 3    ///< Queue is full, task rejected (lock-free pool only).
 };
@@ -44,24 +44,14 @@ enum class PoolStatus : std::uint8_t {
  */
 struct TaskError {
   const char* label;      ///< Non-owning pointer to task label (stable storage).
-  std::uint8_t errorCode; ///< Task return code (0 = success, see PoolStatus).
-  PoolStatus status;      ///< Categorized error status.
+  std::uint8_t errorCode; ///< The task's non-zero return code.
 };
 
 /* ----------------------------- PoolConfig ----------------------------- */
 
-/**
- * @struct PoolConfig
- * @brief Configuration applied to all workers at pool construction.
- *
- * Workers are configured once at startup (not per-task), eliminating
- * 10-30us syscall overhead per task dispatch.
- */
-struct PoolConfig {
-  std::int8_t policy{0};                ///< POSIX policy (SCHED_OTHER=0, SCHED_FIFO=1, SCHED_RR=2).
-  std::int8_t priority{0};              ///< POSIX priority (0 for SCHED_OTHER, 1-99 for RT).
-  std::vector<std::uint8_t> affinity{}; ///< CPU affinity (empty = all CPUs).
-};
+/// What every worker of a pool applies to itself once, at start-up: a thread's
+/// configuration, so that no task pays the 10 to 30 microseconds of those system calls.
+using PoolConfig = ThreadConfig;
 
 /* ----------------------------- WorkerTally ----------------------------- */
 
@@ -230,7 +220,7 @@ protected:
 
   /**
    * @brief Run one task on the calling worker: count it in flight, call it,
-   *        record a non-zero return code as a TASK_FAILED error. An empty
+   *        record a non-zero return code as a TaskError. An empty
    *        delegate returns zero from its call, so it runs as a task that
    *        succeeds.
    * @param tally The calling worker's own tally.

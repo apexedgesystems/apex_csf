@@ -171,6 +171,9 @@ any such change is called out explicitly in its entry.
 - The public factorial helpers (`Factorials.hpp`: `precomputedFactorials`,
   `largeFactorial`); replace direct uses before updating. Breaking.
   ([#167](https://github.com/apexedgesystems/apex_csf/pull/167))
+- Breaking: `TaskError::status` and `PoolStatus::TASK_FAILED` (the field
+  only ever held that one value) and `applyPoolConfig()`; `PoolConfig` is
+  now an alias of `ThreadConfig`, which it duplicated.
 
 ### Fixed
 

@@ -227,15 +227,13 @@ established.
 ```cpp
 enum class PoolStatus : std::uint8_t {
   SUCCESS = 0,      ///< Operation completed successfully.
-  TASK_FAILED = 1,  ///< Task returned non-zero error code.
   POOL_STOPPED = 2, ///< Pool is shutting down, task rejected.
   QUEUE_FULL = 3    ///< Queue is full, task rejected (lock-free pool only).
 };
 
 struct TaskError {
   const char* label;      ///< Task identifier (non-owning).
-  std::uint8_t errorCode; ///< Task return code (0 = success).
-  PoolStatus status;      ///< Categorized error status.
+  std::uint8_t errorCode; ///< The task's non-zero return code.
 };
 
 class ThreadPool : public PoolBase {
@@ -777,12 +775,12 @@ Three headers hold what the pools and the queues have in common. They are
 installed with the library and included by the headers above; a user of a
 pool or a queue does not include them directly.
 
-| Header            | Holds                                                                                                                              |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `PoolConfig` and `PoolBase`: worker start-up and joining, the in-flight tally, the error queue, queries |
-| `RingIndex.hpp`   | `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)      |
-| `Deadline.hpp`    | `deadlineAfter()`: the steady-clock instant a timed wait ends at, saturating where the timeout does not fit the clock              |
-| `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it               |
+| Header            | Holds                                                                                                                                                            |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `PoolConfig` (the workers' `ThreadConfig`) and `PoolBase`: worker start-up and joining, the in-flight tally, the error queue, queries |
+| `RingIndex.hpp`   | `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)                                    |
+| `Deadline.hpp`    | `deadlineAfter()`: the steady-clock instant a timed wait ends at, saturating where the timeout does not fit the clock                                            |
+| `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it                                             |
 
 `threadsRunning()` sums every worker's finished count and then every
 started count, and reports a task in flight when the sums differ. A task

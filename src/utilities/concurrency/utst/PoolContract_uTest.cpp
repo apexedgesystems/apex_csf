@@ -266,8 +266,7 @@ TYPED_TEST(PoolContract, ReportsATaskInFlightWhileItRuns) {
   EXPECT_FALSE(held.pool.threadsRunning());
 }
 
-/** @test A task that returns a non-zero code is recorded with its label, its code and
- * TASK_FAILED. */
+/** @test A task that returns a non-zero code is recorded with its label and its code. */
 TYPED_TEST(PoolContract, CollectsAFailedTasksLabelAndCode) {
   TypeParam pool(2);
   ASSERT_EQ(pool.tryEnqueue("failing-task", {&failWith42, nullptr}), PoolStatus::SUCCESS);
@@ -278,7 +277,6 @@ TYPED_TEST(PoolContract, CollectsAFailedTasksLabelAndCode) {
   const TaskError& ERR = errors.front();
   EXPECT_STREQ(ERR.label, "failing-task");
   EXPECT_EQ(ERR.errorCode, 42);
-  EXPECT_EQ(ERR.status, PoolStatus::TASK_FAILED);
 }
 
 /** @test hasErrors() follows the error queue: false on a new pool, true once a task has failed,

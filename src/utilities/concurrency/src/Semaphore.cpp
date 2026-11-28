@@ -15,13 +15,8 @@ Semaphore::Semaphore(std::size_t initial) noexcept : count_(static_cast<std::uin
 void Semaphore::acquire() {
   for (;;) {
     // Fast path: decrement if a permit is available.
-    std::uint32_t current = count_.load(std::memory_order_relaxed);
-    while (current > 0) {
-      if (count_.compare_exchange_weak(current, current - 1, std::memory_order_acquire,
-                                       std::memory_order_relaxed)) {
-        return;
-      }
-      // current updated by CAS failure, retry the fast path.
+    if (tryAcquire()) {
+      return;
     }
 
     // Slow path: no permit. Announce as a waiter, then re-check count_ before

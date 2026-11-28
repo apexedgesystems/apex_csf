@@ -12,22 +12,26 @@ namespace concurrency {
 
 Latch::Latch(std::size_t count) noexcept : count_(count) {}
 
-void Latch::countDown(std::size_t n) {
-  std::lock_guard<std::mutex> lk(mutex_);
-  std::size_t current = count_.load(std::memory_order_relaxed);
-  if (current == 0) {
+void Latch::takeLocked(std::size_t n) {
+  const std::size_t CURRENT = count_.load(std::memory_order_relaxed);
+  if (CURRENT == 0) {
     return; // Already triggered
   }
-  std::size_t newVal = (n >= current) ? 0 : current - n;
-  // Release so a worker's writes before countDown happen-before a waiter's
-  // reads after wait() returns.
-  count_.store(newVal, std::memory_order_release);
-  if (newVal == 0) {
+  const std::size_t LEFT = (n >= CURRENT) ? 0 : CURRENT - n;
+  // Release so a worker's writes before its count-down happen-before a
+  // waiter's reads after wait() returns.
+  count_.store(LEFT, std::memory_order_release);
+  if (LEFT == 0) {
     // Notify while holding the mutex. A waiter cannot re-acquire it and return
-    // -- then destroy a stack-allocated latch -- until this call releases it,
-    // so the final countDown never touches a latch the waiter has freed.
+    // -- then destroy a stack-allocated latch -- until the caller releases it,
+    // so the final count-down never touches a latch the waiter has freed.
     cv_.notify_all();
   }
+}
+
+void Latch::countDown(std::size_t n) {
+  const std::lock_guard<std::mutex> LOCK(mutex_);
+  takeLocked(n);
 }
 
 bool Latch::tryWait() const noexcept {
@@ -52,20 +56,8 @@ void Latch::wait() {
 
 void Latch::arriveAndWait(std::size_t n) {
   std::unique_lock<std::mutex> lk(mutex_);
-  std::size_t current = count_.load(std::memory_order_relaxed);
-  if (current == 0) {
-    return; // Already triggered
-  }
-  std::size_t newVal = (n >= current) ? 0 : current - n;
-  count_.store(newVal, std::memory_order_release);
-
-  if (newVal == 0) {
-    // Notify under the lock (see countDown) so a participant cannot return and
-    // destroy the latch while another is still notifying.
-    cv_.notify_all();
-    return;
-  }
-
+  takeLocked(n);
+  // Returns at once when this arrival was the last.
   cv_.wait(lk, [this]() { return count_.load(std::memory_order_relaxed) == 0; });
 }
 

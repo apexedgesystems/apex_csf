@@ -12,10 +12,8 @@
  *  - Graceful shutdown with queue draining.
  */
 
-#include "src/utilities/concurrency/inc/Cache.hpp"
 #include "src/utilities/concurrency/inc/PoolBase.hpp"
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
@@ -94,7 +92,7 @@ private:
   std::mutex queueMutex_;                                ///< Protects taskQueue_.
   std::condition_variable queueCv_;                      ///< Worker wakeup signal.
 
-  cache::AlignCl<std::atomic<bool>> stop_{false}; ///< Stop flag, on a cache line of its own.
+  bool stop_{false}; ///< Set by shutdown(); read and written under queueMutex_.
 };
 
 } // namespace concurrency
