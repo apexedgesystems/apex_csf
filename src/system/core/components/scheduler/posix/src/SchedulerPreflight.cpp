@@ -123,33 +123,41 @@ TablePreflight analyzeTaskTable(const std::vector<TaskEntry>& entries,
   for (std::size_t slot = 0; slot < schedule.size(); ++slot) {
     const auto& slotList = schedule[slot];
 
-    // The span of the slot, in seconds, and whether it is within budget.
-    std::uint64_t span = 1;
+    // How many of the slot's tasks are paced over several seconds. All
+    // of them are counted before anything is decided: one paced task
+    // meets everything else on its slot whenever it runs, so taking them
+    // all as due is exact and needs no walk; two or more need the walk.
     std::size_t paced = 0;
-    bool exact = true;
     for (const std::size_t IDX : slotList) {
-      const std::uint64_t D = entries[IDX].config.freqD;
-      if (D <= 1U) {
-        continue;
-      }
-      ++paced;
-      span = span / gcd(span, D) * D;
-      if (span > budget) {
-        exact = false;
-        break;
+      if (entries[IDX].config.freqD > 1U) {
+        ++paced;
       }
     }
-    // One paced task meets everything else on its slot whenever it runs:
-    // taking them all as due is exact and needs no walk.
-    if (paced <= 1U) {
-      span = 1;
-      exact = true;
-    } else if (exact) {
-      budget -= span;
-    } else {
-      span = 1;
-      if (out.boundedSlots < 0xFFFFU) {
-        ++out.boundedSlots;
+
+    // The span of the walk, in seconds, and whether the budget covers it.
+    // A slot it does not cover is taken once with every task due and is
+    // counted as an upper bound.
+    std::uint64_t span = 1;
+    bool exact = true;
+    if (paced > 1U) {
+      for (const std::size_t IDX : slotList) {
+        const std::uint64_t D = entries[IDX].config.freqD;
+        if (D <= 1U) {
+          continue;
+        }
+        span = span / gcd(span, D) * D;
+        if (span > budget) {
+          exact = false;
+          break;
+        }
+      }
+      if (exact) {
+        budget -= span;
+      } else {
+        span = 1;
+        if (out.boundedSlots < 0xFFFFU) {
+          ++out.boundedSlots;
+        }
       }
     }
 

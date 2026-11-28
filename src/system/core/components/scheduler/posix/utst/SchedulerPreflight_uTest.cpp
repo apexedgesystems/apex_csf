@@ -271,6 +271,53 @@ TEST(SchedulerPreflightTest, ASlotPastTheBudgetIsAnUpperBoundAndItsOrderHazardWa
   EXPECT_EQ(EXACT.chainOrder, PreflightVerdict::FAIL) << "seconds 0, 6, 12 hold both";
 }
 
+/**
+ * @test A paced task whose own pace is past the budget, listed ahead of
+ *       another paced task: the slot is an upper bound, counted as one,
+ *       and the order hazard it shows warns. The two never meet (ticks
+ *       200000 k and 10 + 20 k at 10 Hz), so a FAIL would be false.
+ *       Listed in phase order the same slot shows no order hazard.
+ */
+TEST(SchedulerPreflightTest, APacePastTheBudgetListedFirstIsStillAnUpperBound) {
+  std::atomic<int> counter{1};
+  std::vector<TaskEntry> entries;
+  entries.push_back(makePaced(&counter, 2, 1, 20000, 0));
+  entries.push_back(makePaced(&counter, 1, 1, 2, 10));
+
+  const auto P = analyzeTaskTable(entries, onSlotZero(10, {0U, 1U}), {1U});
+  EXPECT_EQ(P.boundedSlots, 1U);
+  EXPECT_EQ(P.chainOrder, PreflightVerdict::WARN) << "an upper bound reported as an exact FAIL";
+  EXPECT_EQ(P.chainOrderViolations, 0U);
+
+  const auto ORDERED = analyzeTaskTable(entries, onSlotZero(10, {1U, 0U}), {1U});
+  EXPECT_EQ(ORDERED.boundedSlots, 1U);
+  EXPECT_EQ(ORDERED.chainOrder, PreflightVerdict::PASS);
+}
+
+/**
+ * @test The budget runs out part way through a table. At 1 kHz two tasks
+ *       at 1000 runs in 17 seconds, a tick apart, share every slot and
+ *       never a cycle (ticks 17 k and 1 + 17 k). Each slot's walk is 17
+ *       instants, so the budget covers 963 slots; the other 37 are upper
+ *       bounds, counted, and their order hazard warns.
+ */
+TEST(SchedulerPreflightTest, SlotsAfterTheBudgetIsSpentAreUpperBounds) {
+  std::atomic<int> counter{1};
+  std::vector<TaskEntry> entries;
+  entries.push_back(makePaced(&counter, 2, 1000, 17, 0));
+  entries.push_back(makePaced(&counter, 1, 1000, 17, 1));
+  for (const bool LATER_FIRST : {true, false}) {
+    std::vector<std::vector<std::size_t>> schedule(
+        1000, LATER_FIRST ? std::vector<std::size_t>{0U, 1U} : std::vector<std::size_t>{1U, 0U});
+    const auto P = analyzeTaskTable(entries, schedule, {1U});
+
+    EXPECT_EQ(P.boundedSlots, 37U);
+    EXPECT_EQ(P.chainOrderViolations, 0U)
+        << "an order hazard counted between tasks that never meet";
+    EXPECT_EQ(P.chainOrder, LATER_FIRST ? PreflightVerdict::WARN : PreflightVerdict::PASS);
+  }
+}
+
 /* ----------------------------- Counts at their limit ----------------------------- */
 
 /**
