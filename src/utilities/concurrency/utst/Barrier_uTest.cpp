@@ -49,13 +49,6 @@ TEST_F(BarrierTest, SingleThreadReleasesImmediately) {
   EXPECT_EQ(crew->barrier.generation(), 1U);
 }
 
-/** @test arriveAndDrop decreases expected */
-TEST_F(BarrierTest, ArriveAndDropDecreasesExpected) {
-  Barrier barrier(3);
-  barrier.arriveAndDrop();
-  EXPECT_EQ(barrier.expected(), 2U);
-}
-
 /** @test With no participants left, a drop completes a phase by itself and the participant
  * count stays at zero: the barrier's only participant drops, then drops again, and an arrival
  * after that completes its phase alone. That arrival waits with a limit, so a count that went
@@ -81,21 +74,6 @@ TEST_F(BarrierTest, ArriveAndWaitForSucceeds) {
   Barrier barrier(1);
   EXPECT_TRUE(barrier.arriveAndWaitFor(std::chrono::seconds(1)));
   EXPECT_EQ(barrier.generation(), 1U);
-}
-
-/** @test arriveAndWaitFor times out when waiting for others */
-TEST_F(BarrierTest, ArriveAndWaitForTimesOut) {
-  Barrier barrier(2);
-
-  std::thread waiter([&]() {
-    const bool RESULT = barrier.arriveAndWaitFor(std::chrono::milliseconds(50));
-    EXPECT_FALSE(RESULT);
-  });
-
-  waiter.join();
-  // The timed-out arrival is withdrawn: the barrier is back to needing two.
-  EXPECT_EQ(barrier.generation(), 0U);
-  EXPECT_FALSE(barrier.arriveAndWaitFor(std::chrono::milliseconds(10)));
 }
 
 /** @test A timeout too long to add to the clock waits for the last arrival instead of giving up

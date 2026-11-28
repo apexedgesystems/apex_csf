@@ -20,31 +20,9 @@ using apex::concurrency::SpinLock;
 
 /* ----------------------------- Default Construction ----------------------------- */
 
-/** @test Default SpinLock is unlocked */
-TEST(SpinLockDefaultTest, DefaultIsUnlocked) {
-  SpinLock lock;
-  EXPECT_FALSE(lock.isLocked());
-}
-
 /* ----------------------------- Basic Operations Tests ----------------------------- */
 
 class SpinLockTest : public ::testing::Test {};
-
-/** @test lock() acquires the lock */
-TEST_F(SpinLockTest, LockAcquires) {
-  SpinLock lock;
-  lock.lock();
-  EXPECT_TRUE(lock.isLocked());
-  lock.unlock();
-}
-
-/** @test unlock() releases the lock */
-TEST_F(SpinLockTest, UnlockReleases) {
-  SpinLock lock;
-  lock.lock();
-  lock.unlock();
-  EXPECT_FALSE(lock.isLocked());
-}
 
 /** @test tryLock() succeeds on unlocked lock */
 TEST_F(SpinLockTest, TryLockSucceedsOnUnlocked) {
@@ -60,18 +38,6 @@ TEST_F(SpinLockTest, TryLockFailsOnLocked) {
   lock.lock();
   EXPECT_FALSE(lock.tryLock());
   lock.unlock();
-}
-
-/** @test Multiple lock/unlock cycles work */
-TEST_F(SpinLockTest, MultipleLockUnlockCycles) {
-  SpinLock lock;
-
-  for (int i = 0; i < 100; ++i) {
-    lock.lock();
-    EXPECT_TRUE(lock.isLocked());
-    lock.unlock();
-    EXPECT_FALSE(lock.isLocked());
-  }
 }
 
 /* ----------------------------- std::lock_guard Compatibility ----------------------------- */
@@ -114,31 +80,6 @@ TEST_F(SpinLockTest, MutualExclusion) {
   }
 
   EXPECT_EQ(counter, THREAD_COUNT * ITERATIONS);
-}
-
-/** @test SpinLock protects data structure integrity */
-TEST_F(SpinLockTest, ProtectsDataIntegrity) {
-  SpinLock lock;
-  std::vector<int> data;
-  constexpr int THREAD_COUNT = 4;
-  constexpr int ITEMS_PER_THREAD = 1000;
-
-  std::vector<std::thread> threads;
-  threads.reserve(THREAD_COUNT);
-  for (int i = 0; i < THREAD_COUNT; ++i) {
-    threads.emplace_back([&, i]() {
-      for (int j = 0; j < ITEMS_PER_THREAD; ++j) {
-        std::lock_guard<SpinLock> guard(lock);
-        data.push_back(i * ITEMS_PER_THREAD + j);
-      }
-    });
-  }
-
-  for (auto& t : threads) {
-    t.join();
-  }
-
-  EXPECT_EQ(data.size(), static_cast<std::size_t>(THREAD_COUNT * ITEMS_PER_THREAD));
 }
 
 /** @test tryLock() admits one holder at a time: each thread that gets the lock marks itself

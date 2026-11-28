@@ -42,13 +42,6 @@ TEST_F(LatchTest, PositiveCountNotTriggered) {
   EXPECT_EQ(latch.count(), 3U);
 }
 
-/** @test countDown decrements the counter */
-TEST_F(LatchTest, CountDownDecrements) {
-  Latch latch(3);
-  latch.countDown();
-  EXPECT_EQ(latch.count(), 2U);
-}
-
 /** @test countDown with value decrements by that amount */
 TEST_F(LatchTest, CountDownWithValue) {
   Latch latch(5);

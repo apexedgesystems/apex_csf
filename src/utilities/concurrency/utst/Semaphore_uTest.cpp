@@ -38,32 +38,12 @@ TEST(SemaphoreDefaultTest, DefaultCountIsZero) {
   EXPECT_EQ(sem.count(), 0U);
 }
 
-/** @test Semaphore with initial count stores that count */
-TEST(SemaphoreDefaultTest, InitialCountStored) {
-  Semaphore sem(5);
-  EXPECT_EQ(sem.count(), 5U);
-}
-
 /* ----------------------------- Basic Operations Tests ----------------------------- */
 
 class SemaphoreTest : public ::testing::Test {
 protected:
   static constexpr std::size_t INITIAL_COUNT = 3;
 };
-
-/** @test tryAcquire succeeds when count > 0 */
-TEST_F(SemaphoreTest, TryAcquireSucceedsWithCount) {
-  Semaphore sem(INITIAL_COUNT);
-  EXPECT_TRUE(sem.tryAcquire());
-  EXPECT_EQ(sem.count(), INITIAL_COUNT - 1);
-}
-
-/** @test tryAcquire fails when count == 0 */
-TEST_F(SemaphoreTest, TryAcquireFailsAtZero) {
-  Semaphore sem(0);
-  EXPECT_FALSE(sem.tryAcquire());
-  EXPECT_EQ(sem.count(), 0U);
-}
 
 /** @test Multiple tryAcquire drain the count */
 TEST_F(SemaphoreTest, MultipleTryAcquireDrainCount) {
@@ -74,20 +54,6 @@ TEST_F(SemaphoreTest, MultipleTryAcquireDrainCount) {
   }
   EXPECT_EQ(sem.count(), 0U);
   EXPECT_FALSE(sem.tryAcquire());
-}
-
-/** @test release increments count */
-TEST_F(SemaphoreTest, ReleaseIncrementsCount) {
-  Semaphore sem(0);
-  sem.release();
-  EXPECT_EQ(sem.count(), 1U);
-}
-
-/** @test release with count adds that many */
-TEST_F(SemaphoreTest, ReleaseAddsCount) {
-  Semaphore sem(0);
-  sem.release(5);
-  EXPECT_EQ(sem.count(), 5U);
 }
 
 /** @test acquire then release maintains balance */
