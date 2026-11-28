@@ -10,39 +10,19 @@
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
 
+#include "src/sim/electronics/algorithms/mna/utst/support/CountedAllocation.hpp"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <cstdlib>
-#include <new>
 #include <vector>
 
 using sim::electronics::algorithms::mna::MnaSolveWorkspace;
 using sim::electronics::algorithms::mna::MnaSystem;
 using sim::electronics::algorithms::mna::MnaSystemSparse;
+using sim::electronics::testing::AllocationCount;
 
 namespace {
-
-bool armed = false;
-std::size_t allocations = 0;
-
-/** @brief Counts the allocations made while it is in scope. */
-class AllocationCount {
-public:
-  AllocationCount() {
-    allocations = 0;
-    armed = true;
-  }
-  ~AllocationCount() { armed = false; }
-  AllocationCount(const AllocationCount&) = delete;
-  AllocationCount& operator=(const AllocationCount&) = delete;
-
-  /** @brief Stop counting and return the count. */
-  static std::size_t stop() {
-    armed = false;
-    return allocations;
-  }
-};
 
 /** @brief A ladder of `nets` nets: 1 kohm between neighbours and 2 kohm to ground, a source on
  * net 1. */
@@ -59,85 +39,6 @@ template <class System> void stampLadder(System& mna, std::size_t nets, double v
 constexpr std::size_t NETS = 40;
 
 } // namespace
-
-/* ----------------------------- Counted Allocation ----------------------------- */
-
-// Every form of the global allocation functions is replaced, so that what
-// one of them allocates another of them frees.
-
-namespace {
-
-void* counted(std::size_t size) noexcept {
-  if (armed) {
-    ++allocations;
-  }
-  return std::malloc(size != 0 ? size : 1);
-}
-
-void* counted(std::size_t size, std::align_val_t alignment) noexcept {
-  if (armed) {
-    ++allocations;
-  }
-  // aligned_alloc takes a size that is a multiple of the alignment.
-  const auto ALIGN = static_cast<std::size_t>(alignment);
-  return std::aligned_alloc(ALIGN, (size + ALIGN - 1) / ALIGN * ALIGN);
-}
-
-void* orThrow(void* memory) {
-  if (memory == nullptr) {
-    throw std::bad_alloc();
-  }
-  return memory;
-}
-
-} // namespace
-
-void* operator new(std::size_t size) { return orThrow(counted(size)); }
-void* operator new[](std::size_t size) { return orThrow(counted(size)); }
-void* operator new(std::size_t size, const std::nothrow_t& /*tag*/) noexcept {
-  return counted(size);
-}
-void* operator new[](std::size_t size, const std::nothrow_t& /*tag*/) noexcept {
-  return counted(size);
-}
-void* operator new(std::size_t size, std::align_val_t alignment) {
-  return orThrow(counted(size, alignment));
-}
-void* operator new[](std::size_t size, std::align_val_t alignment) {
-  return orThrow(counted(size, alignment));
-}
-void* operator new(std::size_t size, std::align_val_t alignment,
-                   const std::nothrow_t& /*tag*/) noexcept {
-  return counted(size, alignment);
-}
-void* operator new[](std::size_t size, std::align_val_t alignment,
-                     const std::nothrow_t& /*tag*/) noexcept {
-  return counted(size, alignment);
-}
-
-void operator delete(void* memory) noexcept { std::free(memory); }
-void operator delete[](void* memory) noexcept { std::free(memory); }
-void operator delete(void* memory, std::size_t /*size*/) noexcept { std::free(memory); }
-void operator delete[](void* memory, std::size_t /*size*/) noexcept { std::free(memory); }
-void operator delete(void* memory, const std::nothrow_t& /*tag*/) noexcept { std::free(memory); }
-void operator delete[](void* memory, const std::nothrow_t& /*tag*/) noexcept { std::free(memory); }
-void operator delete(void* memory, std::align_val_t /*alignment*/) noexcept { std::free(memory); }
-void operator delete[](void* memory, std::align_val_t /*alignment*/) noexcept { std::free(memory); }
-void operator delete(void* memory, std::size_t /*size*/, std::align_val_t /*alignment*/) noexcept {
-  std::free(memory);
-}
-void operator delete[](void* memory, std::size_t /*size*/,
-                       std::align_val_t /*alignment*/) noexcept {
-  std::free(memory);
-}
-void operator delete(void* memory, std::align_val_t /*alignment*/,
-                     const std::nothrow_t& /*tag*/) noexcept {
-  std::free(memory);
-}
-void operator delete[](void* memory, std::align_val_t /*alignment*/,
-                       const std::nothrow_t& /*tag*/) noexcept {
-  std::free(memory);
-}
 
 /* ----------------------------- Tests ----------------------------- */
 
