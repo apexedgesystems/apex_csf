@@ -291,14 +291,35 @@ public:
   [[nodiscard]] virtual bool paramsOptional() const noexcept { return false; }
 
   /**
-   * @brief Post-init hook called after all components are registered and the
-   *        internal bus is wired.
+   * @brief Hook called once on an instance when it is registered and the
+   *        internal bus is wired to it.
    *
-   * Override this to issue internal commands to other components during startup.
-   * The internal bus (postInternalCommand) is available when this is called.
-   * All queued commands are drained before runtime starts.
+   * Override it to finish what needs the registry and the bus: resolve
+   * another component's data, open a channel, post internal commands
+   * (postInternalCommand()) to other components.
    *
-   * @note NOT RT-safe. Called once during executive init.
+   * It is called in two situations.
+   *
+   * At start-up, on the thread that initializes the executive, after
+   * every component is registered and before the clock and the task
+   * thread exist. Nothing else runs, and the commands every hook posted
+   * are delivered before the first cycle.
+   *
+   * On a replacement that RELOAD_LIBRARY has swapped in, on the
+   * executive's external I/O thread while the system runs. The
+   * replacement's own tasks are not dispatched until the hook has
+   * returned. Until then the registry withholds the replacement's
+   * registered data (getData() finds none), so a task of another
+   * component cannot copy a block the hook is writing, and the task
+   * thread runs no action and delivers no queued command, so none
+   * reaches the instance beside its hook. Commands the hook posts are
+   * delivered on the first cycle after it returns. The tasks of other
+   * components keep running: what the hook shares with them by any
+   * other route than the registry's data lookup is the component's to
+   * make safe.
+   *
+   * @note NOT RT-safe. It may block; at run time it holds every action
+   *       and queued command for as long as it takes.
    * @note Default implementation does nothing.
    */
   virtual void onBusReady() noexcept {}

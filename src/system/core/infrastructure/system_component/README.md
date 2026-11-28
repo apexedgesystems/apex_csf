@@ -181,7 +181,9 @@ public:
   /// @note NOT RT-safe: Registration (called by executive).
   void setInstanceIndex(uint8_t idx) noexcept;
 
-  /// @note NOT RT-safe: Called once after bus is wired, before runtime starts.
+  /// @note NOT RT-safe: Called once per instance when it is registered
+  ///       and the bus is wired: at start-up before the first cycle, and
+  ///       at run time on a replacement RELOAD_LIBRARY swapped in (below).
   virtual void onBusReady() noexcept {}
 
 protected:
@@ -191,6 +193,19 @@ protected:
   void setConfigured(bool v) noexcept;
 };
 ```
+
+`onBusReady()` runs once on an instance, in one of two situations. At
+start-up it runs on the initializing thread after every component is
+registered and before the clock and the task thread exist; the commands
+the hooks post are delivered before the first cycle. On a replacement
+that `RELOAD_LIBRARY` has swapped in it runs on the executive's external
+I/O thread while the system runs. Until it returns, the replacement's
+tasks are not dispatched, the registry's `getData()` finds none of its
+registered data, and the task thread runs no action and delivers no
+queued command; the commands the hook posts are delivered on the first
+cycle after it. The tasks of other components keep running, so state
+the hook shares with them by any route other than the registry's data
+lookup is the component's to make safe.
 
 ### ParamBank<TParams> (posix/)
 
