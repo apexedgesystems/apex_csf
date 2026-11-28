@@ -397,7 +397,7 @@ docker compose run --rm -T dev-cuda ./build/hosted-x86_64-debug/bin/utests/TestM
 | `BDF_uTest.cpp`               | BDF, orders 1 and 2                | 9     |
 | `AdamsBashforth_uTest.cpp`    | Adams-Bashforth                    | 6     |
 | `AdamsMoulton_uTest.cpp`      | Adams-Moulton                      | 7     |
-| `SDIRK2_uTest.cpp`            | 2-stage SDIRK                      | 5     |
+| `SDIRK2_uTest.cpp`            | 2-stage SDIRK                      | 7     |
 | `Rosenbrock_uTest.cpp`        | ROS2, ROS3 methods                 | 12    |
 | `Leapfrog_uTest.cpp`          | Symplectic integrators             | 7     |
 | `Quaternion_uTest.cpp`        | Quaternion types and integration   | 14    |

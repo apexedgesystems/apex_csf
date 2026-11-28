@@ -53,7 +53,11 @@ public:
                          const Options& opts) noexcept;
 
   /**
-   * @brief Perform one fixed-step SDIRK2 step.
+   * @brief Perform one fixed-step SDIRK2 step: a Newton solve for each stage.
+   *
+   * ERROR_CONVERGENCE when either stage's iteration uses opts.maxIterations
+   * without converging; the state is then unchanged. opts.computeJacobian
+   * returns the Newton matrix I - GAMMA*dt*df/dx, the same for both stages.
    */
   uint8_t stepImpl(State& state, double t, double dt, const Options& opts) noexcept;
 
