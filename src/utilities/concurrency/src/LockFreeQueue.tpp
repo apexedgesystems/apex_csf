@@ -91,5 +91,21 @@ template <class T> bool LockFreeQueue<T>::tryPop(T& out) noexcept {
   return true;
 }
 
+template <class T> bool LockFreeQueue<T>::tryPopSoleConsumer(T& out) noexcept {
+  const std::size_t POS = tail_.load(std::memory_order_relaxed);
+  Cell& cell = buffer_[POS & mask_];
+  // As in tryPop(): the cell holds this position's element when its sequence number is one
+  // past the position, and the read is ordered against a tryPushOrdered() publication.
+  if (cell.sequence.load(std::memory_order_seq_cst) != POS + 1) {
+    return false; // Empty, or a producer still holds the cell.
+  }
+  // No rival can have moved the cursor since it was read. The store is a release so that
+  // drained() and sizeApprox() on other threads read a cursor that is never ahead of the cell.
+  tail_.store(POS + 1, std::memory_order_release);
+  out = std::move(cell.data);
+  cell.sequence.store(POS + (mask_ + 1), std::memory_order_release);
+  return true;
+}
+
 } // namespace concurrency
 } // namespace apex

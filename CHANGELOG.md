@@ -71,6 +71,9 @@ any such change is called out explicitly in its entry.
 - `LockFreeQueue::close()`, `closed()` and `drained()` end the producers'
   side in one step and tell when every accepted element has been taken;
   `tryPushOrdered()` publishes with a sequentially consistent store.
+- `LockFreeQueue::tryPopSoleConsumer()`: a pop with no compare-and-swap for a
+  queue that one thread at a time consumes; the interface's two drains use
+  it.
 
 ### Changed
 

@@ -139,6 +139,21 @@ public:
   [[nodiscard]] bool tryPop(T& out) noexcept;
 
   /**
+   * @brief tryPop() for a queue that one thread at a time consumes.
+   * @param out Output parameter receiving the popped value.
+   * @return As tryPop().
+   *
+   * A consumer that has no rival needs no exchange on the consumer cursor: it reads the
+   * cursor, takes the element and stores the cursor. The producers' side is unchanged, so any
+   * number of threads may push.
+   * @pre No other thread is inside tryPop() or this call on the same queue. Two consumers at
+   *      once, of which one uses this call, can take the same element.
+   * @note RT-safe when T's move assignment is: no loop, no exchange, no allocation, lock or
+   *       syscall.
+   */
+  [[nodiscard]] bool tryPopSoleConsumer(T& out) noexcept;
+
+  /**
    * @brief Close the queue to producers.
    * @return True for the call that closed it, false when a close had begun already.
    *

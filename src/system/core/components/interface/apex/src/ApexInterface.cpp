@@ -582,7 +582,8 @@ void ApexInterface::drainTelemetryOutboxes() noexcept {
 
   queueMgr_.forEach([this](std::uint32_t /*fullUid*/, ComponentQueues& q) {
     MessageBuffer* buf = nullptr;
-    while (q.tlmOutbox.tryPop(buf)) {
+    // The external I/O thread is the outboxes' one consumer.
+    while (q.tlmOutbox.tryPopSoleConsumer(buf)) {
       if (buf == nullptr) {
         continue;
       }
@@ -648,7 +649,8 @@ std::size_t ApexInterface::drainCommandsToComponents(std::size_t maxPerComponent
     std::size_t count = 0;
     MessageBuffer* buf = nullptr;
 
-    while (q.cmdInbox.tryPop(buf)) {
+    // The thread that owns component dispatch is the inboxes' one consumer.
+    while (q.cmdInbox.tryPopSoleConsumer(buf)) {
       if (buf == nullptr) {
         continue;
       }

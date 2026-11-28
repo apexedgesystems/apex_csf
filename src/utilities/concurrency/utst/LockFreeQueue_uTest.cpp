@@ -205,7 +205,8 @@ struct Exchange {
 /// is told to stop; threads that still do not return, because a broken queue has them looping
 /// inside a push or a pop, are detached with the state they hold, and the run is reported as
 /// unfinished.
-Exchange exchangeThroughSmallRing(int producers, int consumers, int items) {
+Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
+                                  bool soleConsumer = false) {
   struct State {
     explicit State(int consumerCount) : popped(static_cast<std::size_t>(consumerCount)) {}
     LockFreeQueue<int> queue{8};
@@ -248,7 +249,7 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items) {
     });
   }
   for (int c = 0; c < consumers; ++c) {
-    threads.emplace_back([state, c, producers, items]() {
+    threads.emplace_back([state, c, producers, items, soleConsumer]() {
       auto& mine = state->popped[static_cast<std::size_t>(c)];
       const std::size_t TOTAL =
           static_cast<std::size_t>(producers) * static_cast<std::size_t>(items);
@@ -258,14 +259,17 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items) {
         std::this_thread::yield();
       }
       int value = 0;
+      const auto POP = [&]() {
+        return soleConsumer ? state->queue.tryPopSoleConsumer(value) : state->queue.tryPop(value);
+      };
       // A consumer never needs more than TOTAL pops; past that the queue is handing out
       // values it was never given, and the count is the verdict.
       while (!state->stop.load(std::memory_order_relaxed) && mine.size() <= TOTAL) {
-        if (state->queue.tryPop(value)) {
+        if (POP()) {
           mine.push_back(value);
         } else if (state->producersDone.load(std::memory_order_acquire) == producers) {
           // Every push is published; one more look settles whether the ring is empty.
-          while (mine.size() <= TOTAL && state->queue.tryPop(value)) {
+          while (mine.size() <= TOTAL && POP()) {
             mine.push_back(value);
           }
           break;
@@ -344,6 +348,15 @@ TEST_F(LockFreeQueueTest, MultipleProducersSingleConsumerKeepEveryValueInOrder) 
   constexpr int ITEMS = 10000;
   expectEachValueOnceAndInProducerOrder(exchangeThroughSmallRing(PRODUCERS, 1, ITEMS), PRODUCERS,
                                         ITEMS);
+}
+
+/** @test The same with the one consumer using the sole-consumer pop: every value arrives exactly
+ * once and each producer's values arrive in the order it pushed them. */
+TEST_F(LockFreeQueueTest, MultipleProducersSoleConsumerKeepEveryValueInOrder) {
+  constexpr int PRODUCERS = 4;
+  constexpr int ITEMS = 10000;
+  expectEachValueOnceAndInProducerOrder(exchangeThroughSmallRing(PRODUCERS, 1, ITEMS, true),
+                                        PRODUCERS, ITEMS);
 }
 
 /** @test Four producers and four consumers through an eight-cell ring: every value is popped by
@@ -533,6 +546,37 @@ TEST_F(LockFreeQueueTest, CursorsWrapWithoutLosingOrderCapacityOrSize) {
   ASSERT_TRUE(crew.finish()) << "a push or pop across the index wrap did not return";
 }
 
+/** @test The sole-consumer pop across the index wrap: the same queue, started at the top of the
+ * index range, gives its elements back in order, reports each occupancy, refuses when empty and
+ * frees each cell for the next push. */
+TEST_F(LockFreeQueueTest, SoleConsumerPopWrapsAndKeepsOrderAndSize) {
+  struct Wrapping : CrewState {
+    SteppedQueue queue{2, std::numeric_limits<std::size_t>::max()};
+  };
+  Crew<Wrapping> crew;
+  crew.start([](Wrapping& state) {
+    auto& queue = state.queue;
+    int value = 0;
+    EXPECT_FALSE(queue.tryPopSoleConsumer(value));
+    for (int lap = 0; lap < 3; ++lap) {
+      ASSERT_TRUE(queue.tryPush(10 * lap + 1));
+      ASSERT_TRUE(queue.tryPush(10 * lap + 2));
+      EXPECT_FALSE(queue.tryPush(99)) << "a full queue took a push";
+      EXPECT_EQ(queue.sizeApprox(), 2U);
+      ASSERT_TRUE(queue.tryPopSoleConsumer(value));
+      EXPECT_EQ(value, 10 * lap + 1);
+      EXPECT_EQ(queue.sizeApprox(), 1U);
+      ASSERT_TRUE(queue.tryPopSoleConsumer(value));
+      EXPECT_EQ(value, 10 * lap + 2);
+      EXPECT_EQ(queue.sizeApprox(), 0U);
+      EXPECT_FALSE(queue.tryPopSoleConsumer(value));
+      EXPECT_EQ(value, 10 * lap + 2) << "a refused pop wrote its output";
+    }
+  });
+  ASSERT_TRUE(crew.finish())
+      << "a push or a sole-consumer pop across the index wrap did not return";
+}
+
 /** @test A queue started below the top of the index range by less than its capacity wraps in
  * the middle of its first lap: every cell is used in order and nothing is lost. */
 TEST_F(LockFreeQueueTest, CursorsWrapInsideTheFirstLap) {
@@ -636,6 +680,24 @@ TEST_F(LockFreeQueueTest, CloseRefusesLaterPushesAndKeepsWhatWasPushed) {
   EXPECT_TRUE(queue.drained());
   EXPECT_FALSE(queue.tryPop(out));
   EXPECT_FALSE(queue.tryPush(7)) << "a drained queue took a push";
+}
+
+/** @test The sole-consumer pop empties a closed queue: drained() turns true with the last
+ * element taken, and the pop refuses from then on. */
+TEST_F(LockFreeQueueTest, SoleConsumerPopDrainsAClosedQueue) {
+  LockFreeQueue<int> queue(4);
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_TRUE(queue.tryPush(i));
+  }
+  ASSERT_TRUE(queue.close());
+  int value = 0;
+  for (int i = 1; i <= 3; ++i) {
+    EXPECT_FALSE(queue.drained());
+    ASSERT_TRUE(queue.tryPopSoleConsumer(value));
+    EXPECT_EQ(value, i);
+  }
+  EXPECT_TRUE(queue.drained());
+  EXPECT_FALSE(queue.tryPopSoleConsumer(value));
 }
 
 /** @test drained() is about a closed queue: an open queue is not drained, empty or not, and a

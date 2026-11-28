@@ -427,6 +427,7 @@ public:
   bool tryPush(T&& value) noexcept;
   bool tryPushOrdered(T&& value) noexcept;
   bool tryPop(T& out) noexcept;
+  bool tryPopSoleConsumer(T& out) noexcept;
   bool close() noexcept;
   bool closed() const noexcept;
   bool drained() const noexcept;
@@ -437,18 +438,19 @@ public:
 
 #### RT-Safety
 
-| Method             | RT-Safe | Reason                                                                                |
-| ------------------ | ------- | ------------------------------------------------------------------------------------- |
-| `LockFreeQueue()`  | No      | Allocates buffer                                                                      |
-| `~LockFreeQueue()` | No      | Deallocates buffer                                                                    |
-| `tryPush()`        | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
-| `tryPop()`         | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
-| `tryPushOrdered()` | Depends | As `tryPush()`, the publication sequentially consistent                               |
-| `close()`          | Depends | Two atomic read-modify-writes, no loop in the source                                  |
-| `closed()`         | Yes     | Atomic load                                                                           |
-| `drained()`        | Yes     | Two atomic loads                                                                      |
-| `sizeApprox()`     | Yes     | Atomic loads                                                                          |
-| `capacity()`       | Yes     | Returns stored value                                                                  |
+| Method                 | RT-Safe | Reason                                                                                |
+| ---------------------- | ------- | ------------------------------------------------------------------------------------- |
+| `LockFreeQueue()`      | No      | Allocates buffer                                                                      |
+| `~LockFreeQueue()`     | No      | Deallocates buffer                                                                    |
+| `tryPush()`            | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
+| `tryPop()`             | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
+| `tryPushOrdered()`     | Depends | As `tryPush()`, the publication sequentially consistent                               |
+| `tryPopSoleConsumer()` | Yes     | No loop and no exchange; runs `T`'s move assignment                                   |
+| `close()`              | Depends | Two atomic read-modify-writes, no loop in the source                                  |
+| `closed()`             | Yes     | Atomic load                                                                           |
+| `drained()`            | Yes     | Two atomic loads                                                                      |
+| `sizeApprox()`         | Yes     | Atomic loads                                                                          |
+| `capacity()`           | Yes     | Returns stored value                                                                  |
 
 #### Requirements
 
@@ -472,6 +474,10 @@ public:
   pushed stay for the consumers. `drained()` turns true when the consumers have claimed every
   cell claimed before the close, so an owner that must hand over everything accepted needs no
   count of producers in flight. The first `close()` call returns true; a queue is not reopened
+- `tryPopSoleConsumer()` is `tryPop()` for a queue that one thread at a time consumes: with no
+  rival it needs no exchange on the consumer cursor, so it has no retry loop. Any number of
+  threads may still push. Two consumers at once, of which one uses this call, can take the same
+  element
 - `tryPushOrdered()` is for a producer that publishes and then reads another atomic to decide
   whether a consumer needs waking: with the consumer's announcement and its `tryPop()` in the
   same order, one of the two sides sees the other
