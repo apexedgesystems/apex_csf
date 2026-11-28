@@ -146,10 +146,13 @@ inline long setThreadTimerSlackNs(unsigned long slackNs) noexcept {
  *        threads spawned inside the scope inherit the blocked set, and restores
  *        the caller's own mask when it ends.
  *
- * The worker set is SIGINT, SIGTERM and SIGPIPE: the signals a process handles
- * on the thread that owns them, so a worker never takes a shutdown signal or
- * dies on a broken-pipe write. SIGSEGV is not in the set: a blocked fault
- * signal only bypasses an installed crash handler.
+ * The worker set is SIGINT, SIGTERM, SIGQUIT, SIGHUP and SIGPIPE: the signals a
+ * process handles on the thread that owns them, so a worker never takes a
+ * shutdown signal or dies on a broken-pipe write. A thread is created inside
+ * the scope and not left to block the set itself: it inherits the mask, so it
+ * never runs an instruction with one of those signals deliverable to it.
+ * SIGSEGV is not in the set: a blocked fault signal only bypasses an installed
+ * crash handler.
  *
  * @note NOT RT-safe: one pthread_sigmask call on construction and one on
  *       destruction. Non-POSIX platforms: no-op.
@@ -162,6 +165,8 @@ public:
     sigemptyset(&workers);
     sigaddset(&workers, SIGINT);
     sigaddset(&workers, SIGTERM);
+    sigaddset(&workers, SIGQUIT);
+    sigaddset(&workers, SIGHUP);
     sigaddset(&workers, SIGPIPE);
     saved_ = pthread_sigmask(SIG_BLOCK, &workers, &previous_) == 0;
 #endif

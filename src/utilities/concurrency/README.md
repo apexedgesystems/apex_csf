@@ -272,7 +272,9 @@ worker has started (the worker list, the tallies) leaves the constructor as
 applied one by one and a failure leaves the others as they are, so a counted
 worker may run with part of its configuration, and the count does not say
 which setting failed. The constructing thread's signal mask is as it was
-when the constructor returns; the workers block SIGINT, SIGTERM and SIGPIPE.
+when the constructor returns; the workers block SIGINT, SIGTERM, SIGQUIT,
+SIGHUP and SIGPIPE, and are created with them blocked (`WorkerSignalScope`,
+which any code starting a worker-like thread can hold around the creation).
 
 #### RT-Safety
 

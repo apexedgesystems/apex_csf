@@ -5,6 +5,7 @@
 
 #include "src/system/core/infrastructure/logs/inc/AsyncLogBackend.hpp"
 #include "src/system/core/infrastructure/logs/inc/LogDrainService.hpp"
+#include "src/utilities/concurrency/inc/ThreadConfig.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,12 +22,6 @@
 
 #if defined(__linux__)
 #include <sys/eventfd.h>
-#endif
-
-// POSIX signal masking
-#if defined(__unix__) || defined(__APPLE__)
-#include <pthread.h>
-#include <csignal>
 #endif
 
 namespace logs {
@@ -58,21 +53,6 @@ AsyncLogBackend::~AsyncLogBackend() noexcept {
   if (running_.load(std::memory_order_acquire)) {
     (void)stop();
   }
-}
-
-void AsyncLogBackend::blockSignals() noexcept {
-#if defined(__unix__) || defined(__APPLE__)
-  // Prevent I/O thread from handling process signals (keep them on shutdown thread)
-  sigset_t set;
-  sigemptyset(&set);
-  sigaddset(&set, SIGINT);
-  sigaddset(&set, SIGTERM);
-  sigaddset(&set, SIGQUIT);
-  sigaddset(&set, SIGHUP);
-  pthread_sigmask(SIG_BLOCK, &set, nullptr);
-#else
-  // Non-POSIX platforms: no-op
-#endif
 }
 
 bool AsyncLogBackend::start() noexcept {
@@ -115,12 +95,11 @@ bool AsyncLogBackend::start() noexcept {
   }
 #endif
 
-  // Launch I/O thread (with signal masking like ThreadPool)
+  // Launch the I/O thread with the process signals blocked: it inherits the starting
+  // thread's mask, which the scope gives back when the launch is over.
   try {
-    ioThread_ = std::thread([this]() {
-      blockSignals();
-      ioThreadLoop();
-    });
+    const apex::concurrency::WorkerSignalScope SIGNALS;
+    ioThread_ = std::thread([this]() { ioThreadLoop(); });
   } catch (...) {
     ::close(logFd_);
     logFd_ = -1;

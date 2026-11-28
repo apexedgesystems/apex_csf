@@ -7,6 +7,7 @@
 #include "src/system/core/infrastructure/logs/inc/AsyncLogBackend.hpp"
 #include "src/system/core/infrastructure/logs/inc/LogDrainService.hpp"
 #include "src/system/core/infrastructure/logs/inc/SystemLog.hpp"
+#include "src/utilities/concurrency/utst/support/ThreadStartFault.hpp"
 
 #include <gtest/gtest.h>
 
@@ -20,8 +21,11 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <vector>
 
 #include <cerrno>
+#include <csignal>
+#include <cstddef>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -46,8 +50,17 @@ static std::string slurp(const std::filesystem::path& p) {
   return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 }
 
-static bool contains(const std::string& hay, const std::string& needle) {
-  return hay.find(needle) != std::string::npos;
+/// Whether `sig` is blocked on the calling thread.
+static bool blockedHere(int sig) {
+  sigset_t mask;
+  return pthread_sigmask(SIG_SETMASK, nullptr, &mask) == 0 && sigismember(&mask, sig) == 1;
+}
+
+/// Unblock every signal on the calling thread.
+static void unblockAllHere() {
+  sigset_t none;
+  sigemptyset(&none);
+  pthread_sigmask(SIG_SETMASK, &none, nullptr);
 }
 
 /// Poll a condition every millisecond until it holds or the budget ends.
@@ -291,6 +304,53 @@ TEST(LogEntryTest, DefaultConstruction) {
 }
 
 /* ----------------------------- AsyncLogBackend Tests ----------------------------- */
+
+/**
+ * @test Every thread the log backends start is created with the process signals blocked: the
+ * starting thread blocks them before the creation and the new thread inherits the mask, so the
+ * I/O thread never runs with a shutdown signal deliverable to it, and the starting thread's own
+ * mask is as it was afterwards. One more backend than the drain service holds is started: the
+ * service starts its one thread with the first backend, if this process has not started it
+ * already, and the last backend falls back to a thread of its own. Seen at the thread-launch
+ * seam; skipped where a sanitizer runtime owns it.
+ */
+TEST(AsyncLogBackendTest, IoThreadsAreCreatedWithTheProcessSignalsBlocked) {
+  using namespace apex::concurrency::test;
+  if (!threadStartFaultAvailable()) {
+    GTEST_SKIP() << "pthread_create belongs to the sanitizer runtime in this build";
+  }
+  constexpr std::size_t BACKENDS = logs::LogDrainService::MAX_BACKENDS + 1;
+  std::vector<std::filesystem::path> paths;
+  std::vector<std::unique_ptr<AsyncLogBackend>> backends;
+  ThreadStartTally tally;
+  std::size_t started = 0;
+  bool starterMaskKept = false;
+  std::thread starter([&]() {
+    unblockAllHere();
+    tallyThreadStarts();
+    for (std::size_t i = 0; i < BACKENDS; ++i) {
+      paths.push_back(uniqTempFile("async_signals"));
+      backends.push_back(std::make_unique<AsyncLogBackend>(paths.back().string()));
+      started += backends.back()->start() ? 1U : 0U;
+    }
+    disarmThreadStartFailure();
+    tally = threadStartTally();
+    starterMaskKept = !blockedHere(SIGINT) && !blockedHere(SIGTERM) && !blockedHere(SIGHUP);
+  });
+  starter.join();
+  for (auto& backend : backends) {
+    (void)backend->stop();
+  }
+  backends.clear();
+  for (const auto& path : paths) {
+    std::filesystem::remove(path);
+  }
+
+  ASSERT_EQ(started, BACKENDS);
+  EXPECT_GE(tally.attempted, 1U) << "the backend past the service's capacity started no thread";
+  EXPECT_EQ(tally.createdBlocked, tally.attempted);
+  EXPECT_TRUE(starterMaskKept) << "the starting thread's mask was left changed";
+}
 
 /**
  * @test AsyncLogBackend starts and stops cleanly.

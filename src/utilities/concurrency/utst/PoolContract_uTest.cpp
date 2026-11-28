@@ -120,6 +120,8 @@ struct WorkerMask {
   std::atomic<bool> done{false};
   bool sigint{false};
   bool sigterm{false};
+  bool sigquit{false};
+  bool sighup{false};
   bool sigpipe{false};
   bool sigsegv{false};
 
@@ -127,6 +129,8 @@ struct WorkerMask {
     auto* mask = static_cast<WorkerMask*>(ctx);
     mask->sigint = blockedHere(SIGINT);
     mask->sigterm = blockedHere(SIGTERM);
+    mask->sigquit = blockedHere(SIGQUIT);
+    mask->sighup = blockedHere(SIGHUP);
     mask->sigpipe = blockedHere(SIGPIPE);
     mask->sigsegv = blockedHere(SIGSEGV);
     mask->done.store(true, std::memory_order_release);
@@ -325,8 +329,9 @@ TYPED_TEST(PoolContract, ConstructorRestoresCallerSignalMask) {
   EXPECT_FALSE(blockedAfter) << "the constructing thread's mask stayed changed after the pool";
 }
 
-/** @test The workers block the process signals (SIGINT, SIGTERM, SIGPIPE) so those stay with the
- * thread that owns them, and do not block SIGSEGV, a synchronous fault whose handler must run. */
+/** @test The workers block the process signals (SIGINT, SIGTERM, SIGQUIT, SIGHUP, SIGPIPE) so
+ * those stay with the thread that owns them, and do not block SIGSEGV, a synchronous fault whose
+ * handler must run. */
 TYPED_TEST(PoolContract, WorkersBlockProcessSignalsOnly) {
   WorkerMask mask;
   PoolStatus accepted = PoolStatus::POOL_STOPPED;
@@ -342,8 +347,34 @@ TYPED_TEST(PoolContract, WorkersBlockProcessSignalsOnly) {
   ASSERT_TRUE(recorded) << "the worker did not run the task";
   EXPECT_TRUE(mask.sigint);
   EXPECT_TRUE(mask.sigterm);
+  EXPECT_TRUE(mask.sigquit);
+  EXPECT_TRUE(mask.sighup);
   EXPECT_TRUE(mask.sigpipe);
   EXPECT_FALSE(mask.sigsegv) << "a blocked SIGSEGV only bypasses an installed crash handler";
+}
+
+/** @test The workers are created with those signals already blocked: the constructing thread
+ * blocks them before it starts a thread and the worker inherits the mask, so no worker runs an
+ * instruction with one of them deliverable. Seen at the thread-launch seam, which reads the
+ * creating thread's mask at each creation; skipped where a sanitizer runtime owns that seam. */
+TYPED_TEST(PoolContract, WorkersAreCreatedWithTheirSignalsBlocked) {
+  using namespace apex::concurrency::test;
+  if (!threadStartFaultAvailable()) {
+    GTEST_SKIP() << "pthread_create belongs to the sanitizer runtime in this build";
+  }
+  ThreadStartTally tally;
+  std::thread caller([&]() {
+    unblockAllHere();
+    tallyThreadStarts();
+    {
+      TypeParam pool(3);
+    }
+    disarmThreadStartFailure();
+    tally = threadStartTally();
+  });
+  caller.join();
+  EXPECT_EQ(tally.attempted, 3U);
+  EXPECT_EQ(tally.createdBlocked, 3U);
 }
 
 /* ----------------------------- Worker Configuration and Start-up ----------------------------- */

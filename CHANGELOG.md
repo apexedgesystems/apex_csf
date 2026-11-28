@@ -274,6 +274,9 @@ any such change is called out explicitly in its entry.
 - `MonteCarloDriver::execute()` returns when its pool refuses a worker task
   (calls that overlap on one driver) instead of waiting for it for good;
   it throws when the pool takes none.
+- The log I/O threads are created with the process signals blocked instead
+  of blocking them after they start, and thread pool workers also block
+  SIGQUIT and SIGHUP, the rest of the set the executive waits on.
 
 ### Security
 

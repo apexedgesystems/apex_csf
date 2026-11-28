@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
+#include <limits>
 #include <new>
 
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
@@ -26,6 +27,7 @@
 #endif
 
 #if APEX_THREAD_START_FAULT
+#include <csignal>
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
@@ -41,6 +43,7 @@ struct FaultState {
   std::atomic<unsigned> attempted{0};
   std::atomic<unsigned> started{0};
   std::atomic<unsigned> finished{0};
+  std::atomic<unsigned> createdBlocked{0};
 };
 
 FaultState& faultState() noexcept {
@@ -57,14 +60,18 @@ void armThreadStartFailure(unsigned callIndex) noexcept {
   state.attempted.store(0);
   state.started.store(0);
   state.finished.store(0);
+  state.createdBlocked.store(0);
   state.failAt.store(callIndex);
 }
+
+void tallyThreadStarts() noexcept { armThreadStartFailure(std::numeric_limits<unsigned>::max()); }
 
 void disarmThreadStartFailure() noexcept { detail::faultState().failAt.store(0); }
 
 ThreadStartTally threadStartTally() noexcept {
   const detail::FaultState& state = detail::faultState();
-  return {state.attempted.load(), state.started.load(), state.finished.load()};
+  return {state.attempted.load(), state.started.load(), state.finished.load(),
+          state.createdBlocked.load()};
 }
 
 namespace detail {
@@ -132,6 +139,12 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
   }
   if (state.attempted.fetch_add(1) + 1 == FAIL_AT) {
     return EAGAIN;
+  }
+  sigset_t mask;
+  if (pthread_sigmask(SIG_SETMASK, nullptr, &mask) == 0 && sigismember(&mask, SIGINT) == 1 &&
+      sigismember(&mask, SIGTERM) == 1 && sigismember(&mask, SIGQUIT) == 1 &&
+      sigismember(&mask, SIGHUP) == 1 && sigismember(&mask, SIGPIPE) == 1) {
+    state.createdBlocked.fetch_add(1);
   }
   auto* frame = new StartFrame{routine, arg};
   const int RC = realCreate(thread, attr, &runCounted, frame);

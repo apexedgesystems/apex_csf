@@ -27,6 +27,10 @@ struct ThreadStartTally {
   unsigned attempted{0}; ///< Creations attempted, the failed one included.
   unsigned started{0};   ///< Creations that succeeded.
   unsigned finished{0};  ///< Started threads whose start routine has returned.
+  /// Creations made by a thread that had SIGINT, SIGTERM, SIGQUIT, SIGHUP and SIGPIPE all
+  /// blocked at that moment: the new thread inherits the mask, so it never runs with one of
+  /// them deliverable.
+  unsigned createdBlocked{0};
 };
 
 /// Whether this binary interposes pthread_create.
@@ -35,6 +39,9 @@ struct ThreadStartTally {
 /// From now on, the callIndex-th creation (1-based) fails with EAGAIN; the
 /// others go through and are tallied. Resets the tally.
 void armThreadStartFailure(unsigned callIndex) noexcept;
+
+/// From now on every creation goes through and is tallied; none fails. Resets the tally.
+void tallyThreadStarts() noexcept;
 
 /// Creations go through untallied again.
 void disarmThreadStartFailure() noexcept;
