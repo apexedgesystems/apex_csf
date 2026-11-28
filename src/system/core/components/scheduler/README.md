@@ -650,27 +650,41 @@ while (true) {
 
 ## 9. Testing
 
-| Directory     | Type                   | Tests | Runs with `make test` |
-| ------------- | ---------------------- | ----- | --------------------- |
-| `posix/utst/` | Unit tests             | 61    | Yes                   |
-| `base/utst/`  | Unit tests             | 6     | Yes                   |
-| `mcu/utst/`   | Unit tests             | 18    | Yes                   |
-| `posix/ptst/` | Performance benchmarks | 23    | No (manual)           |
-| `mcu/ptst/`   | Performance benchmarks | 7     | No (manual)           |
+| Directory     | Target                                                                                  | Runs with `make test` |
+| ------------- | --------------------------------------------------------------------------------------- | --------------------- |
+| `posix/utst/` | `TestSystemCoreScheduler`                                                               | Yes                   |
+| `base/utst/`  | `TestSchedulerBase`                                                                     | Yes                   |
+| `mcu/utst/`   | `TestMcuScheduler`                                                                      | Yes                   |
+| `posix/ptst/` | `SchedulerSingleThread_PTEST`, `SchedulerMultiThread_PTEST`, `SequencingOverhead_PTEST` | No (manual)           |
+| `mcu/ptst/`   | `McuScheduler_PTEST`                                                                    | No (manual)           |
+
+List a target's cases with `--gtest_list_tests` and choose among them
+with `--gtest_filter`. A parameterized case is one entry to `ctest` and
+one run per parameter, so a target registers fewer entries than it
+runs.
 
 ### Test Organization
 
-| Component           | Test File                                 | Tests  |
-| ------------------- | ----------------------------------------- | ------ |
-| SchedulableTask     | `posix/utst/SchedulableTask_uTest.cpp`    | 11     |
-| SchedulerData       | `posix/utst/SchedulerData_uTest.cpp`      | 19     |
-| SchedulerStatus     | `posix/utst/SchedulerStatus_uTest.cpp`    | 11     |
-| TaskBuilder         | `posix/utst/TaskBuilder_uTest.cpp`        | 9      |
-| SchedulableTaskCUDA | `posix/utst/SchedulableTaskCUDA_uTest.cu` | 8      |
-| SchedulerOverhead   | `posix/utst/SchedulerOverhead_uTest.cpp`  | 3      |
-| IScheduler          | `base/utst/IScheduler_uTest.cpp`          | 6      |
-| McuScheduler        | `mcu/utst/McuScheduler_uTest.cpp`         | 18     |
-| **Total**           |                                           | **85** |
+| Subject                                                     | Test File                                             |
+| ----------------------------------------------------------- | ----------------------------------------------------- |
+| Scheduler interface                                         | `base/utst/IScheduler_uTest.cpp`                      |
+| MCU scheduler                                               | `mcu/utst/McuScheduler_uTest.cpp`                     |
+| Task table structures                                       | `posix/utst/SchedulerData_uTest.cpp`                  |
+| Status codes                                                | `posix/utst/SchedulerStatus_uTest.cpp`                |
+| Run-instant arithmetic                                      | `posix/utst/TaskCadence_uTest.cpp`                    |
+| Rate admission and cadence through dispatch                 | `posix/utst/SchedulerRates_uTest.cpp`                 |
+| Dispatch overhead checks                                    | `posix/utst/SchedulerOverhead_uTest.cpp`              |
+| Context pool capacity and dropped dispatches                | `posix/utst/SchedulerCtxPool_uTest.cpp`               |
+| In-flight boundary for a tick-thread reader                 | `posix/utst/SchedulerCompletionBarrier_uTest.cpp`     |
+| Phase order on a tick, refused tasks, a group still running | `posix/utst/SchedulerSequencedDispatch_uTest.cpp`     |
+| A table's sequencing columns and worker count               | `posix/utst/SchedulerTableSequencing_uTest.cpp`       |
+| Table preflight                                             | `posix/utst/SchedulerPreflight_uTest.cpp`             |
+| Requirements and preflight opcodes                          | `posix/utst/SchedulerRequirements_uTest.cpp`          |
+| Pre-clock task census                                       | `posix/utst/SchedulerCensus_uTest.cpp`                |
+| Per-task runtime stats and loss diagnostics                 | `posix/utst/SchedulerTaskStats_uTest.cpp`             |
+| Rebinding a component's entries to a replacement            | `posix/utst/SchedulerReplaceComponentTasks_uTest.cpp` |
+| Table reads from another thread                             | `posix/utst/SchedulerTableGuard_uTest.cpp`            |
+| Teardown with sequenced tasks waiting                       | `posix/utst/SchedulerShutdown_uTest.cpp`              |
 
 ---
 
