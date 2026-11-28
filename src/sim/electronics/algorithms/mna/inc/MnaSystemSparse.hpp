@@ -32,6 +32,7 @@ extern "C" {
 
 #include <cstddef>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sim::electronics::algorithms::mna {
@@ -129,6 +130,58 @@ public:
    * @note RT-safe: appends to triplet list.
    */
   void addMatrixEntry(NetID row, NetID col, double value);
+
+  /* ----------------------------- Declared Entries ----------------------------- */
+
+  /**
+   * @brief Handle of a matrix entry declared once and stamped on every pass.
+   *
+   * A device whose matrix positions do not change declares them when the
+   * circuit is built and stamps through the handles afterwards. A stamp is
+   * then one indexed add, and the entry is part of the pattern whether or
+   * not it was stamped in a pass. Entries declared for the same position
+   * share one handle.
+   */
+  using EntryId = std::uint32_t;
+
+  /** @brief The four entries of a conductance between two nets. */
+  struct ConductanceEntries {
+    EntryId aa;
+    EntryId bb;
+    EntryId ab;
+    EntryId ba;
+  };
+
+  /**
+   * @brief Declare the entry G[row][col].
+   * @return Its handle. An entry on the ground row or column has no effect
+   *         on the solution and gets a handle that stamps accept and discard.
+   * @note NOT RT-safe: may allocate. Changes the pattern.
+   */
+  EntryId declareEntry(NetID row, NetID col);
+
+  /**
+   * @brief Declare the entries of a conductance between nets a and b.
+   * @note NOT RT-safe: may allocate. Changes the pattern.
+   */
+  ConductanceEntries declareConductance(NetID a, NetID b);
+
+  /**
+   * @brief Stamp G[row][col] += value through a declared entry.
+   * @note RT-safe.
+   */
+  void addToEntry(EntryId entry, double value) noexcept { entryValue_[entry] += value; }
+
+  /**
+   * @brief Stamp a conductance through its declared entries.
+   * @note RT-safe.
+   */
+  void addConductance(const ConductanceEntries& entries, double g) noexcept {
+    entryValue_[entries.aa] += g;
+    entryValue_[entries.bb] += g;
+    entryValue_[entries.ab] -= g;
+    entryValue_[entries.ba] -= g;
+  }
 
   /**
    * @brief Add an ideal voltage source between two nets.
@@ -242,7 +295,9 @@ public:
    * a different pattern; an equal count does not mean the same one.
    * @note RT-safe.
    */
-  [[nodiscard]] std::size_t nnz() const noexcept { return triplets_.size(); }
+  [[nodiscard]] std::size_t nnz() const noexcept {
+    return triplets_.size() + entryValue_.size() - 1;
+  }
 
   /**
    * @brief Check if matrix has been factorized.
@@ -270,6 +325,10 @@ public:
    * values of voltage sources are free to differ, being right-hand side
    * only. The stamps of every successful factorize() are known: the list is
    * set aside when it is cleared, so nothing is copied to keep it.
+   * A system with declared entries also needs their values to be those
+   * of the factors. They are copied at a full numeric factorization only:
+   * after a factorization that kept its pivot order, such a system does
+   * not match.
    *
    * @return true if the factors in hand belong to the current stamps.
    * @note RT-safe: compares, no allocation.
@@ -375,6 +434,16 @@ private:
   bool cscPatternCached_ = false;          ///< True iff the cached pattern is valid.
   std::vector<std::int64_t> cachedRowCol_; ///< Packed (row<<32 | col) per triplet for SIMD match.
   std::vector<std::int64_t> cachedVsourceRc_; ///< Packed (pos<<32 | neg) per vsource for match.
+
+  // Declared entries. Index 0 absorbs stamps on the ground row or column,
+  // so a stamp needs no test.
+  std::vector<double> entryValue_{0.0};    ///< Value stamped into each declared entry.
+  std::vector<int> entryRow_{0};           ///< Row of each declared entry.
+  std::vector<int> entryCol_{0};           ///< Column of each declared entry.
+  std::vector<int> entryToCscIdx_;         ///< Slot in cscAx_ of each declared entry.
+  std::vector<double> factoredEntryValue_; ///< Entry values at the last full numeric factorization.
+  bool factoredEntriesHeld_ = false;       ///< They are the entry values of the current factors.
+  std::unordered_map<std::int64_t, EntryId> entryIndex_; ///< Position to handle, for declaration.
 
   void freeKluFactors();
   bool analyze();        ///< Drop analysis and factors, then analyse the current pattern.

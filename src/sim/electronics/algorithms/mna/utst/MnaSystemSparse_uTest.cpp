@@ -776,3 +776,136 @@ TEST(MnaSystemSparseTest, FactorizeRefusesFloatingNetAndRecovers) {
   EXPECT_NEAR(RESULT.nodeVoltages[2], 4.0, TOL);
   EXPECT_NEAR(RESULT.nodeVoltages[3], 2.0, TOL);
 }
+
+/* ----------------------------- Declared Entries ----------------------------- */
+
+/** @test A circuit stamped through declared entries solves as the same circuit stamped directly */
+TEST(MnaSystemSparseTest, DeclaredEntriesSolveAsDirectStamps) {
+  // 12 V -- 1k -- net 2 -- 2k -- net 3 -- 3k -- ground, with a controlled
+  // source: 1 mS times the voltage of net 2, drawn from net 3 to ground.
+  const auto DIRECT = [](MnaSystemSparse& mna, double gm) {
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(2, 3, 5e-4);
+    mna.addConductance(3, 0, 1.0 / 3000.0);
+    mna.addMatrixEntry(3, 2, gm);
+    mna.addVoltageSource(1, 0, 12.0);
+  };
+
+  MnaSystemSparse direct(4);
+  MnaSystemSparse declared(4);
+  const auto G12 = declared.declareConductance(1, 2);
+  const auto G23 = declared.declareConductance(2, 3);
+  const auto G30 = declared.declareConductance(3, 0);
+  const auto GM = declared.declareEntry(3, 2);
+
+  // The first pass factorizes in full and the second, with another gm,
+  // keeps the pivot order. The third repeats the second's values: after a
+  // kept order the entry values are not held for comparison, so it is
+  // factorized again and does not take updateRhs().
+  int pass = 0;
+  for (const double GM_VALUE : {1e-3, 2e-3, 2e-3}) {
+    direct.clearStamps();
+    DIRECT(direct, GM_VALUE);
+    ASSERT_TRUE(direct.factorize());
+    const auto EXPECTED = direct.solve();
+    ASSERT_TRUE(EXPECTED.success);
+
+    declared.clearStamps();
+    declared.addConductance(G12, 1e-3);
+    declared.addConductance(G23, 5e-4);
+    declared.addConductance(G30, 1.0 / 3000.0);
+    declared.addToEntry(GM, GM_VALUE);
+    declared.addVoltageSource(1, 0, 12.0);
+    EXPECT_FALSE(declared.tripletsMatch()) << "pass " << pass;
+    ASSERT_TRUE(declared.factorize());
+    ++pass;
+    const auto RESULT = declared.solve();
+    ASSERT_TRUE(RESULT.success);
+    for (std::size_t net = 1; net < 4; ++net) {
+      EXPECT_NEAR(RESULT.nodeVoltages[net], EXPECTED.nodeVoltages[net], TOL) << "gm " << GM_VALUE;
+    }
+  }
+}
+
+/** @test Declared and direct stamps on the same position add up */
+TEST(MnaSystemSparseTest, DeclaredAndDirectStampsAddUp) {
+  // Divider with its lower leg split in two halves of conductance.
+  MnaSystemSparse mna(3);
+  const auto LOWER = mna.declareConductance(2, 0);
+  for (int pass = 0; pass < 2; ++pass) {
+    mna.clearStamps();
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(2, 0, 5e-4);
+    mna.addConductance(LOWER, 5e-4);
+    mna.addVoltageSource(1, 0, 10.0);
+    ASSERT_TRUE(mna.factorize());
+    const auto RESULT = mna.solve();
+    ASSERT_TRUE(RESULT.success);
+    EXPECT_NEAR(RESULT.nodeVoltages[2], 5.0, TOL) << "pass " << pass;
+  }
+}
+
+/** @test The same position declared twice is one entry; a position on ground is discarded */
+TEST(MnaSystemSparseTest, DeclareEntryMergesPositionsAndDiscardsGround) {
+  MnaSystemSparse mna(3);
+  const auto FIRST = mna.declareEntry(1, 2);
+  EXPECT_EQ(mna.declareEntry(1, 2), FIRST);
+  EXPECT_NE(mna.declareEntry(2, 1), FIRST);
+  EXPECT_EQ(mna.nnz(), 2U);
+
+  const auto ON_GROUND = mna.declareEntry(0, 2);
+  EXPECT_EQ(mna.declareEntry(2, 0), ON_GROUND);
+  EXPECT_EQ(mna.nnz(), 2U);
+}
+
+/** @test An entry declared after a factorization joins the pattern */
+TEST(MnaSystemSparseTest, EntryDeclaredAfterFactorizationJoinsPattern) {
+  MnaSystemSparse mna(4);
+  const auto STAMP_CHAIN = [&mna] {
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(2, 0, 1e-3);
+    mna.addConductance(3, 0, 1e-3);
+    mna.addVoltageSource(1, 0, 9.0);
+  };
+  STAMP_CHAIN();
+  ASSERT_TRUE(mna.factorize());
+
+  // Net 3 now also hangs on net 2: three equal resistors meet there.
+  const auto BRIDGE = mna.declareConductance(2, 3);
+  mna.clearStamps();
+  STAMP_CHAIN();
+  mna.addConductance(BRIDGE, 1e-3);
+  ASSERT_TRUE(mna.factorize());
+  const auto RESULT = mna.solve();
+  ASSERT_TRUE(RESULT.success);
+  // Net 2 sees 1k to the source and 1k parallel 2k to ground: 9 * 2/5.
+  EXPECT_NEAR(RESULT.nodeVoltages[2], 3.6, TOL);
+  EXPECT_NEAR(RESULT.nodeVoltages[3], 1.8, TOL);
+}
+
+/** @test A changed entry value is a changed matrix; unchanged ones leave the factors to serve a new
+ * right-hand side */
+TEST(MnaSystemSparseTest, TripletsMatchSeesDeclaredEntryValues) {
+  MnaSystemSparse mna(3);
+  const auto LOWER = mna.declareConductance(2, 0);
+  const auto STAMP = [&](double g, double volts) {
+    mna.clearStamps();
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(LOWER, g);
+    mna.addVoltageSource(1, 0, volts);
+  };
+  STAMP(1e-3, 10.0);
+  ASSERT_TRUE(mna.factorize());
+  STAMP(1e-3, 10.0);
+  EXPECT_TRUE(mna.tripletsMatch());
+  // The same matrix with another source value: the factors serve, and the
+  // equal divider puts the tap at half of it.
+  STAMP(1e-3, 4.0);
+  ASSERT_TRUE(mna.tripletsMatch());
+  mna.updateRhs();
+  const auto RESULT = mna.solve();
+  ASSERT_TRUE(RESULT.success) << RESULT.errorMessage;
+  EXPECT_NEAR(RESULT.nodeVoltages[2], 2.0, TOL);
+  STAMP(3e-3, 10.0);
+  EXPECT_FALSE(mna.tripletsMatch());
+}
