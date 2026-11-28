@@ -759,3 +759,39 @@ TEST(TransientSteppingTest, LastIterateAllowedComesFromMeasuredFactors) {
   EXPECT_NEAR(state.nodeVoltages[1], 1.0, 1e-12);
   EXPECT_NEAR(state.nodeVoltages[2], 1.0, 1e-12);
 }
+
+/**
+ * @test The reactive elements are stamped once for a Newton step: one
+ *       changed while the step is being solved is in the equations from
+ *       the next step.
+ *
+ * 5 V through 1 kOhm onto a capacitor at 0 V, backward Euler steps of
+ * 1 us: the net comes to (5 G + (C / dt) v) / (G + C / dt) from v. The
+ * stamp callback makes the capacitor 3 nF at its second call, during the
+ * first step. That step ends where 1 nF takes it, 2.5 V; the second, with
+ * 3 nF from 2.5 V, at 3.125 V.
+ */
+TEST(TransientSteppingTest, ReactiveElementsAreStampedOnceForANewtonStep) {
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  const std::size_t CAPACITOR = solver.companions().addCapacitor(2, 0, 1.0e-9);
+  int call = 0;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        if (++call == 2) {
+          solver.companions().capacitor(CAPACITOR).capacitance = 3.0e-9;
+        }
+        mna.addVoltageSource(1, 0, 5.0);
+        mna.addConductance(1, 2, 1.0e-3);
+      });
+  solver.prevVoltages().assign(3, 0.0);
+  TransientState state;
+  state.resize(3, 1);
+  state.nodeVoltages.assign(3, 0.0);
+
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.nodeVoltages[2], 2.5, 1e-9);
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.nodeVoltages[2], 3.125, 1e-9);
+}

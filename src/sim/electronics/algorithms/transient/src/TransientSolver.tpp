@@ -170,15 +170,21 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         nrPreBatchCallback_(dt);
       }
 
+      // The reactive elements' stamps depend on the step's length and on
+      // the last accepted state, not on the iterate: they are stamped once,
+      // after the pre-batch callback, and every iteration starts from them.
+      sparseMna_->clear();
+      companions_.stampAll(*sparseMna_, dt, method_);
+      sparseMna_->holdStampsAsStart();
+
       bool converged = false;
       for (std::size_t iter = 0; iter < nrMaxIterations_; ++iter) {
         ++newtonIterationCount_;
-        sparseMna_->clear();
+        sparseMna_->clearToStart();
 
         if (statefulStampCallbackSparse_) {
           statefulStampCallbackSparse_(*sparseMna_, time_ + dt, nrPrevIterV_);
         }
-        companions_.stampAll(*sparseMna_, dt, method_);
 
         // Only the iterate that settles is a solution, so the growth of a
         // kept pivot order is measured for its factors alone, below. The

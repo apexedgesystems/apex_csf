@@ -126,6 +126,12 @@ public:
 
   /**
    * @brief Access companion models for adding reactive elements.
+   *
+   * A sparse step solved by Newton iteration stamps the reactive elements
+   * once, before its first iteration. An element changed while the step is
+   * being solved, by a stamp callback for instance, is in the equations
+   * from the next step.
+   *
    * @return Reference to companion set.
    * @note RT-safe: accessor.
    */
