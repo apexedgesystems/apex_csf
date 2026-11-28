@@ -85,10 +85,11 @@ public:
 
   /**
    * @brief Set a node's capacitance, the weight of its charge in a floating group.
-   * @pre @p node is a node of the network.
+   * @pre @p node is a node of the network, and @p capacitance is not negative.
    */
   void setCapacitance(Node node, double capacitance) noexcept {
     assert(node < nodes_.size());
+    assert(capacitance >= 0.0);
     nodes_[node].capacitance = capacitance;
   }
 

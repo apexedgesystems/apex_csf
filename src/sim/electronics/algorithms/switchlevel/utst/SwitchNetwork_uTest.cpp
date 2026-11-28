@@ -381,6 +381,53 @@ TEST(SwitchNetworkTest, GroupReachesThroughARowOfClosedTransistors) {
   }
 }
 
+/**
+ * @test Ground and the supply are what they are: holding either at the
+ *       other level, and releasing it, changes neither its level nor what
+ *       it drives or gates, and takes no evaluation.
+ *
+ * The inverter's load is gated by the supply, and a P-channel transistor
+ * gated by ground passes the inverter's output on. A rail that took the
+ * level it was held at would show at the rail, at the output and at the
+ * node behind the pass transistor.
+ */
+TEST(SwitchNetworkTest, HoldingARailChangesNothing) {
+  constexpr SwitchNetwork::Node IN = 2;
+  constexpr SwitchNetwork::Node OUT = 3;
+  constexpr SwitchNetwork::Node PASSED = 4;
+  SwitchNetwork net(5, SUPPLY);
+  addLoad(net, OUT);
+  net.addSwitch(IN, OUT, GROUND);
+  net.addSwitch(GROUND, OUT, PASSED, true);
+  net.finish();
+  const auto EXPECT_RAILS_AND_INVERTER = [&net]() {
+    for (const bool in : {true, false}) {
+      SCOPED_TRACE(in);
+      net.hold(IN, in);
+      EXPECT_TRUE(net.settle());
+      EXPECT_FALSE(net.level(GROUND));
+      EXPECT_TRUE(net.level(SUPPLY));
+      EXPECT_EQ(net.level(OUT), !in);
+      EXPECT_EQ(net.level(PASSED), !in);
+    }
+  };
+  EXPECT_RAILS_AND_INVERTER();
+
+  std::size_t events = net.eventCount();
+  net.hold(GROUND, true);
+  net.hold(SUPPLY, false);
+  EXPECT_TRUE(net.settle());
+  EXPECT_EQ(net.eventCount(), events);
+  EXPECT_RAILS_AND_INVERTER();
+
+  events = net.eventCount();
+  net.release(GROUND);
+  net.release(SUPPLY);
+  EXPECT_TRUE(net.settle());
+  EXPECT_EQ(net.eventCount(), events);
+  EXPECT_RAILS_AND_INVERTER();
+}
+
 /** @test A cross-coupled pair takes one of its two states by itself, and can be set either way. */
 TEST(SwitchNetworkTest, CrossCoupledPairTakesAState) {
   constexpr SwitchNetwork::Node Q = 2;

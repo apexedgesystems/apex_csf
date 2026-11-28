@@ -144,8 +144,9 @@ bool settle() noexcept;                      // RT-safe after finish(); false if
 ```
 
 Node numbers are those of the network, the supply is a node other than
-ground, and `finish()` is called once, after the last `addSwitch()`. These
-are preconditions, checked by assertion in a debug build.
+ground, a capacitance is not negative, and `finish()` is called once,
+after the last `addSwitch()`. These are preconditions, checked by
+assertion in a debug build.
 
 `settle()` gives up after 200 evaluations per node and reports it; a
 network that oscillates does not hang the caller. The nodes still waiting
