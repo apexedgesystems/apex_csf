@@ -126,6 +126,7 @@ PERF_TEST(GridPerf, GridSimulateByte) {
 
   const double PER_BYTE_S = result.stats.median / 1e6;
   std::printf("  L1 single byte: %.3f s/byte  (CV=%.1f%%)\n", PER_BYTE_S, result.stats.cv * 100.0);
+  std::printf("  accumulator after LDM 5: %u\n", static_cast<unsigned>(sink));
 }
 
 /* ----------------------------- GridStampAll ----------------------------- */
