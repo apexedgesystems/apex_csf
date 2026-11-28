@@ -245,9 +245,8 @@ The backward-Euler and trapezoidal companions take the steps of
 on the circuit's differential equation, held step for step in the unit
 tests. GEAR2 takes its first step as backward Euler and Gear's two-step
 formula from the second; it is held to that first step, to the recurrence
-written out, and to second-order convergence on RC and RL discharges. It
-does not follow that library's `BDF2` step for step, which starts from a
-repeated value. A run with `dcOpPoint` starts at rest: each capacitor at its
+written out, and to second-order convergence on RC and RL discharges. A run
+with `dcOpPoint` starts at rest: each capacitor at its
 operating-point voltage, each inductor with the current the operating point
 passed through it. GEAR2 weighs its history by the lengths of the two steps,
 so a last step shortened to land on `tEnd` keeps the method's order.

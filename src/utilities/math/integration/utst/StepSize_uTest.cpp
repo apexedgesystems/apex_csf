@@ -16,7 +16,6 @@
 #include "src/utilities/math/integration/inc/AdamsBashforth.hpp"
 #include "src/utilities/math/integration/inc/AdamsMoulton.hpp"
 #include "src/utilities/math/integration/inc/BDF.hpp"
-#include "src/utilities/math/integration/inc/BDF2.hpp"
 #include "src/utilities/math/integration/inc/BackwardEuler.hpp"
 #include "src/utilities/math/integration/inc/ExplicitEuler.hpp"
 #include "src/utilities/math/integration/inc/Leapfrog.hpp"
@@ -40,14 +39,12 @@ using apex::math::integration::AdamsBashforth;
 using apex::math::integration::AdamsMoulton;
 using apex::math::integration::BackwardEuler;
 using apex::math::integration::BDF;
-using apex::math::integration::BDF2;
 using apex::math::integration::ExplicitEuler;
 using apex::math::integration::isValidStep;
 using apex::math::integration::Leapfrog;
 using apex::math::integration::LeapfrogStatus;
 using apex::math::integration::MultiRateAccumulator;
 using apex::math::integration::RK45Status;
-using apex::math::integration::RKN34;
 using apex::math::integration::RKN4;
 using apex::math::integration::RKN6;
 using apex::math::integration::RKNStatus;
@@ -147,8 +144,8 @@ template <typename Integrator> class FirstOrderStepGuardTest : public ::testing:
 
 using FirstOrderSteppers =
     ::testing::Types<ExplicitEuler<double>, RungeKutta4<double>, BackwardEuler<double>,
-                     TrapezoidalRule<double>, BDF2<double>, AdamsBashforth<double>,
-                     AdamsMoulton<double>, SDIRK2<double>>;
+                     TrapezoidalRule<double>, AdamsBashforth<double>, AdamsMoulton<double>,
+                     SDIRK2<double>>;
 TYPED_TEST_SUITE(FirstOrderStepGuardTest, FirstOrderSteppers);
 
 /** @test Refuses the step, counts one rejection, and leaves state, time and call counts alone */
@@ -180,14 +177,14 @@ TYPED_TEST(FirstOrderStepGuardTest, RefusesInvalidStep) {
   }
 }
 
-/** @test Refuses the step in the variable-order BDF integrator */
+/** @test Refuses the step in the BDF integrator */
 TEST(BdfStepGuardTest, RefusesInvalidStep) {
   for (const double dt : REFUSED_STEPS) {
     int derivativeCalls = 0;
     int solverCalls = 0;
     const auto opts =
         countingOptions<apex::math::integration::ImplicitOptions<double>>(solverCalls);
-    BDF<double, 3> integrator;
+    BDF<double> integrator;
     integrator.initialize(
         [&derivativeCalls](const double& y, double) {
           ++derivativeCalls;
@@ -299,29 +296,6 @@ TYPED_TEST(SecondOrderStepGuardTest, RefusesInvalidStep) {
     EXPECT_EQ(v, START_RATE) << "dt " << dt;
     EXPECT_EQ(integrator.time(), START_TIME) << "dt " << dt;
     EXPECT_EQ(integrator.stats().steps, 0U) << "dt " << dt;
-    EXPECT_EQ(accelCalls, 0) << "dt " << dt;
-  }
-}
-
-/** @test Refuses the step in the adaptive RKN34 integrator and suggests the minimum step */
-TEST(Rkn34StepGuardTest, RefusesInvalidStep) {
-  const RKN34<double>::Options opts{};
-  for (const double dt : REFUSED_STEPS) {
-    int accelCalls = 0;
-    const CountingAccel accel{&accelCalls};
-    RKN34<double> integrator;
-    integrator.reset(START_TIME);
-
-    double y = START_VALUE;
-    double v = START_RATE;
-    const auto result = integrator.step(y, v, dt, accel, opts);
-
-    EXPECT_EQ(result.status, RKNStatus::ERROR_INVALID_STEP) << "dt " << dt;
-    EXPECT_EQ(result.dtNext, opts.dtMin) << "dt " << dt;
-    EXPECT_EQ(y, START_VALUE) << "dt " << dt;
-    EXPECT_EQ(v, START_RATE) << "dt " << dt;
-    EXPECT_EQ(integrator.time(), START_TIME) << "dt " << dt;
-    EXPECT_EQ(integrator.stats().functionEvals, 0U) << "dt " << dt;
     EXPECT_EQ(accelCalls, 0) << "dt " << dt;
   }
 }

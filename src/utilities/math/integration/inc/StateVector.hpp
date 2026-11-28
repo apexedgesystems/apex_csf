@@ -135,7 +135,7 @@ template <std::size_t N> struct StateVector {
   /**
    * @brief Infinity norm (max absolute value).
    *
-   * NaN when any component is NaN: the adaptive integrators judge a step by
+   * NaN when any component is NaN: an adaptive integrator judges a step by
    * this norm, and a maximum that skipped a NaN component would report a
    * broken step as a small error.
    */

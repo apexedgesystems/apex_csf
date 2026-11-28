@@ -17,7 +17,6 @@
 
 #include "src/utilities/math/integration/inc/StepSize.hpp"
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,9 +28,7 @@ namespace integration {
 
 enum class RKNStatus : uint8_t {
   SUCCESS = 0,
-  ERROR_INVALID_STEP = 1, ///< Step size is not positive and finite.
-  STEP_REJECTED = 2,      ///< Adaptive step rejected: state and time unchanged, retry with dtNext.
-  ERROR_NON_FINITE = 3    ///< The acceleration produced a NaN or the step overflowed.
+  ERROR_INVALID_STEP = 1 ///< Step size is not positive and finite.
 };
 
 /* ---------------------------------- RKN4 ---------------------------------- */
@@ -310,172 +307,6 @@ public:
 private:
   Stats stats_{};
   double t_{0.0};
-};
-
-/* -------------------------------- RKN34 ----------------------------------- */
-
-/**
- * @brief Adaptive RKN3(4) integrator with embedded error estimation.
- *
- * Third-order method with fourth-order error estimate.
- * Allows step size control for second-order problems.
- *
- * @tparam State State type.
- *
- * @note RT-safe: Zero allocation, 4 function evaluations per step.
- */
-template <typename State> class RKN34 {
-public:
-  struct Stats {
-    std::size_t functionEvals{0};
-    std::size_t acceptedSteps{0};
-    std::size_t rejectedSteps{0};
-  };
-
-  struct Options {
-    double absTol = 1e-6;
-    double relTol = 1e-6;
-    double dtMin = 1e-12;
-    double dtMax = 1.0;
-    double safetyFactor = 0.9;
-    double maxGrowth = 5.0;
-    double maxShrink = 0.1;
-  };
-
-  struct Result {
-    RKNStatus status{RKNStatus::SUCCESS};
-    double errorEstimate{0.0};
-    double dtNext{0.0};
-  };
-
-  /**
-   * @brief Attempt one adaptive RKN step.
-   *
-   * @tparam AccelFunc Callable: State(double t, const State& y, const State& v)
-   * @param y Position (modified if accepted).
-   * @param v Velocity (modified if accepted).
-   * @param dt Proposed step size.
-   * @param accel Acceleration function.
-   * @param opts Tolerance options.
-   * @return Result with status, error, and suggested next dt. SUCCESS only
-   *         when the step was taken. STEP_REJECTED when the error estimate
-   *         exceeds the tolerance, and ERROR_NON_FINITE when it is NaN or
-   *         infinite: in both, y, v and time() are unchanged, and dtNext is
-   *         a smaller step to retry with (no lower than dtMin).
-   */
-  template <typename AccelFunc>
-  Result step(State& y, State& v, double dt, AccelFunc&& accel, const Options& opts) noexcept {
-    Result result;
-
-    if (!isValidStep(dt)) {
-      result.status = RKNStatus::ERROR_INVALID_STEP;
-      result.dtNext = opts.dtMin;
-      return result;
-    }
-
-    const double DT_SQ = dt * dt;
-    const double HALF_DT = 0.5 * dt;
-
-    // Stage evaluations (same as RKN4)
-    State k1 = accel(t_, y, v);
-    ++stats_.functionEvals;
-
-    State y2 = y + v * HALF_DT + k1 * (DT_SQ * 0.125);
-    State v2 = v + k1 * HALF_DT;
-    State k2 = accel(t_ + HALF_DT, y2, v2);
-    ++stats_.functionEvals;
-
-    State y3 = y + v * HALF_DT + k1 * (DT_SQ * 0.125);
-    State v3 = v + k2 * HALF_DT;
-    State k3 = accel(t_ + HALF_DT, y3, v3);
-    ++stats_.functionEvals;
-
-    State y4 = y + v * dt + k3 * (DT_SQ * 0.5);
-    State v4 = v + k3 * dt;
-    State k4 = accel(t_ + dt, y4, v4);
-    ++stats_.functionEvals;
-
-    // Fourth-order solution
-    State yNew = y + v * dt + (k1 + k2 + k3) * (DT_SQ / 6.0);
-    State vNew = v + (k1 + k2 * 2.0 + k3 * 2.0 + k4) * (dt / 6.0);
-
-    // Third-order solution for error estimate
-    State yLow = y + v * dt + (k1 + k2 * 2.0 + k3) * (DT_SQ / 8.0);
-    State vLow = v + (k1 + k2 * 3.0 + k3 * 3.0 + k4) * (dt / 8.0);
-
-    // Error estimation
-    State errY = yNew - yLow;
-    State errV = vNew - vLow;
-
-    result.errorEstimate = computeNorm(errY, errV, yNew, vNew, opts);
-
-    // A NaN compares false with everything: without this test it would be
-    // handled as a rejection with a NaN step suggestion.
-    if (!std::isfinite(result.errorEstimate)) {
-      result.status = RKNStatus::ERROR_NON_FINITE;
-      result.dtNext = std::max(dt * opts.maxShrink, opts.dtMin);
-      return result;
-    }
-
-    if (result.errorEstimate <= 1.0) {
-      // Accept step
-      y = yNew;
-      v = vNew;
-      t_ += dt;
-      ++stats_.acceptedSteps;
-
-      double factor = opts.safetyFactor * std::pow(result.errorEstimate, -0.25);
-      factor = std::min(factor, opts.maxGrowth);
-      factor = std::max(factor, opts.maxShrink);
-      result.dtNext = std::min(dt * factor, opts.dtMax);
-    } else {
-      // Reject step
-      result.status = RKNStatus::STEP_REJECTED;
-      ++stats_.rejectedSteps;
-
-      double factor = opts.safetyFactor * std::pow(result.errorEstimate, -0.2);
-      factor = std::max(factor, opts.maxShrink);
-      result.dtNext = std::max(dt * factor, opts.dtMin);
-    }
-
-    return result;
-  }
-
-  void reset(double t0 = 0.0) noexcept {
-    stats_ = Stats{};
-    t_ = t0;
-  }
-
-  double time() const noexcept { return t_; }
-  const Stats& stats() const noexcept { return stats_; }
-
-private:
-  Stats stats_{};
-  double t_{0.0};
-
-  // The larger of two error norms, NaN when either is NaN. std::max returns
-  // its first argument whenever the comparison is false, which drops a NaN
-  // held by the second.
-  static double largerKeepingNan(double a, double b) noexcept {
-    return (a > b || std::isnan(a)) ? a : b;
-  }
-
-  double computeNorm(const State& errY, const State& errV, const State& y, const State& v,
-                     const Options& opts) const noexcept {
-    if constexpr (std::is_arithmetic_v<State>) {
-      double scaleY = opts.absTol + opts.relTol * std::abs(y);
-      double scaleV = opts.absTol + opts.relTol * std::abs(v);
-      double normY = std::abs(errY) / scaleY;
-      double normV = std::abs(errV) / scaleV;
-      return largerKeepingNan(normY, normV);
-    } else {
-      double scaleY = opts.absTol + opts.relTol * y.normInf();
-      double scaleV = opts.absTol + opts.relTol * v.normInf();
-      double normY = errY.normInf() / scaleY;
-      double normV = errV.normInf() / scaleV;
-      return largerKeepingNan(normY, normV);
-    }
-  }
 };
 
 } // namespace integration

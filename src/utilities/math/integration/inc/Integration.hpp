@@ -175,13 +175,6 @@ template <typename State, typename Options> class BackwardEuler;
 template <typename State, typename Options> class TrapezoidalRule;
 
 /**
- * @brief 2-step BDF (Gear's second-order backward differentiation).
- *
- * Path: src/utilities/math/integration/src/BDF2.tpp
- */
-template <typename State, typename Options> class BDF2;
-
-/**
  * @brief Adams-Moulton predictor-corrector (implicit multi-step).
  *
  * Path: src/utilities/math/integration/src/AdamsMoulton.tpp

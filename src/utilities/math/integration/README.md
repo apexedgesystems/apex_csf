@@ -164,22 +164,18 @@ nav.accumulate(1, gpsCorrection, 1.0 / 10.0); // Source 1: GPS
 
 **Implicit Methods (Stiff ODEs):**
 
-| Method          | Order                                | Stages                                         | Best For                     |
-| --------------- | ------------------------------------ | ---------------------------------------------- | ---------------------------- |
-| BackwardEuler   | 1                                    | 1+                                             | Simple stiff systems         |
-| TrapezoidalRule | 2                                    | 1+                                             | Energy-conserving            |
-| BDF             | 2 (formulas of order 1-6; see below) | 1+                                             | General stiff (industry std) |
-| AdamsMoulton    | 3                                    | 2+ (first step: one explicit Runge-Kutta step) | High-accuracy multi-step     |
-| SDIRK2          | 2                                    | 2+                                             | L-stable, DAE-friendly       |
-| ROS2            | 2                                    | 2                                              | Moderately stiff, L-stable   |
-| ROS3            | 3                                    | 3                                              | Moderately stiff, L-stable   |
+| Method          | Order                                               | Stages                                         | Best For                     |
+| --------------- | --------------------------------------------------- | ---------------------------------------------- | ---------------------------- |
+| BackwardEuler   | 1                                                   | 1+                                             | Simple stiff systems         |
+| TrapezoidalRule | 2                                                   | 1+                                             | Energy-conserving            |
+| BDF             | 2 (one first-order step, then the two-step formula) | 1+                                             | General stiff (industry std) |
+| AdamsMoulton    | 3                                                   | 2+ (first step: one explicit Runge-Kutta step) | High-accuracy multi-step     |
+| SDIRK2          | 2                                                   | 2+                                             | L-stable, DAE-friendly       |
+| ROS2            | 2                                                   | 2                                              | Moderately stiff, L-stable   |
+| ROS3            | 3                                                   | 3                                              | Moderately stiff, L-stable   |
 
-Variable-order `BDF` starts with one first-order step and raises its order
-by one per step, at the caller's constant step size. The first step's error
-holds a run to second order whatever `MaxOrder` is, and a `MaxOrder` above 2
-does not make it more accurate; with `MaxOrder` 1 it is backward Euler, first
-order. The order-k formula's own order is reached only when the solution is
-flat at the start.
+`BDF` takes one backward Euler step and the two-step formula from then on;
+`BDF<State, 1>` is backward Euler on every step.
 
 **Second-Order ODE Methods (y'' = f):**
 
@@ -187,7 +183,6 @@ flat at the start.
 | ------ | ----- | ------------ | ---------------------- |
 | RKN4   | 4     | 4            | Mechanical systems     |
 | RKN6   | 6     | 7            | High-accuracy dynamics |
-| RKN34  | 3/4   | 4            | Adaptive mechanics     |
 
 **Specialized Methods:**
 
@@ -253,7 +248,7 @@ The other integrators have a status type of their own:
 | Type                | Returned by                           | Codes                                                                                              |
 | ------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `RK45Status`        | `RungeKutta45`                        | `SUCCESS`, `STEP_REJECTED`, `ERROR_DT_TOO_SMALL`, `ERROR_INVALID_STEP`, `ERROR_NON_FINITE`         |
-| `RKNStatus`         | `RKN4`, `RKN6`, `RKN34`               | `SUCCESS`, `ERROR_INVALID_STEP`; from `RKN34` also `STEP_REJECTED` and `ERROR_NON_FINITE`          |
+| `RKNStatus`         | `RKN4`, `RKN6`                        | `SUCCESS`, `ERROR_INVALID_STEP`                                                                    |
 | `RosenbrockStatus`  | `ROS2`, `ROS3`                        | `SUCCESS`, `ERROR_INVALID_STEP`                                                                    |
 | `LeapfrogStatus`    | `Leapfrog`, `VelocityVerlet`          | `SUCCESS`, `ERROR_INVALID_STEP`                                                                    |
 | `AccumulatorStatus` | `Accumulator`, `MultiRateAccumulator` | `SUCCESS`, `ERROR_INVALID_DT`, `ERROR_OVERFLOW` (a source index outside the accumulator's sources) |
@@ -261,9 +256,9 @@ The other integrators have a status type of their own:
 Every stepper refuses a step size that is zero, negative, infinite or NaN,
 and changes nothing when it does. A rejected adaptive step (`STEP_REJECTED`)
 leaves state and time unchanged; retry with the suggested `dtNext`. Only the
-adaptive integrators examine what the derivative returns: `RungeKutta45` and
-`RKN34` report a NaN or an overflow as `ERROR_NON_FINITE`. A fixed-step
-integrator given a NaN by the derivative returns `SUCCESS` with a NaN state.
+adaptive integrator examines what the derivative returns: `RungeKutta45`
+reports a NaN or an overflow as `ERROR_NON_FINITE`. A fixed-step integrator
+given a NaN by the derivative returns `SUCCESS` with a NaN state.
 
 ### Statistics
 
@@ -294,14 +289,13 @@ struct ImplicitOptions {
 
 `computeJacobian` returns the Newton matrix of the method in use, not `df/dx`
 alone: `I - c*dt*df/dx`, with `c` = 1 for `BackwardEuler`, 1/2 for
-`TrapezoidalRule`, 2/3 for `BDF2`, 5/12 for `AdamsMoulton` and `1 - 1/sqrt(2)`
-for `SDIRK2`. For the variable-order `BDF` it is
-`leadingCoefficient()*I - dt*df/dx`, read before each step because the order
-changes while it ramps up. `converged` defaults to always true, which is one
+`TrapezoidalRule`, 5/12 for `AdamsMoulton` and `1 - 1/sqrt(2)` for `SDIRK2`.
+For `BDF` it is `leadingCoefficient()*I - dt*df/dx`, read before each step
+because the order changes after the first one. `converged` defaults to always true, which is one
 Newton iteration per step: enough for a linear problem with the exact matrix,
 and otherwise to be replaced by a real test.
 
-The multistep integrators (`AdamsBashforth`, `AdamsMoulton`, `BDF2`, `BDF`)
+The multistep integrators (`AdamsBashforth`, `AdamsMoulton`, `BDF`)
 assume the same step size on every step, and step from the state they are
 given. After a jump in the state or a change of step size, initialize them
 again.
@@ -400,18 +394,17 @@ docker compose run --rm -T dev-cuda ./build/hosted-x86_64-debug/bin/utests/TestM
 | `RungeKutta45_uTest.cpp`      | Adaptive RK4/5 (Dormand-Prince)    | 12    |
 | `BackwardEuler_uTest.cpp`     | Implicit Euler                     | 4     |
 | `TrapezoidalRule_uTest.cpp`   | Crank-Nicolson                     | 4     |
-| `BDF2_uTest.cpp`              | 2-step BDF                         | 8     |
-| `BDF_uTest.cpp`               | Variable-order BDF (1-6)           | 10    |
+| `BDF_uTest.cpp`               | BDF, orders 1 and 2                | 9     |
 | `AdamsBashforth_uTest.cpp`    | Adams-Bashforth                    | 6     |
 | `AdamsMoulton_uTest.cpp`      | Adams-Moulton                      | 7     |
 | `SDIRK2_uTest.cpp`            | 2-stage SDIRK                      | 5     |
 | `Rosenbrock_uTest.cpp`        | ROS2, ROS3 methods                 | 12    |
 | `Leapfrog_uTest.cpp`          | Symplectic integrators             | 7     |
 | `Quaternion_uTest.cpp`        | Quaternion types and integration   | 14    |
-| `RungeKuttaNystrom_uTest.cpp` | RKN4, RKN6, RKN34 methods          | 14    |
+| `RungeKuttaNystrom_uTest.cpp` | RKN4 and RKN6                      | 8     |
 | `StateVector_uTest.cpp`       | Fixed-size state container         | 20    |
 | `Accumulator_uTest.cpp`       | Direct integration / sensor fusion | 16    |
-| `StepSize_uTest.cpp`          | Step-size check in every stepper   | 11    |
+| `StepSize_uTest.cpp`          | Step-size check in every stepper   | 10    |
 
 ---
 

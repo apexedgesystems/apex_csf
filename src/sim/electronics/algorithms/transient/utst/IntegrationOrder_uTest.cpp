@@ -519,8 +519,7 @@ TEST(IntegrationOrderTest, TrapezoidalMatchesTheIntegrationLibrary) {
  *       step first and Gear's recurrence from then on.
  *
  * The recurrence is written out for tau v' = vin(t) - v with equal steps:
- * (3 v - 4 v1 + v2) / (2 dt) = (vin - v) / tau. The library's BDF2 starts on
- * an invented earlier value, so it is not the reference past the start.
+ * (3 v - 4 v1 + v2) / (2 dt) = (vin - v) / tau.
  */
 TEST(IntegrationOrderTest, Gear2StartsAsBackwardEulerThenFollowsItsRecurrence) {
   constexpr double TAU = 1e-3;

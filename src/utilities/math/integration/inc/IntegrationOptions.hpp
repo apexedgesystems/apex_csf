@@ -50,9 +50,9 @@ template <typename State> struct ImplicitOptions {
    *
    * Not df/dx alone: the matrix the Newton iteration solves with, which is
    * I - c*dt*df/dx with c the coefficient of the method in use: 1 for
-   * BackwardEuler, 1/2 for TrapezoidalRule, 2/3 for BDF2, 5/12 for
-   * AdamsMoulton, 1 - 1/sqrt(2) for SDIRK2. For the variable-order BDF it
-   * is leadingCoefficient()*I - dt*df/dx. Its result is passed to
+   * BackwardEuler, 1/2 for TrapezoidalRule, 5/12 for AdamsMoulton,
+   * 1 - 1/sqrt(2) for SDIRK2. For BDF it is
+   * leadingCoefficient()*I - dt*df/dx. Its result is passed to
    * linearSolve as J. A factorization may be returned in place of the
    * matrix when linearSolve expects one.
    */
@@ -159,9 +159,6 @@ template <typename State> using BackwardEulerOptions = ImplicitOptions<State>;
 /** @brief Options for implicit trapezoidal-rule integrator. */
 template <typename State> using TrapezoidalRuleOptions = ImplicitOptions<State>;
 
-/** @brief Options for 2-step BDF (Gear's method). */
-template <typename State> using BDF2Options = ImplicitOptions<State>;
-
 /** @brief Options for Adams-Moulton predictor-corrector. */
 template <typename State> using AdamsMoultonOptions = ImplicitOptions<State>;
 
@@ -175,9 +172,6 @@ template <typename State> using BackwardEulerOptionsRT = ImplicitOptionsRT<State
 
 /** @brief RT-safe options for trapezoidal rule. */
 template <typename State> using TrapezoidalRuleOptionsRT = ImplicitOptionsRT<State>;
-
-/** @brief RT-safe options for BDF2. */
-template <typename State> using BDF2OptionsRT = ImplicitOptionsRT<State>;
 
 /** @brief RT-safe options for Adams-Moulton. */
 template <typename State> using AdamsMoultonOptionsRT = ImplicitOptionsRT<State>;

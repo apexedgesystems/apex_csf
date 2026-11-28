@@ -5,7 +5,7 @@
 include(apex/All)
 
 # ------------------------------------------------------------------------------
-# Test Sources (17 files)
+# Test Sources (16 files)
 # ------------------------------------------------------------------------------
 
 set(UNIT_TEST_SOURCES
@@ -13,7 +13,6 @@ set(UNIT_TEST_SOURCES
     RungeKutta4_uTest.cpp
     BackwardEuler_uTest.cpp
     TrapezoidalRule_uTest.cpp
-    BDF2_uTest.cpp
     AdamsBashforth_uTest.cpp
     AdamsMoulton_uTest.cpp
     SDIRK2_uTest.cpp

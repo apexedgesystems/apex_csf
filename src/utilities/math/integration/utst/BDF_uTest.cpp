@@ -1,11 +1,11 @@
 /**
  * @file BDF_uTest.cpp
- * @brief Unit tests for apex::math::integration::BDF (variable order).
+ * @brief Unit tests for apex::math::integration::BDF (orders 1 and 2).
  *
  * Notes:
- *  - Tests verify BDF methods for stiff ODEs.
- *  - Tests verify order ramp-up behavior.
- *  - Tests verify basic functionality.
+ *  - Step values are checked against the two formulas solved by hand for a
+ *    linear problem, and the order against an analytic solution.
+ *  - The options supply the Newton matrix of the order each step uses.
  */
 
 #include "src/utilities/math/integration/inc/BDF.hpp"
@@ -21,8 +21,6 @@
 #include <array>
 
 using apex::math::integration::BDF;
-using apex::math::integration::BDF3;
-using apex::math::integration::BDF4;
 using apex::math::integration::ImplicitOptions;
 using apex::math::integration::Status;
 using apex::math::integration::test::observedOrder;
@@ -53,29 +51,6 @@ template <std::size_t MaxOrder> double generalStartError(int steps) {
     integrator.step(y, dt, opts);
   }
   return std::fabs(y - std::exp(std::sin(1.0)));
-}
-
-/**
- * Error at t = 1 of y' = 8*t^7, y(0) = 0, whose solution is t^8. Its first
- * seven derivatives vanish at the start, so the low-order ramp-up steps are
- * nearly exact and the error left is that of the order-MaxOrder formula.
- */
-template <std::size_t MaxOrder> double flatStartError(int steps) {
-  const double dt = 1.0 / steps;
-  BDF<double, MaxOrder> integrator;
-  ImplicitOptions<double> opts;
-  // The derivative does not depend on the state: the Newton matrix is alpha_k
-  opts.computeJacobian = [&integrator](const double&, double) {
-    return integrator.leadingCoefficient();
-  };
-  opts.linearSolve = [](const double& matrix, const double& rhs) { return rhs / matrix; };
-
-  integrator.initialize([](const double&, double t) { return 8.0 * std::pow(t, 7); }, 0.0, 0.0);
-  double y = 0.0;
-  for (int i = 0; i < steps; ++i) {
-    integrator.step(y, dt, opts);
-  }
-  return std::fabs(y - 1.0);
 }
 
 /** Options for y' = a*y at step dt, with the Newton matrix of the order in use. */
@@ -113,56 +88,73 @@ TEST(BDFTest, FirstTwoStepsAreBdf1ThenBdf2) {
   EXPECT_NEAR(integrator.time(), 2.0 * dt, 1e-15);
 }
 
-/** @test Raises the order by one per step up to MaxOrder, the leading coefficient following it */
-TEST(BDFTest, RampsOrderToMaxOrder) {
-  const std::array<double, 7> alpha = {0.0,         1.0,          3.0 / 2.0,   11.0 / 6.0,
-                                       25.0 / 12.0, 137.0 / 60.0, 147.0 / 60.0};
+/** @test Takes one first-order step and stays at second order, the leading coefficient following */
+TEST(BDFTest, RaisesOrderAfterTheFirstStep) {
+  const std::array<double, 3> alpha = {0.0, 1.0, 3.0 / 2.0};
   const double a = -1.0;
   const double dt = 0.1;
-  BDF<double, 6> integrator;
+  BDF<double> integrator;
   const auto opts = linearOptions(integrator, a, dt);
   integrator.initialize([a](const double& y, double) { return a * y; }, 1.0, 0.0);
 
   double y = 1.0;
-  for (std::size_t step = 0; step < 8; ++step) {
-    const std::size_t expected = step < 6 ? step + 1 : 6;
+  for (std::size_t step = 0; step < 4; ++step) {
+    const std::size_t expected = step == 0 ? 1 : 2;
     EXPECT_EQ(integrator.currentOrder(), expected) << "before step " << step;
     EXPECT_DOUBLE_EQ(integrator.leadingCoefficient(), alpha[expected]) << "before step " << step;
     ASSERT_EQ(integrator.step(y, dt, opts), SUCCESS);
   }
 }
 
-/** @test Converges at second order from a general start, whatever the maximum order */
-TEST(BDFTest, ConvergesAtSecondOrderFromAGeneralStart) {
-  const std::array<double, 5> orders = {
-      observedOrder(generalStartError<2>, 80), observedOrder(generalStartError<3>, 80),
-      observedOrder(generalStartError<4>, 80), observedOrder(generalStartError<5>, 80),
-      observedOrder(generalStartError<6>, 80)};
-  for (std::size_t i = 0; i < 5; ++i) {
-    EXPECT_GT(orders[i], 1.9) << "MaxOrder " << i + 2;
-    EXPECT_LT(orders[i], 2.2) << "MaxOrder " << i + 2;
-  }
+/** @test Converges at second order with MaxOrder 2 and at first order with MaxOrder 1 */
+TEST(BDFTest, ConvergesAtItsOrder) {
+  const double second = observedOrder(generalStartError<2>, 80);
+  EXPECT_GT(second, 1.9);
+  EXPECT_LT(second, 2.2);
   EXPECT_NEAR(observedOrder(generalStartError<1>, 80), 1.0, 0.1);
 }
 
-/** @test Converges at the order of each formula when the solution is flat at the start */
-TEST(BDFTest, EachFormulaConvergesAtItsOrderFromAFlatStart) {
-  const std::array<double, 6> orders = {
-      observedOrder(flatStartError<1>, 40), observedOrder(flatStartError<2>, 40),
-      observedOrder(flatStartError<3>, 40), observedOrder(flatStartError<4>, 40),
-      observedOrder(flatStartError<5>, 40), observedOrder(flatStartError<6>, 40)};
-  for (std::size_t i = 0; i < 6; ++i) {
-    const double order = static_cast<double>(i + 1);
-    EXPECT_GT(orders[i], order - 0.3) << "MaxOrder " << i + 1;
-    EXPECT_LT(orders[i], order + 0.5) << "MaxOrder " << i + 1;
+/** @test Decays from the first step on a stiff problem at a step far above its time constant */
+TEST(BDFTest, DampsAStiffProblemFromTheFirstStep) {
+  const double a = -1000.0;
+  const double dt = 0.1;
+  BDF<double> integrator;
+  const auto opts = linearOptions(integrator, a, dt);
+  integrator.initialize([a](const double& y, double) { return a * y; }, 1.0, 0.0);
+
+  double y = 1.0;
+  double previous = 1.0;
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_EQ(integrator.step(y, dt, opts), SUCCESS);
+    EXPECT_LT(std::fabs(y), previous) << "step " << i;
+    previous = std::fabs(y);
   }
+  EXPECT_LT(std::fabs(y), 1e-12);
+}
+
+/** @test Steps from the state it is given, with the state of the step before as history */
+TEST(BDFTest, StepsFromTheStateItIsGiven) {
+  const double a = -1.0;
+  const double dt = 0.1;
+  BDF<double> integrator;
+  const auto opts = linearOptions(integrator, a, dt);
+  integrator.initialize([a](const double& y, double) { return a * y; }, 1.0, 0.0);
+
+  double y = 1.0;
+  ASSERT_EQ(integrator.step(y, dt, opts), SUCCESS);
+
+  // The caller replaces the state between steps
+  y = 5.0;
+  ASSERT_EQ(integrator.step(y, dt, opts), SUCCESS);
+
+  EXPECT_NEAR(y, (2.0 * 5.0 - 0.5 * 1.0) / (1.5 - a * dt), 1e-14);
 }
 
 /** @test Leaves state, time, order and history alone when the Newton iteration does not converge */
 TEST(BDFTest, NonConvergenceChangesNothing) {
   const double a = -1.0;
   const double dt = 0.1;
-  BDF<double, 3> integrator;
+  BDF<double> integrator;
   const auto opts = linearOptions(integrator, a, dt);
   integrator.initialize([a](const double& y, double) { return a * y; }, 1.0, 0.0);
   double y = 1.0;
@@ -184,7 +176,7 @@ TEST(BDFTest, NonConvergenceChangesNothing) {
 
 /** @test BDF starts at order 1. */
 TEST(BDFTest, StartsAtOrder1) {
-  BDF<double, 4> integrator;
+  BDF<double> integrator;
 
   auto f = [](const double& y, double /*t*/) { return -y; };
 
@@ -223,7 +215,7 @@ TEST(BDFTest, TracksTime) {
 
 /** @test BDF reset clears state. */
 TEST(BDFTest, ResetClearsState) {
-  BDF<double, 4> integrator;
+  BDF<double> integrator;
 
   ImplicitOptions<double> opts;
   opts.maxIterations = 1;
@@ -249,30 +241,4 @@ TEST(BDFTest, ResetClearsState) {
   EXPECT_EQ(integrator.currentOrder(), 1u);
   EXPECT_DOUBLE_EQ(integrator.time(), 5.0);
   EXPECT_EQ(integrator.stats().steps, 0u);
-}
-
-/* ---------------------------- Type Alias Tests ----------------------------- */
-
-/** @test BDF3 type alias works correctly. */
-TEST(BDFTest, BDF3TypeAlias) {
-  BDF3<double> integrator;
-
-  auto f = [](const double& y, double /*t*/) { return -y; };
-
-  double y = 1.0;
-  integrator.initialize(f, y, 0.0);
-
-  EXPECT_EQ(integrator.currentOrder(), 1u);
-}
-
-/** @test BDF4 type alias works correctly. */
-TEST(BDFTest, BDF4TypeAlias) {
-  BDF4<double> integrator;
-
-  auto f = [](const double& y, double /*t*/) { return -y; };
-
-  double y = 1.0;
-  integrator.initialize(f, y, 0.0);
-
-  EXPECT_EQ(integrator.currentOrder(), 1u);
 }
