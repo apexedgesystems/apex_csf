@@ -157,6 +157,7 @@ stay queued, and the next call goes on from them.
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `TestSimElectronicsAlgorithmsSwitchlevel`           | Ratioed and complementary gates, storage and shared charge, held nodes, cross-coupled pairs |
 | `TestSimElectronicsAlgorithmsSwitchlevelAllocation` | Driving and settling allocate nothing, in a network that settles and in one that does not   |
+| `SwitchNetwork_PTEST`                               | The cost of an event: a change down a chain of inverters, a bus joined to 64 cells          |
 
 ---
 
