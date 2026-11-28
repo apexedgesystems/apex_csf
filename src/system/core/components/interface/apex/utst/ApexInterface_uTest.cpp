@@ -14,6 +14,7 @@
 #include "src/system/core/infrastructure/protocols/framing/slip/inc/SLIPFraming.hpp"
 #include "src/system/core/infrastructure/protocols/network/tcp/inc/TcpSocketClient.hpp"
 #include "src/utilities/compatibility/inc/compat_span.hpp"
+#include "src/utilities/concurrency/utst/support/Crew.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -793,6 +794,78 @@ TEST(ApexInterfaceTxOwner, PostingAndFramingOnTwoThreadsShareOnlyTheOutboxes) {
 
   EXPECT_EQ(iface.stats().telemetryFrames.load(), 1u + N);
   EXPECT_EQ(iface.stats().responsesQueued.load(), 1u + N);
+}
+
+namespace {
+
+/// An interface, three posters for one component and one drainer, held so that the case ends
+/// in bounded time whatever the outbox does.
+struct SeveralPosters : apex::concurrency::test::CrewState {
+  static constexpr std::uint32_t UID = 0x00DF00;
+  static constexpr unsigned POSTERS = 3;
+  static constexpr unsigned POSTS_EACH = 3000;
+
+  TwoThreadInterface iface;
+  std::atomic<bool> start{false};
+  std::atomic<unsigned> posted{0};
+
+  void waitForStart() const {
+    while (!start.load(std::memory_order_acquire) && !abandoned.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+
+  void post() {
+    std::array<std::uint8_t, 64> telemetry{};
+    telemetry.fill(0x5A);
+    waitForStart();
+    for (unsigned i = 0; i < POSTS_EACH; ++i) {
+      // The outbox is bounded: a post the drain has not caught up with is retried.
+      while (!iface.postInternalTelemetry(UID, 0x0341, {telemetry.data(), telemetry.size()})) {
+        if (abandoned.load(std::memory_order_acquire)) {
+          return;
+        }
+        std::this_thread::yield();
+      }
+      posted.fetch_add(1U, std::memory_order_acq_rel);
+    }
+  }
+
+  void drain() {
+    waitForStart();
+    while (posted.load(std::memory_order_acquire) < POSTERS * POSTS_EACH &&
+           !abandoned.load(std::memory_order_acquire)) {
+      iface.drainTelemetryOutboxes();
+      std::this_thread::yield();
+    }
+    iface.drainTelemetryOutboxes();
+  }
+};
+
+} // namespace
+
+/**
+ * @test More than one task may post telemetry for one component at once: the
+ *       telemetry manager posts with a subscribed component's UID from its own
+ *       task while that component posts for itself from another. Three posters
+ *       and one drainer run together; every accepted post is framed exactly
+ *       once. Under ThreadSanitizer it is the proof that posters for one
+ *       component share nothing unsynchronized.
+ */
+TEST(ApexInterfaceTxOwner, SeveralPostersForOneComponentAreEachFramedOnce) {
+  apex::concurrency::test::Crew<SeveralPosters> crew;
+  ASSERT_NE(crew->iface.allocateQueues(SeveralPosters::UID), nullptr);
+  crew->iface.freezeQueues();
+  for (unsigned poster = 0; poster < SeveralPosters::POSTERS; ++poster) {
+    crew.start([](SeveralPosters& shared) { shared.post(); });
+  }
+  crew.start([](SeveralPosters& shared) { shared.drain(); });
+  crew->start.store(true, std::memory_order_release);
+
+  ASSERT_TRUE(crew.finish(std::chrono::seconds(60))) << "a poster or the drainer did not finish";
+  EXPECT_EQ(crew->posted.load(), SeveralPosters::POSTERS * SeveralPosters::POSTS_EACH);
+  EXPECT_EQ(crew->iface.stats().telemetryFrames.load(),
+            SeveralPosters::POSTERS * SeveralPosters::POSTS_EACH);
 }
 
 /**

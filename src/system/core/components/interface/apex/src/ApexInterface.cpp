@@ -588,11 +588,11 @@ void ApexInterface::drainTelemetryOutboxes() noexcept {
       }
 
       // Wrap payload in APROTO at the external boundary.
-      const aproto::AprotoHeader HDR = aproto::buildHeader(buf->fullUid, buf->opcode, buf->sequence,
-                                                           static_cast<std::uint16_t>(buf->length),
-                                                           true,   // isResponse (telemetry).
-                                                           false,  // No ACK requested.
-                                                           false); // No CRC.
+      const aproto::AprotoHeader HDR = aproto::buildHeader(
+          buf->fullUid, buf->opcode, telemetrySeq_++, static_cast<std::uint16_t>(buf->length),
+          true,   // isResponse (telemetry).
+          false,  // No ACK requested.
+          false); // No CRC.
 
       std::size_t bytesWritten = 0;
       const aproto::Status ST = aproto::encodePacket(
@@ -818,7 +818,7 @@ bool ApexInterface::postInternalCommand(std::uint32_t srcFullUid, std::uint32_t 
   // Setup metadata (routing info lives in struct fields, not serialized).
   buf->fullUid = dstFullUid;
   buf->opcode = opcode;
-  buf->sequence = internalSeq_++;
+  buf->sequence = internalSeq_.fetch_add(1U, std::memory_order_relaxed);
   buf->internalOrigin = true;
 
   // Copy payload directly (no protocol header encoding).
@@ -858,7 +858,6 @@ bool ApexInterface::postInternalTelemetry(std::uint32_t srcFullUid, std::uint16_
   // Setup metadata (routing info lives in struct fields, not serialized).
   buf->fullUid = srcFullUid;
   buf->opcode = opcode;
-  buf->sequence = internalSeq_++;
   buf->internalOrigin = true;
 
   // Copy payload directly (no protocol header encoding).
@@ -911,7 +910,7 @@ std::size_t ApexInterface::postMulticastCommand(
   // Setup metadata (routing info lives in struct fields, not serialized).
   buf->fullUid = 0; // Multicast has no single target.
   buf->opcode = opcode;
-  buf->sequence = internalSeq_++;
+  buf->sequence = internalSeq_.fetch_add(1U, std::memory_order_relaxed);
   buf->internalOrigin = true;
 
   // Copy payload directly (no protocol header encoding).

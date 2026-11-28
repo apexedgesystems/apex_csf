@@ -30,7 +30,7 @@ External command/telemetry interface for bidirectional communication with ground
 | `InterfaceBase`         | Abstract socket management, RX/TX pipes     | Partial |
 | `ApexInterface`         | Concrete APROTO implementation with routing | Partial |
 | `BufferPool`            | Lock-free buffer pool                       | Depends |
-| `ComponentQueues`       | Per-component SPSC queue pairs              | Yes     |
+| `ComponentQueues`       | Per-component lock-free queue pairs         | Yes     |
 | `MessageBuffer`         | Zero-copy message buffer with refcount      | Depends |
 | `ApexInterfaceTunables` | Configuration struct (host, port, framing)  | Yes     |
 | `Status`                | Typed status codes                          | Yes     |
@@ -175,7 +175,7 @@ are counted per server and reported in the stats summary.
 | `InterfaceBase`   | Socket lifecycle, RX/TX pipes       |
 | `ApexInterface`   | APROTO routing, framing, system ops |
 | `QueueManager`    | Per-component async queue pairs     |
-| `ComponentQueues` | RT-safe SPSC queues for each model  |
+| `ComponentQueues` | Lock-free queues for each model     |
 
 This separation enables:
 
@@ -251,7 +251,7 @@ The interface uses a zero-copy architecture with pointer-based queues:
 
 **BufferPool**: Lock-free buffer pool with pre-allocated buffers and one free bit per buffer. `acquire()` and `release()` take no lock and allocate nothing. `release()` returns a held buffer with one atomic update that cannot be refused, so a buffer is never lost to what other threads are doing, and the pool adds no loop of its own; a pointer that is not one of the pool's buffers is refused with `false` in every build before anything is read or written through it: how long that update takes depends on the target and the build (`BufferPool.hpp`, Atomic updates); `acquire()` retries only when another thread took or returned a buffer of the same 64-buffer word, with no per-caller retry bound. Which free buffer `acquire()` returns is unspecified.
 
-**Pointer-based queues**: `SPSCQueue<MessageBuffer*>` instead of copying large structs.
+**Pointer-based queues**: queues of `MessageBuffer*` instead of copying large structs. A component's command inbox and telemetry outbox both take several producers: under the multi-thread scheduler more than one task can post for the same component.
 
 **Interface-owned lifecycle**: ApexInterface manages all buffer allocation/release.
 

@@ -277,6 +277,9 @@ any such change is called out explicitly in its entry.
 - The log I/O threads are created with the process signals blocked instead
   of blocking them after they start, and thread pool workers also block
   SIGQUIT and SIGHUP, the rest of the set the executive waits on.
+- More than one task can post telemetry for the same component at once (the
+  telemetry manager and the component itself): the outbox takes several
+  producers and each message takes its sequence number atomically.
 
 ### Security
 

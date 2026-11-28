@@ -337,8 +337,14 @@ private:
   // Dropped frame tracking for framing error reporting.
   std::uint32_t droppedFrameCount_{0};
 
-  // Internal messaging sequence counter.
-  std::uint16_t internalSeq_{0};
+  // Internal command sequence counter. Tasks on different workers post at once, so each
+  // command takes its number in one atomic step.
+  std::atomic<std::uint16_t> internalSeq_{0};
+
+  // Telemetry frame sequence counter. A frame takes its number where it is framed, on the one
+  // thread that drains the outboxes, so the numbers follow the order on the wire and cost the
+  // posting tasks nothing.
+  std::uint16_t telemetrySeq_{0};
 
   // File transfer handler for chunked file delivery over APROTO.
   FileTransferHandler fileTransfer_;
