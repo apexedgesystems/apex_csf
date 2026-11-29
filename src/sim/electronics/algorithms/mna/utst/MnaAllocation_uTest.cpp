@@ -8,8 +8,9 @@
  *
  * Notes:
  *  - The thread sanitizer supplies the global allocation functions of every
- *    binary it instruments, and a second definition does not link. Nothing
- *    counts in that build, so every case there reports itself skipped.
+ *    binary it instruments, and a second definition does not link. In that
+ *    build the replacement is absent, allocationCountAvailable() is false
+ *    and every case skips.
  */
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
@@ -24,15 +25,17 @@
 
 // 1 where this binary replaces the global allocation functions, 0 under the
 // thread sanitizer (GCC names that build with a macro, Clang with a feature).
-#if defined(__SANITIZE_THREAD__)
-#define APEX_ALLOCATIONS_COUNTED 0
-#elif defined(__has_feature)
+#if !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
-#define APEX_ALLOCATIONS_COUNTED 0
+#define APEX_ALLOCATION_COUNT 0
 #endif
 #endif
-#ifndef APEX_ALLOCATIONS_COUNTED
-#define APEX_ALLOCATIONS_COUNTED 1
+#ifndef APEX_ALLOCATION_COUNT
+#define APEX_ALLOCATION_COUNT 1
+#endif
+#else
+#define APEX_ALLOCATION_COUNT 0
 #endif
 
 using sim::electronics::algorithms::mna::MnaSolveWorkspace;
@@ -40,6 +43,11 @@ using sim::electronics::algorithms::mna::MnaSystem;
 using sim::electronics::algorithms::mna::MnaSystemSparse;
 
 namespace {
+
+/// Whether this binary replaces the global allocation functions.
+[[nodiscard]] constexpr bool allocationCountAvailable() noexcept {
+  return APEX_ALLOCATION_COUNT != 0;
+}
 
 bool armed = false;
 std::size_t allocations = 0;
@@ -83,7 +91,7 @@ constexpr std::size_t NETS = 40;
 // Every form of the global allocation functions is replaced, so that what
 // one of them allocates another of them frees.
 
-#if APEX_ALLOCATIONS_COUNTED
+#if APEX_ALLOCATION_COUNT
 
 namespace {
 
@@ -159,19 +167,7 @@ void operator delete[](void* memory, std::align_val_t /*alignment*/,
   std::free(memory);
 }
 
-#endif // APEX_ALLOCATIONS_COUNTED
-
-/* ----------------------------- Fixture ----------------------------- */
-
-/** @brief Skips every case in a build where the allocations are not counted. */
-class MnaAllocationTest : public ::testing::Test {
-protected:
-  void SetUp() override {
-    if (APEX_ALLOCATIONS_COUNTED == 0) {
-      GTEST_SKIP() << "The thread sanitizer supplies the allocation functions; nothing is counted.";
-    }
-  }
-};
+#endif // APEX_ALLOCATION_COUNT
 
 /* ----------------------------- Tests ----------------------------- */
 
@@ -180,7 +176,10 @@ protected:
  *       supply, matching it, rebuilding the right-hand side and solving
  *       allocate nothing, the first time as the second.
  */
-TEST_F(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve) {
+TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
   MnaSystemSparse mna(NETS);
   stampLadder(mna, NETS, 10.0);
   ASSERT_TRUE(mna.factorize());
@@ -210,7 +209,10 @@ TEST_F(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSol
  * @test With LAPACKE, clearing, stamping and solving a dense system into a
  *       prepared workspace allocate nothing, the first time as the second.
  */
-TEST_F(MnaAllocationTest, DenseSolveIntoPreparedWorkspaceAllocatesNothing) {
+TEST(MnaAllocationTest, DenseSolveIntoPreparedWorkspaceAllocatesNothing) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
   MnaSystem mna(NETS);
   MnaSolveWorkspace workspace;
   workspace.prepare(NETS + 1);
