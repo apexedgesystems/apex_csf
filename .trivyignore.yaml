@@ -1,0 +1,43 @@
+# .trivyignore.yaml -- deliberate, justified suppressions for `make trivy`
+# (trivy fs --scanners vuln,secret,misconfig, see mk/security.mk, which names
+# this file with --ignorefile).
+#
+# Only rules that genuinely do not apply are listed. Each entry records WHY.
+# An entry with no `paths` applies to the whole tree; an entry with `paths`
+# applies to those files only, and the rule stays in force everywhere else.
+# The image entries were reviewed 2026-06-07. Anything fixable in the
+# Dockerfiles was fixed rather than suppressed (root user, RUN cd, busybox tag).
+
+misconfigurations:
+  # "Add HEALTHCHECK instruction in your Dockerfile"
+  # Every image here is an interactive dev shell or a one-shot build/packaging
+  # stage -- none is a long-running service an orchestrator would probe, so a
+  # HEALTHCHECK would be inert. Not applicable.
+  - id: AVD-DS-0026
+    statement: No image here is a long-running service that is probed.
+
+  # "Specify a tag in the 'FROM' statement"
+  # Remaining hits are intra-pipeline parents (apex.base, apex.dev.cpu,
+  # apex.dev.cuda) referenced by the :latest tag this repo's own Docker Images
+  # workflow builds and pushes; there is no upstream version/digest to pin. The
+  # only external base (busybox) IS pinned -- see docker/final.Dockerfile.
+  - id: AVD-DS-0001
+    statement: The untagged parents are this repository's own images.
+
+  # "Shouldn't use both curl and wget"
+  # docker/base.Dockerfile intentionally ships both: downstream toolchain
+  # installers (TI, Espressif, Zephyr, vendor scripts) each hard-code one or the
+  # other. Stylistic (LOW); diverging would break installer expectations.
+  - id: AVD-DS-0014
+    statement: Vendor installers hard-code one tool or the other.
+
+  # "Specify at least 1 USER command in Dockerfile with non-root user"
+  # The Dockerfiles under tools/build/fixtures/ci-classify/ are inputs to the
+  # change classifier's cases (make check-ci-classify). Each says so in its
+  # opening comment, starts FROM scratch and is never built, so no process
+  # runs from them as any user. The rule applies to every other Dockerfile in
+  # the tree, docker/ included.
+  - id: AVD-DS-0002
+    paths:
+      - "tools/build/fixtures/ci-classify/*.Dockerfile"
+    statement: Classifier test inputs that are never built.
