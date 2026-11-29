@@ -197,9 +197,10 @@ void ApexExecutive::executeTasks(std::promise<std::uint8_t>&& p) noexcept {
     // which also frames replies, so the encoder scratch and the pipe
     // have one owner.
     if (interface_ && interface_->isInitialized()) {
-      // Queued commands stay queued while a published replacement is
-      // being told the bus is ready: one of them may be for it.
-      if (!replacementPreparing_.load(std::memory_order_acquire)) {
+      // Queued commands stay queued between the two steps of a library
+      // swap: one of them may be for the component, whose registry
+      // entry still names the instance about to be retired.
+      if (!replacementPreparing_) {
         interface_->drainCommandsToComponents();
       }
 
@@ -335,12 +336,13 @@ void ApexExecutive::executeTasks(std::promise<std::uint8_t>&& p) noexcept {
       }
 
       // Run action engine: evaluate watchpoints, tick sequences, apply
-      // data-writes, on the completed tasks' outputs. Not while a
-      // replacement this thread published is still inside onBusReady()
-      // on the external I/O thread: an action could read or command it
-      // beside the hook. The engine is level- and time-driven, so a held
-      // cycle resolves on the next one that runs.
-      if (replacementPreparing_.load(std::memory_order_acquire)) {
+      // data-writes, on the completed tasks' outputs. Not between the
+      // two steps of a library swap: an action's write or command for
+      // the component would go to the instance about to be retired, and
+      // an unlock would have the replacement's tasks dispatched beside
+      // its onBusReady(). The engine is level- and time-driven, so a
+      // held cycle resolves on the next one that runs.
+      if (replacementPreparing_) {
         actionPhaseHolds_.fetch_add(1U, std::memory_order_relaxed);
       } else {
         actionComp_.tick(static_cast<std::uint32_t>(taskCycles));

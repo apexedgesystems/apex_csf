@@ -305,18 +305,19 @@ public:
    * thread exist. Nothing else runs, and the commands every hook posted
    * are delivered before the first cycle.
    *
-   * On a replacement that RELOAD_LIBRARY has swapped in, on the
-   * executive's external I/O thread while the system runs. The
-   * replacement's own tasks are not dispatched until the hook has
-   * returned. Until then the registry withholds the replacement's
-   * registered data (getData() finds none), so a task of another
-   * component cannot copy a block the hook is writing, and the task
-   * thread runs no action and delivers no queued command, so none
-   * reaches the instance beside its hook. Commands the hook posts are
-   * delivered on the first cycle after it returns. The tasks of other
-   * components keep running: what the hook shares with them by any
-   * other route than the registry's data lookup is the component's to
-   * make safe.
+   * On a replacement that RELOAD_LIBRARY is swapping in, on the
+   * executive's external I/O thread while the system runs. The registry
+   * names the instance being replaced until the hook has returned and
+   * the task thread has bound the registry to the replacement. Until
+   * then the component's tasks are not dispatched; every registry query
+   * for the component gives the replaced instance and its data, so a
+   * task of another component cannot reach a block the hook is writing
+   * and a hook that looks its own component up finds the instance it
+   * replaces; and the task thread runs no action and delivers no queued
+   * command. Commands the hook posts are delivered in the cycle that
+   * binds the registry. The tasks of other components keep running:
+   * what the hook shares with them by any other route than the registry
+   * is the component's to make safe.
    *
    * @note NOT RT-safe. It may block; at run time it holds every action
    *       and queued command for as long as it takes.

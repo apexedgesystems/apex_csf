@@ -232,9 +232,10 @@ any such change is called out explicitly in its entry.
   when read from a third thread.
   ([#189](https://github.com/apexedgesystems/apex_csf/pull/189))
 - `RELOAD_LIBRARY` publishes between cycles once every task has settled,
-  rebinds the component's data and tasks or refuses whole, gives the
-  replacement its log and the internal bus, and holds actions and queued
-  commands until it has been told the bus is ready; a hardware model's
+  rebinds the component's tasks and data or refuses whole, gives the
+  replacement its log and the internal bus, and keeps the registry on
+  the replaced instance, with actions and queued commands held, until
+  the replacement has been told the bus is ready; a hardware model's
   reload is refused with `NOT_SWAPPABLE`.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - `RELOAD_TPRM` loads between cycles once every task has settled, or

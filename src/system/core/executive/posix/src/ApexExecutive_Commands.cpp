@@ -530,8 +530,9 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
     }
 
     // Attach the internal bus as registration does for a schedulable
-    // component. The instance is published locked, so none of its tasks
-    // runs before it has been told the bus is ready.
+    // component. The instance is locked from here until the registry
+    // names it, so none of its tasks runs before it has been told the
+    // bus is ready and bound.
     if (interface_ && system_core::system_component::isSchedulable(newComp->componentType())) {
       newComp->setInternalBus(interface_.get());
     }
@@ -556,9 +557,9 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
       }
     }
 
-    // Publish: the scheduler's entries, the registry's entries and the
-    // component list are bound to the new instance on the task thread,
-    // with every dispatched task settled. This call waits for that.
+    // Publish: the scheduler's entries are bound to the new instance on
+    // the task thread, with every dispatched task settled. This call
+    // waits for that. The registry keeps naming the old instance.
     const std::size_t HELD_AT_PUBLISH = actionPhaseHolds_.load(std::memory_order_relaxed);
     const LibrarySwapOutcome SWAP = publishLibrarySwap(targetUid, *oldComp, *newComp);
 
@@ -612,6 +613,59 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
                                    targetUid, TASKS_REPLACED, SWAP.waitNs / 1000U));
     }
 
+    // The new instance is told the bus is ready on this thread, as at
+    // start-up. The registry still names the old instance, which is
+    // locked: none of the component's tasks is dispatched, and whatever
+    // a task of another component obtains from the registry is the old
+    // instance's, so nothing reads what the hook writes. Since the
+    // publication the task thread has run no action phase and delivered
+    // no queued command.
+    const std::uint64_t HOOK_BEGIN_NS = apex::helpers::cpu::getMonotonicNs();
+    newComp->onBusReady();
+    const std::uint64_t HOOK_NS = apex::helpers::cpu::getMonotonicNs() - HOOK_BEGIN_NS;
+
+    // Bind: the registry's entries and the component list are pointed at
+    // the new instance on the task thread, again with every dispatched
+    // task settled. Actions and queued commands resume there.
+    const LibrarySwapOutcome BIND = bindLibrarySwap(targetUid, *oldComp, *newComp);
+
+    if (BIND.status == static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT)) {
+      // The task thread ended first. The scheduler's entries name the
+      // new instance and the registry the old one, and the scheduler's
+      // stop still reads its entries: both stay loaded.
+      strandedPlugins_.push_back(std::move(loader));
+      sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
+                       fmt::format("RELOAD_LIBRARY: the task thread ended before 0x{:06X} was "
+                                   "bound, the swap is left half done",
+                                   targetUid));
+      if (auto* sl = fileSystem_.swapLog()) {
+        sl->warning("SWAP", BIND.status,
+                    fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=not_bound wait_us={}",
+                                targetUid, BIND.waitNs / 1000U));
+      }
+      return BIND.status;
+    }
+
+    if (BIND.status == static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED)) {
+      sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
+                       fmt::format("RELOAD_LIBRARY: once told the bus is ready the new component "
+                                   "lacks a registered data block or task of 0x{:06X}, nothing "
+                                   "swapped",
+                                   targetUid));
+      if (auto* sl = fileSystem_.swapLog()) {
+        sl->warning(
+            "SWAP", BIND.status,
+            fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=registry_mismatch_at_bind",
+                        targetUid));
+      }
+      oldComp->unlock();
+      return BIND.status;
+    }
+
+    // Bound: the new instance's tasks are dispatched from the next
+    // cycle. The instance it replaced stays locked.
+    newComp->unlock();
+
     // Keep the new library loaded. A plugin this swap replaced is
     // destroyed at the top of this thread's next loop, once this handler
     // and its uses of the old instance are behind it.
@@ -646,30 +700,14 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
 
     if (auto* sl = fileSystem_.swapLog()) {
       sl->info("SWAP",
+               fmt::format("RELOAD_LIBRARY_READY: uid=0x{:06X} hook_us={} bind_wait_us={} "
+                           "cycles_held={}",
+                           targetUid, HOOK_NS / 1000U, BIND.waitNs / 1000U,
+                           actionPhaseHolds_.load(std::memory_order_relaxed) - HELD_AT_PUBLISH));
+      sl->info("SWAP",
                fmt::format("RELOAD_LIBRARY_OK: uid=0x{:06X} tasks={} so={} total_us={}", targetUid,
                            TASKS_REPLACED, SO_NAME,
                            (apex::helpers::cpu::getMonotonicNs() - RELOAD_BEGIN_NS) / 1000U));
-    }
-
-    // The new instance was published locked. It is told the bus is ready
-    // on this thread, as at start-up, and unlocked: its tasks are
-    // dispatched from the next cycle. The instance it replaced stays
-    // locked. Since the publication the task thread has run no action
-    // phase and delivered no queued command, and the registry has
-    // withheld the instance's data from the tasks of other components;
-    // all three resume once the hook is back, so nothing reads or
-    // commands the instance beside its hook.
-    const std::uint64_t HOOK_BEGIN_NS = apex::helpers::cpu::getMonotonicNs();
-    newComp->onBusReady();
-    registry_.releaseData();
-    replacementPreparing_.store(false, std::memory_order_release);
-    newComp->unlock();
-    if (auto* sl = fileSystem_.swapLog()) {
-      sl->info("SWAP",
-               fmt::format("RELOAD_LIBRARY_READY: uid=0x{:06X} hook_us={} cycles_held={}",
-                           targetUid,
-                           (apex::helpers::cpu::getMonotonicNs() - HOOK_BEGIN_NS) / 1000U,
-                           actionPhaseHolds_.load(std::memory_order_relaxed) - HELD_AT_PUBLISH));
     }
     return static_cast<std::uint8_t>(CommandResult::SUCCESS);
   }

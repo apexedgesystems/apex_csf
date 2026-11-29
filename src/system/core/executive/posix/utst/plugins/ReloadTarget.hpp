@@ -18,9 +18,11 @@
  * was inside the task then, and can hold an instance inside the call
  * that tells it the bus is ready, where the instance keeps writing its
  * output block, and learns whether a command reached the instance or a
- * task of another component copied that block meanwhile. Variants differ from the linked instance
- * in the size of the output block or in how the task is sequenced, for the swaps that must be
- * refused.
+ * task of another component copied that block meanwhile, by each way the
+ * registry gives of reaching it. Variants differ from the linked instance
+ * in the size of the output block, in how the task is sequenced, or in
+ * no longer offering the task once told the bus is ready, for the swaps
+ * that must be refused.
  */
 
 #include "src/system/core/infrastructure/logs/inc/SystemLog.hpp"
@@ -87,14 +89,21 @@ struct ReloadProbe {
   std::array<std::atomic<std::uint32_t>, MAX_INSTANCES + 1> pokes{};
   /// Of those, the ones that arrived while it was being told the bus is ready.
   std::array<std::atomic<std::uint32_t>, MAX_INSTANCES + 1> pokesInBusReady{};
+  /// The ways a task of another component has of reaching the target's
+  /// output block through the registry.
+  static constexpr std::size_t READER_ROUTES = 4;
   /// What a scheduled task of another component saw of the target's
-  /// output block: copies made, lookups that found no block, copies made
-  /// while the instance copied was being told the bus is ready, and the
-  /// instance number in the last copy.
-  std::atomic<std::uint32_t> readerReads{0};
-  std::atomic<std::uint32_t> readerRefused{0};
-  std::atomic<std::uint32_t> readerReadsInBusReady{0};
-  std::atomic<std::uint32_t> readerLastInstance{0};
+  /// output block by each route: copies made, attempts that found no
+  /// block, copies made while the instance copied was being told the bus
+  /// is ready, and the instance number in the last copy.
+  std::array<std::atomic<std::uint32_t>, READER_ROUTES> readerReads{};
+  std::array<std::atomic<std::uint32_t>, READER_ROUTES> readerRefused{};
+  std::array<std::atomic<std::uint32_t>, READER_ROUTES> readerReadsInBusReady{};
+  std::array<std::atomic<std::uint32_t>, READER_ROUTES> readerLastInstance{};
+  /// While set, a run of that task stays inside the task (HOLD_LIMIT at most).
+  std::atomic<bool> holdReader{false};
+  /// Set while a run of that task is held.
+  std::atomic<bool> readerHeld{false};
 
   /// Forget every instance: the next one constructed is number 1 again.
   /// For a test whose executive has stopped and whose instances are gone.
@@ -102,10 +111,14 @@ struct ReloadProbe {
     hold.store(false, std::memory_order_release);
     holdBusReady.store(false, std::memory_order_release);
     constructed.store(0, std::memory_order_release);
-    readerReads.store(0, std::memory_order_release);
-    readerRefused.store(0, std::memory_order_release);
-    readerReadsInBusReady.store(0, std::memory_order_release);
-    readerLastInstance.store(0, std::memory_order_release);
+    holdReader.store(false, std::memory_order_release);
+    readerHeld.store(false, std::memory_order_release);
+    for (std::size_t route = 0; route < READER_ROUTES; ++route) {
+      readerReads[route].store(0, std::memory_order_release);
+      readerRefused[route].store(0, std::memory_order_release);
+      readerReadsInBusReady[route].store(0, std::memory_order_release);
+      readerLastInstance[route].store(0, std::memory_order_release);
+    }
     for (std::size_t n = 0; n <= MAX_INSTANCES; ++n) {
       entered[n].store(0, std::memory_order_release);
       finished[n].store(0, std::memory_order_release);
@@ -176,7 +189,8 @@ public:
   enum class Shape : std::uint8_t {
     STANDARD,       ///< The whole output block; the task in STEP_GROUP at phase 1.
     SHORTER_OUTPUT, ///< Half the output block under the same name.
-    UNSEQUENCED     ///< The task outside any sequence group.
+    UNSEQUENCED,    ///< The task outside any sequence group.
+    TASK_WITHDRAWN  ///< STANDARD until told the bus is ready, then no task.
   };
 
   /// ORIGIN says where this instance came from; it is part of the start-up
@@ -231,6 +245,16 @@ public:
     return 0;
   }
 
+  /// The registered task, which a TASK_WITHDRAWN instance stops offering
+  /// once it has been told the bus is ready.
+  [[nodiscard]] system_core::schedulable::SchedulableTask*
+  taskByUid(std::uint8_t uid) noexcept override {
+    if (shape_ == Shape::TASK_WITHDRAWN && toldBusReady_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    return SwModelBase::taskByUid(uid);
+  }
+
   /// Parameters: the file's presence is all the instance takes from it.
   system_core::system_component::TprmIngest
   loadTprm(const std::filesystem::path& tprmDir) noexcept override {
@@ -251,6 +275,7 @@ public:
   }
 
   void onBusReady() noexcept override {
+    toldBusReady_.store(true, std::memory_order_release);
     if (probe_ == nullptr) {
       return;
     }
@@ -316,6 +341,7 @@ private:
   ReloadProbe* probe_;    ///< nullptr when no test published one.
   std::size_t number_{0}; ///< This instance's number on the probe; 0 when it has none.
   Output output_{};
+  std::atomic<bool> toldBusReady_{false};
 };
 
 /// A replacement with ReloadTarget's component id under another name.
@@ -339,6 +365,14 @@ class UnsequencedReloadTarget final : public ReloadTarget {
 public:
   UnsequencedReloadTarget() noexcept
       : ReloadTarget("loaded from a library", ReloadTarget::COMPONENT_NAME, Shape::UNSEQUENCED) {}
+};
+
+/// A replacement that stops offering its task once told the bus is ready.
+class TaskWithdrawnReloadTarget final : public ReloadTarget {
+public:
+  TaskWithdrawnReloadTarget() noexcept
+      : ReloadTarget("loaded from a library", ReloadTarget::COMPONENT_NAME, Shape::TASK_WITHDRAWN) {
+  }
 };
 
 } // namespace test

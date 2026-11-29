@@ -19,7 +19,6 @@
 
 #include "src/system/core/components/registry/apex/inc/RegistryBase.hpp"
 
-#include <atomic>
 #include <vector>
 
 namespace system_core {
@@ -143,39 +142,6 @@ public:
   [[nodiscard]] Status rebindComponent(std::uint32_t fullUid,
                                        system_component::SystemComponentBase& replacement) noexcept;
 
-  /// A fullUid that names no component.
-  static constexpr std::uint32_t NO_WITHHELD_UID = 0xFFFFFFFFU;
-
-  /**
-   * @brief Withhold a component's data from getData() until releaseData().
-   *
-   * For a replacement that is bound and not yet ready to be read: its
-   * onBusReady() is still to run, on another thread, and may write its
-   * registered blocks. The thread that bound it calls this at the same
-   * point, with no reader active. From then getData() returns nullptr
-   * for the component, so a reader that resolves per use, as every
-   * reader must, reads nothing of it until it is released. One
-   * component at a time. getAllData() and getDataForComponent() list
-   * the entries regardless; they serve the control plane.
-   *
-   * @param fullUid Component whose data is withheld.
-   * @note RT-safe: one atomic store.
-   */
-  void withholdData(std::uint32_t fullUid) noexcept {
-    withheldUid_.store(fullUid, std::memory_order_release);
-  }
-
-  /**
-   * @brief End withholdData(): the component's data resolves again.
-   *
-   * Called by the thread that made the component ready, after it has.
-   * The store is a release that a later getData() acquires, so what
-   * that thread wrote to the blocks is visible to the reader.
-   *
-   * @note RT-safe: one atomic store.
-   */
-  void releaseData() noexcept { withheldUid_.store(NO_WITHHELD_UID, std::memory_order_release); }
-
   /** @brief Check if registry is frozen. */
   [[nodiscard]] bool isFrozen() const noexcept override { return frozen_; }
 
@@ -255,8 +221,7 @@ public:
    * @brief Get data entry by owner UID and category.
    * @param fullUid Owner component's full UID.
    * @param category Data category.
-   * @return Pointer to entry, or nullptr if not found or withheld
-   *         (withholdData()).
+   * @return Pointer to entry, or nullptr if not found.
    * @note RT-safe after freeze(): O(n) scan.
    * @note If multiple data blocks share fullUid+category, returns first match.
    */
@@ -268,8 +233,7 @@ public:
    * @param fullUid Owner component's full UID.
    * @param category Data category.
    * @param name Data name.
-   * @return Pointer to entry, or nullptr if not found or withheld
-   *         (withholdData()).
+   * @return Pointer to entry, or nullptr if not found.
    * @note RT-safe after freeze(): O(n) scan.
    */
   [[nodiscard]] DataEntry* getData(std::uint32_t fullUid, data::DataCategory category,
@@ -403,8 +367,6 @@ private:
   std::vector<TaskEntry> tasks_;           ///< Registered tasks.
   std::vector<DataEntry> data_;            ///< Registered data entries.
   bool frozen_{false};                     ///< True after freeze() called.
-  /// Component whose data getData() withholds; NO_WITHHELD_UID for none.
-  std::atomic<std::uint32_t> withheldUid_{NO_WITHHELD_UID};
 };
 
 } // namespace registry

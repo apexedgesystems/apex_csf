@@ -201,8 +201,6 @@ registerData()                           getAllTasks()
 | `getData()`            | Yes     | O(n) scan, after freeze                                             |
 | `canRebindComponent()` | No      | Hot-swap: can a replacement take every entry over                   |
 | `rebindComponent()`    | No      | Hot-swap: point every entry at the replacement, whole or not at all |
-| `withholdData()`       | Yes     | Hot-swap: `getData()` finds none of one component's data            |
-| `releaseData()`        | Yes     | Hot-swap: end the withholding                                       |
 | `getAllComponents()`   | Yes     | Returns span, after freeze                                          |
 | `entry->getBytes()`    | Yes     | O(1), pointer arithmetic                                            |
 | `toString(Status)`     | Yes     | Static string lookup                                                |

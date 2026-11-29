@@ -199,13 +199,16 @@ start-up it runs on the initializing thread after every component is
 registered and before the clock and the task thread exist; the commands
 the hooks post are delivered before the first cycle. On a replacement
 that `RELOAD_LIBRARY` has swapped in it runs on the executive's external
-I/O thread while the system runs. Until it returns, the replacement's
-tasks are not dispatched, the registry's `getData()` finds none of its
-registered data, and the task thread runs no action and delivers no
-queued command; the commands the hook posts are delivered on the first
-cycle after it. The tasks of other components keep running, so state
-the hook shares with them by any route other than the registry's data
-lookup is the component's to make safe.
+I/O thread while the system runs. The registry names the instance being
+replaced until the hook has returned and the task thread has bound the
+registry to the replacement: the component's tasks are not dispatched,
+every registry query for the component gives the replaced instance and
+its data, so a hook that looks its own component up finds that
+instance, and the task thread runs no action and delivers no queued
+command; the commands the hook posts are delivered in the cycle that
+binds the registry. The tasks of other components keep running, so
+state the hook shares with them by any route other than the registry is
+the component's to make safe.
 
 ### ParamBank<TParams> (posix/)
 

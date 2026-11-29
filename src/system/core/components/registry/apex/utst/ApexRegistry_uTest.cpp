@@ -1058,37 +1058,3 @@ TEST(ApexRegistryRebindTest, AReplacementWithoutACounterpartChangesNothing) {
   ASSERT_EQ(stranger.init(), 0u);
   EXPECT_EQ(registry.rebindComponent(0x7700, stranger), Status::ERROR_COMPONENT_NOT_FOUND);
 }
-
-/* ----------------------------- Withheld data ----------------------------- */
-
-/**
- * @test While a component's data is withheld, getData() finds none of it
- *       by category or by name, finds another component's as before, and
- *       finds it again once released. The listing calls are not affected.
- */
-TEST(ApexRegistryWithholdTest, WithheldDataIsNotFoundUntilReleased) {
-  ApexRegistry registry;
-  std::uint32_t held = 1;
-  std::uint32_t other = 2;
-  ASSERT_EQ(registry.registerComponent(0x6600, "Held"), Status::SUCCESS);
-  ASSERT_EQ(registry.registerComponent(0x7700, "Other"), Status::SUCCESS);
-  ASSERT_EQ(registry.registerData(0x6600, DataCategory::OUTPUT, "out", &held, sizeof(held)),
-            Status::SUCCESS);
-  ASSERT_EQ(registry.registerData(0x7700, DataCategory::OUTPUT, "out", &other, sizeof(other)),
-            Status::SUCCESS);
-  ASSERT_EQ(registry.freeze(), Status::SUCCESS);
-  ASSERT_NE(registry.getData(0x6600, DataCategory::OUTPUT), nullptr);
-
-  registry.withholdData(0x6600);
-  EXPECT_EQ(registry.getData(0x6600, DataCategory::OUTPUT), nullptr);
-  EXPECT_EQ(registry.getData(0x6600, DataCategory::OUTPUT, "out"), nullptr);
-  ASSERT_NE(registry.getData(0x7700, DataCategory::OUTPUT), nullptr);
-  EXPECT_EQ(registry.getData(0x7700, DataCategory::OUTPUT, "out")->dataPtr, &other);
-  EXPECT_EQ(registry.getAllData().size(), 2U);
-  DataEntry* listed[2] = {nullptr, nullptr};
-  EXPECT_EQ(registry.getDataForComponent(0x6600, listed, 2), 1U);
-
-  registry.releaseData();
-  ASSERT_NE(registry.getData(0x6600, DataCategory::OUTPUT), nullptr);
-  EXPECT_EQ(registry.getData(0x6600, DataCategory::OUTPUT, "out")->dataPtr, &held);
-}

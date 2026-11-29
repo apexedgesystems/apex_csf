@@ -1,7 +1,8 @@
 /**
  * @file ApexExecutive_LibrarySwap.cpp
- * @brief Publication of a RELOAD_LIBRARY swap, reclamation of the plugin
- *        it replaced, and the hand-over of a reload an action asked for.
+ * @brief The two steps of a RELOAD_LIBRARY swap on the task thread,
+ *        reclamation of the plugin it replaced, and the hand-over of a
+ *        reload an action asked for.
  *
  * The RELOAD_LIBRARY handler loads and initializes the replacement on the
  * external I/O thread. What it must not do there is rewrite the bindings
@@ -9,13 +10,24 @@
  * instance they may still be using. This file holds the steps that take
  * care of that:
  *
- *  - Publication runs on the task thread while the scheduler reports
- *    every dispatched task settled and the I/O thread waits. The task
- *    thread drains commands to components, dispatches tasks and runs the
- *    action phase, so at that point no drain, worker or command holds the
- *    old instance. The scheduler's entries and the registry's entries are
- *    each bound to the replacement whole or not at all, so afterwards
- *    nothing they hand out belongs to the instance that was replaced.
+ *  - Both steps run on the task thread while the scheduler reports every
+ *    dispatched task settled and the I/O thread waits. The task thread
+ *    drains commands to components, dispatches tasks and runs the action
+ *    phase, so at those points no drain, worker or command holds either
+ *    instance. The scheduler's entries and the registry's entries are
+ *    each bound to the replacement whole or not at all.
+ *  - The publication binds the scheduler's entries. The registry goes on
+ *    naming the replaced instance, which is locked and at rest, while
+ *    the I/O thread tells the replacement the bus is ready: whatever a
+ *    task of another component obtains from the registry meanwhile, by
+ *    any of its queries, is the replaced instance's, and nothing the
+ *    replacement's hook writes can be reached through it.
+ *  - The binding points the registry's entries and the component list at
+ *    the replacement once its hook has returned. The hand-over's mutex
+ *    orders the hook's writes ahead of it, and the dispatch that follows
+ *    orders it ahead of every task that reads the entries. Afterwards
+ *    nothing the scheduler or the registry hands out belongs to the
+ *    instance that was replaced.
  *  - The replaced plugin is destroyed on the I/O thread at the top of its
  *    next loop, after the handler that retired it has returned.
  *  - A reload that reaches the handler on the task thread is recorded and
@@ -78,6 +90,23 @@ ApexExecutive::publishLibrarySwapHere(std::uint32_t fullUid, SystemComponentBase
     return out;
   }
 
+  out.status = static_cast<std::uint8_t>(CommandResult::SUCCESS);
+  return out;
+}
+
+ApexExecutive::LibrarySwapOutcome
+ApexExecutive::bindLibrarySwapHere(std::uint32_t fullUid, SystemComponentBase& oldComp,
+                                   SystemComponentBase& newComp) noexcept {
+  LibrarySwapOutcome out{};
+  if (!scheduler_.settled()) {
+    out.status = static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT);
+    return out;
+  }
+
+  // The registry was asked at the publication and is asked again by the
+  // rebind: a replacement may offer less once its hook has run. Refused,
+  // the scheduler's entries go back, so both are on the old instance.
+  using RegistryStatus = system_core::registry::Status;
   if (registry_.rebindComponent(fullUid, newComp) != RegistryStatus::SUCCESS) {
     static_cast<void>(scheduler_.replaceComponentTasks(fullUid, oldComp));
     out.status = static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED);
@@ -111,6 +140,17 @@ void ApexExecutive::serviceLibrarySwap() noexcept {
     swap_.tprmIngest = swap_.oldComp->loadTprm(*swap_.tprmDir);
     swap_.tprmLoadNs = apex::helpers::cpu::getMonotonicNs() - LOAD_BEGIN_NS;
     swap_.outcome.status = static_cast<std::uint8_t>(CommandResult::SUCCESS);
+  } else if (swap_.bindRegistry) {
+    const LibrarySwapOutcome OUT =
+        bindLibrarySwapHere(swap_.fullUid, *swap_.oldComp, *swap_.newComp);
+    if (OUT.status == static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT)) {
+      return; // Still pending: the next settled point takes it.
+    }
+    swap_.outcome = OUT;
+    // Bound or refused, the scheduler and the registry name one instance
+    // again: this thread's action phase and command delivery resume, in
+    // this cycle when one is running.
+    replacementPreparing_ = false;
   } else {
     const LibrarySwapOutcome OUT =
         publishLibrarySwapHere(swap_.fullUid, *swap_.oldComp, *swap_.newComp);
@@ -120,14 +160,10 @@ void ApexExecutive::serviceLibrarySwap() noexcept {
     swap_.outcome = OUT;
     if (OUT.status == static_cast<std::uint8_t>(CommandResult::SUCCESS)) {
       // Published, and not yet told the bus is ready: that is the
-      // requester's to do, on its thread, once it sees DONE. From here
-      // this thread keeps its action phase and its command delivery off
-      // until the requester clears the flag, and the registry withholds
-      // the replacement's data from every lookup: no task is running
-      // now, and a task dispatched from here on that resolves the
-      // component's data finds none until the hook has returned.
-      registry_.withholdData(swap_.fullUid);
-      replacementPreparing_.store(true, std::memory_order_release);
+      // requester's to do, on its thread, once it sees DONE. Until it
+      // has asked for the registry to be bound, this thread keeps its
+      // action phase and its command delivery off.
+      replacementPreparing_ = true;
     }
   }
   swap_.phase = LibrarySwap::Phase::DONE;
@@ -205,6 +241,49 @@ ApexExecutive::publishLibrarySwap(std::uint32_t fullUid, SystemComponentBase& ol
     out.status = static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT);
   }
   out.waitNs = waitNs;
+  return out;
+}
+
+ApexExecutive::LibrarySwapOutcome
+ApexExecutive::bindLibrarySwap(std::uint32_t fullUid, SystemComponentBase& oldComp,
+                               SystemComponentBase& newComp) noexcept {
+  LibrarySwap request{};
+  request.fullUid = fullUid;
+  request.oldComp = &oldComp;
+  request.newComp = &newComp;
+  request.bindRegistry = true;
+
+  LibrarySwapOutcome out{};
+  std::uint64_t waitedNs = 0;
+  for (;;) {
+    LibrarySwap done{};
+    std::uint64_t waitNs = 0;
+    const bool CARRIED_OUT = handOverToTaskThread(request, done, waitNs);
+    waitedNs += waitNs;
+    if (CARRIED_OUT) {
+      out = done.outcome;
+      break;
+    }
+    bool ended = false;
+    {
+      std::lock_guard lock(swapMutex_);
+      ended = swapClosed_;
+    }
+    if (ended) {
+      out.status = static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT);
+      break;
+    }
+    sysLog_->warning(label(), static_cast<std::uint8_t>(executive::Status::WARN_SWAP_FAILED),
+                     fmt::format("RELOAD_LIBRARY: tasks have not come to rest in {} ms to bind "
+                                 "0x{:06X}; actions and queued commands stay held, asking again",
+                                 waitedNs / 1'000'000U, fullUid));
+    if (auto* sl = fileSystem_.swapLog()) {
+      sl->warning("SWAP", static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT),
+                  fmt::format("RELOAD_LIBRARY_BIND_WAIT: uid=0x{:06X} waited_us={}", fullUid,
+                              waitedNs / 1000U));
+    }
+  }
+  out.waitNs = waitedNs;
   return out;
 }
 

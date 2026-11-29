@@ -93,14 +93,27 @@ constexpr const char* LOADED = "loaded from a library";
 
 /**
  * @brief A model of another component whose scheduled task copies the
- *        target's output block the way a consumer does: it asks the
- *        registry for the block on every run and copies what it is
- *        given. What it saw goes to the probe.
+ *        target's output block the way a consumer does: on every run it
+ *        asks the registry for the block anew, by each way the registry
+ *        gives of reaching it, and copies what it is given. What it saw
+ *        goes to the probe, route by route.
  */
 class OutputReader final : public system_core::system_component::SwModelBase {
 public:
   static constexpr std::uint16_t COMPONENT_ID = 252;
   static constexpr std::uint8_t READ_TASK_UID = 1;
+
+  /// The ways the registry gives of reaching a component's data block.
+  enum class Route : std::uint8_t {
+    LOOKUP,            ///< getData() by owner and category.
+    LISTING,           ///< A scan of getAllData().
+    COMPONENT_LISTING, ///< getDataForComponent().
+    COMPONENT          ///< getComponent() and the component's own descriptors.
+  };
+  static constexpr std::array<Route, ReloadProbe::READER_ROUTES> ROUTES{
+      Route::LOOKUP, Route::LISTING, Route::COMPONENT_LISTING, Route::COMPONENT};
+  static constexpr std::array<const char*, ReloadProbe::READER_ROUTES> ROUTE_NAMES{
+      "getData()", "getAllData()", "getDataForComponent()", "getComponent()"};
 
   [[nodiscard]] std::uint16_t componentId() const noexcept override { return COMPONENT_ID; }
   [[nodiscard]] const char* componentName() const noexcept override { return "OutputReader"; }
@@ -118,19 +131,31 @@ public:
     if (registry_ == nullptr || probe_ == nullptr) {
       return 0;
     }
-    const auto* entry = registry_->getData(sourceUid_, system_core::data::DataCategory::OUTPUT);
-    if (entry == nullptr || !entry->isValid() || entry->size < sizeof(ReloadTarget::Output)) {
-      probe_->readerRefused.fetch_add(1, std::memory_order_acq_rel);
-      return 0;
+    for (std::size_t route = 0; route < ROUTES.size(); ++route) {
+      const void* block = blockBy(ROUTES[route]);
+      if (block == nullptr) {
+        probe_->readerRefused[route].fetch_add(1, std::memory_order_acq_rel);
+        continue;
+      }
+      ReloadTarget::Output copy{};
+      std::memcpy(&copy, block, sizeof(copy));
+      const std::size_t NUMBER = (copy.instance <= ReloadProbe::MAX_INSTANCES) ? copy.instance : 0U;
+      if (probe_->inBusReady[NUMBER].load(std::memory_order_acquire)) {
+        probe_->readerReadsInBusReady[route].fetch_add(1, std::memory_order_acq_rel);
+      }
+      probe_->readerLastInstance[route].store(copy.instance, std::memory_order_release);
+      probe_->readerReads[route].fetch_add(1, std::memory_order_acq_rel);
     }
-    ReloadTarget::Output copy{};
-    std::memcpy(&copy, entry->dataPtr, sizeof(copy));
-    const std::size_t NUMBER = (copy.instance <= ReloadProbe::MAX_INSTANCES) ? copy.instance : 0U;
-    if (probe_->inBusReady[NUMBER].load(std::memory_order_acquire)) {
-      probe_->readerReadsInBusReady.fetch_add(1, std::memory_order_acq_rel);
+
+    // Stays inside the run while the probe holds it.
+    if (probe_->holdReader.load(std::memory_order_acquire)) {
+      probe_->readerHeld.store(true, std::memory_order_release);
+      const auto DEADLINE = Clock::now() + ReloadTarget::HOLD_LIMIT;
+      while (probe_->holdReader.load(std::memory_order_acquire) && Clock::now() < DEADLINE) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+      probe_->readerHeld.store(false, std::memory_order_release);
     }
-    probe_->readerLastInstance.store(copy.instance, std::memory_order_release);
-    probe_->readerReads.fetch_add(1, std::memory_order_acq_rel);
     return 0;
   }
 
@@ -140,6 +165,55 @@ protected:
   }
 
 private:
+  /// The target's whole output block as ROUTE gives it now, or nullptr.
+  [[nodiscard]] const void* blockBy(Route route) noexcept {
+    using system_core::data::DataCategory;
+    constexpr std::size_t BYTES = sizeof(ReloadTarget::Output);
+    switch (route) {
+    case Route::LOOKUP: {
+      const auto* entry = registry_->getData(sourceUid_, DataCategory::OUTPUT);
+      if (entry != nullptr && entry->isValid() && entry->size >= BYTES) {
+        return entry->dataPtr;
+      }
+      break;
+    }
+    case Route::LISTING:
+      for (const auto& entry : registry_->getAllData()) {
+        if (entry.fullUid == sourceUid_ && entry.category == DataCategory::OUTPUT &&
+            entry.size >= BYTES) {
+          return entry.getBytes().data();
+        }
+      }
+      break;
+    case Route::COMPONENT_LISTING: {
+      std::array<system_core::registry::DataEntry*, system_core::registry::MAX_DATA_PER_COMPONENT>
+          entries{};
+      const std::size_t COUNT =
+          registry_->getDataForComponent(sourceUid_, entries.data(), entries.size());
+      for (std::size_t idx = 0; idx < COUNT; ++idx) {
+        if (entries[idx]->category == DataCategory::OUTPUT && entries[idx]->size >= BYTES) {
+          return entries[idx]->getBytes().data();
+        }
+      }
+      break;
+    }
+    case Route::COMPONENT: {
+      const auto* component = registry_->getComponent(sourceUid_);
+      if (component == nullptr) {
+        break;
+      }
+      for (std::size_t idx = 0; idx < component->dataCount(); ++idx) {
+        const auto* block = component->dataDescriptor(idx);
+        if (block != nullptr && block->category == DataCategory::OUTPUT && block->size >= BYTES) {
+          return block->ptr;
+        }
+      }
+      break;
+    }
+    }
+    return nullptr;
+  }
+
   system_core::registry::ApexRegistry* registry_{nullptr};
   std::uint32_t sourceUid_{0};
   ReloadProbe* probe_{nullptr};
@@ -162,6 +236,10 @@ public:
   [[nodiscard]] std::filesystem::path logDir() noexcept { return fileSystem().logDir(); }
   [[nodiscard]] std::filesystem::path tprmDir() noexcept { return fileSystem().tprmDir(); }
   [[nodiscard]] std::uint32_t targetUid() const noexcept { return target.fullUid(); }
+  /// True while the registry names the linked instance as the target.
+  [[nodiscard]] bool registryNamesTheLinkedInstance() noexcept {
+    return registry().getComponent(target.fullUid()) == &target;
+  }
   [[nodiscard]] std::filesystem::path inactiveLibDir() noexcept {
     return fileSystem().inactiveLibDir();
   }
@@ -589,6 +667,7 @@ protected:
     // A run still held would keep its worker, and the shutdown, waiting.
     probe_.hold.store(false, std::memory_order_release);
     probe_.holdBusReady.store(false, std::memory_order_release);
+    probe_.holdReader.store(false, std::memory_order_release);
     if (exec_) {
       exec_->releaseTheCycle();
     }
@@ -1085,11 +1164,13 @@ TEST_F(ReloadRouteTest, SwappedInComponentIsOnTheInternalBus) {
 }
 
 /**
- * @test From the publication of a replacement until it has been told the
- *       bus is ready, no action and no queued command reaches it. The
- *       replacement is held inside onBusReady(); a command action and an
- *       internal-bus command for it, both queued meanwhile, are delivered
- *       only after the hook returns, and the cycles go on in between.
+ * @test From the publication of a replacement until the registry is
+ *       bound to it, after it has been told the bus is ready, no action
+ *       runs and no queued command is delivered. The replacement is held
+ *       inside onBusReady(); a command action and an internal-bus command
+ *       for the component, both queued meanwhile, reach neither instance
+ *       then and reach the replacement after the hook returns, and the
+ *       cycles go on in between.
  */
 TEST_F(ReloadRouteTest, ActionsAndCommandsWaitUntilTheReplacementIsToldTheBusIsReady) {
   constexpr std::size_t LINKED_NO = 1;
@@ -1128,20 +1209,26 @@ TEST_F(ReloadRouteTest, ActionsAndCommandsWaitUntilTheReplacementIsToldTheBusIsR
 }
 
 /**
- * @test From the publication of a replacement until it has been told the
- *       bus is ready, a scheduled task of another component finds none of
- *       its data. The replacement is held inside onBusReady(), where it
- *       keeps writing its output block; the reader's task runs on every
- *       cycle meanwhile and its lookups find no block; once the hook
- *       returns it copies the replacement's block.
+ * @test Until a replacement has been told the bus is ready, the registry
+ *       gives a scheduled task of another component the replaced
+ *       instance's data, by every way it has of reaching a block. The
+ *       replacement is held inside onBusReady(), where it keeps writing
+ *       its output block; the reader's task runs on every cycle meanwhile
+ *       and each of its routes yields a block, the linked instance's;
+ *       once the hook returns each yields the replacement's.
  */
-TEST_F(ReloadRouteTest, AScheduledReaderFindsNoDataOfAReplacementBeingToldTheBusIsReady) {
+TEST_F(ReloadRouteTest, ScheduledReadersGetTheReplacedInstanceUntilTheReplacementIsReady) {
+  constexpr std::size_t LINKED_NO = 1;
   constexpr std::size_t PLUGIN_NO = 2;
   constexpr std::uint32_t CYCLES_HELD = 20;
+  constexpr std::size_t ROUTES = ReloadProbe::READER_ROUTES;
 
-  ASSERT_TRUE(waitFor([&]() { return probe_.readerReads.load() > 0U; }))
-      << "the reader's task is not copying the linked instance's block";
-  EXPECT_EQ(probe_.readerLastInstance.load(), 1U);
+  for (std::size_t route = 0; route < ROUTES; ++route) {
+    ASSERT_TRUE(waitFor([&]() { return probe_.readerReads[route].load() > 0U; }))
+        << "the reader's task is not copying the linked instance's block by "
+        << OutputReader::ROUTE_NAMES[route];
+    EXPECT_EQ(probe_.readerLastInstance[route].load(), LINKED_NO);
+  }
 
   probe_.holdBusReady.store(true, std::memory_order_release);
   ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
@@ -1152,23 +1239,181 @@ TEST_F(ReloadRouteTest, AScheduledReaderFindsNoDataOfAReplacementBeingToldTheBus
       << "the replacement was not told the bus is ready:\n"
       << slurp(swapLog());
 
-  const std::uint32_t REFUSED_BEFORE = probe_.readerRefused.load();
+  std::array<std::uint32_t, ROUTES> readsBefore{};
+  for (std::size_t route = 0; route < ROUTES; ++route) {
+    readsBefore[route] = probe_.readerReads[route].load();
+  }
   ASSERT_TRUE(waitCycles(CYCLES_HELD));
   EXPECT_TRUE(probe_.inBusReady[PLUGIN_NO].load());
-  EXPECT_GE(probe_.readerRefused.load(), REFUSED_BEFORE + CYCLES_HELD / 2U)
-      << "the reader's task was to run meanwhile and find no block";
-  EXPECT_EQ(probe_.readerReadsInBusReady.load(), 0U)
-      << "a task copied the replacement's block while its hook was writing it";
-  EXPECT_EQ(probe_.readerLastInstance.load(), 1U);
+  EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
+  for (std::size_t route = 0; route < ROUTES; ++route) {
+    const char* const NAME = OutputReader::ROUTE_NAMES[route];
+    EXPECT_GE(probe_.readerReads[route].load(), readsBefore[route] + CYCLES_HELD / 2U)
+        << "the reader's task was to go on copying a block by " << NAME;
+    EXPECT_EQ(probe_.readerReadsInBusReady[route].load(), 0U)
+        << "a task copied the replacement's block by " << NAME << " while its hook was writing it";
+    EXPECT_EQ(probe_.readerLastInstance[route].load(), LINKED_NO) << NAME;
+    EXPECT_EQ(probe_.readerRefused[route].load(), 0U) << NAME << " gave no block";
+  }
 
   probe_.holdBusReady.store(false, std::memory_order_release);
   std::uint8_t status = 0xFF;
   ASSERT_TRUE(ground_.reply(RELOAD, POLL_LIMIT, status)) << "no reply to the reload";
   ASSERT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
 
-  EXPECT_TRUE(waitFor([&]() { return probe_.readerLastInstance.load() == PLUGIN_NO; }))
-      << "the reader was to copy the replacement's block once it was ready";
-  EXPECT_EQ(probe_.readerReadsInBusReady.load(), 0U);
+  EXPECT_FALSE(exec_->registryNamesTheLinkedInstance());
+  for (std::size_t route = 0; route < ROUTES; ++route) {
+    const char* const NAME = OutputReader::ROUTE_NAMES[route];
+    EXPECT_TRUE(waitFor([&]() { return probe_.readerLastInstance[route].load() == PLUGIN_NO; }))
+        << "the reader was to copy the replacement's block by " << NAME << " once it was ready";
+    EXPECT_EQ(probe_.readerReadsInBusReady[route].load(), 0U) << NAME;
+    EXPECT_EQ(probe_.readerRefused[route].load(), 0U) << NAME << " gave no block";
+  }
+}
+
+/**
+ * @test The registry is bound to a replacement only with every dispatched
+ *       task at rest, however long that takes. A run of another
+ *       component's task is held as the replacement's hook returns: the
+ *       handler waits, past one expiry of its wait, with the registry
+ *       still naming the linked instance, and completes the swap once
+ *       the run returns.
+ */
+TEST_F(ReloadRouteTest, TheRegistryIsBoundOnlyWhenTheTasksAreAtRest) {
+  constexpr std::size_t PLUGIN_NO = 2;
+  constexpr std::size_t LOOKUP = 0;
+
+  probe_.holdBusReady.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t RELOAD = sendReload();
+  ASSERT_NE(RELOAD, 0u);
+  ASSERT_TRUE(waitFor([&]() { return probe_.inBusReady[PLUGIN_NO].load(); }))
+      << "the replacement was not told the bus is ready:\n"
+      << slurp(swapLog());
+
+  // A run of the reader's task stays in the task; then the hook returns.
+  probe_.holdReader.store(true, std::memory_order_release);
+  ASSERT_TRUE(waitFor([&]() { return probe_.readerHeld.load(); }))
+      << "no run of the reader's task was held";
+  probe_.holdBusReady.store(false, std::memory_order_release);
+  ASSERT_TRUE(waitFor([&]() { return !probe_.inBusReady[PLUGIN_NO].load(); }));
+
+  // The handler's wait for the tasks runs out and it asks again.
+  ASSERT_TRUE(waitFor([&]() { return swapLogCount("RELOAD_LIBRARY_BIND_WAIT") >= 1U; }))
+      << slurp(swapLog());
+  std::uint8_t status = 0xFF;
+  EXPECT_TRUE(probe_.readerHeld.load());
+  EXPECT_FALSE(ground_.reply(RELOAD, std::chrono::milliseconds(0), status))
+      << "the reload completed with a task run in flight";
+  EXPECT_TRUE(exec_->registryNamesTheLinkedInstance())
+      << "the registry was bound with a task run in flight";
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
+  EXPECT_EQ(probe_.entered[PLUGIN_NO].load(), 0U) << "the replacement ran before it was bound";
+
+  probe_.holdReader.store(false, std::memory_order_release);
+  ASSERT_TRUE(ground_.reply(RELOAD, POLL_LIMIT, status)) << "no reply to the reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+  EXPECT_FALSE(exec_->registryNamesTheLinkedInstance());
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_READY"), 1U) << slurp(swapLog());
+  EXPECT_TRUE(waitFor([&]() { return probe_.readerLastInstance[LOOKUP].load() == PLUGIN_NO; }));
+  EXPECT_TRUE(waitFor([&]() { return probe_.finished[PLUGIN_NO].load() > 0U; }))
+      << "the replacement's task is not dispatched";
+}
+
+/**
+ * @test A replacement that no longer offers its task once it has been told
+ *       the bus is ready is refused whole at the binding: the scheduler's
+ *       entries go back to the linked instance, which is unlocked and
+ *       runs on with the registry still naming it, the replacement is
+ *       destroyed without having run, the commands held meanwhile reach
+ *       the linked instance, and a later reload succeeds.
+ */
+TEST_F(ReloadRouteTest, AReplacementThatOffersLessOnceReadyIsRefusedWhole) {
+  constexpr std::size_t LINKED_NO = 1;
+  constexpr std::size_t REFUSED_NO = 2;
+  constexpr std::size_t ACCEPTED_NO = 3;
+  std::uint8_t status = 0xFF;
+
+  probe_.holdBusReady.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_TaskWithdrawnReload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t REFUSED = sendReload();
+  ASSERT_NE(REFUSED, 0u);
+  ASSERT_TRUE(waitFor([&]() { return probe_.inBusReady[REFUSED_NO].load(); }))
+      << "the replacement was published and told the bus is ready first:\n"
+      << slurp(swapLog());
+  ASSERT_TRUE(exec_->pokeTargetBothWays());
+  probe_.holdBusReady.store(false, std::memory_order_release);
+
+  ASSERT_TRUE(ground_.reply(REFUSED, POLL_LIMIT, status)) << "no reply to the reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED));
+  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=registry_mismatch_at_bind") == 1U; }))
+      << slurp(swapLog());
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
+  EXPECT_EQ(probe_.busReadyCalls[REFUSED_NO].load(), 1U);
+  EXPECT_TRUE(waitFor([&]() { return probe_.destroyed[REFUSED_NO].load(); }))
+      << "the refused replacement is still alive";
+  EXPECT_EQ(probe_.entered[REFUSED_NO].load(), 0U);
+  EXPECT_EQ(probe_.pokes[REFUSED_NO].load(), 0U);
+
+  // Whole: the registry and the scheduler are on the linked instance.
+  EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
+  EXPECT_EQ(inspectedInstance(), LINKED_NO);
+  const std::uint32_t RUNS = probe_.entered[LINKED_NO].load();
+  EXPECT_TRUE(waitFor([&]() { return probe_.entered[LINKED_NO].load() > RUNS + 5U; }))
+      << "the linked instance is not dispatched after the refusal";
+  EXPECT_TRUE(waitFor([&]() { return probe_.pokes[LINKED_NO].load() == 2U; }))
+      << "the commands held during the swap were to reach the linked instance, "
+      << probe_.pokes[LINKED_NO].load() << " did";
+
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t AGAIN = sendReload();
+  ASSERT_NE(AGAIN, 0u);
+  ASSERT_TRUE(ground_.reply(AGAIN, POLL_LIMIT, status)) << "no reply to the second reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+  EXPECT_TRUE(waitFor([&]() { return probe_.finished[ACCEPTED_NO].load() > 0U; }));
+  EXPECT_EQ(inspectedInstance(), ACCEPTED_NO);
+}
+
+/**
+ * @test A shutdown that ends the task thread while a replacement is being
+ *       told the bus is ready leaves the swap half done and both
+ *       instances loaded: the scheduler's entries name the replacement
+ *       and its stop reads them, and the registry names the linked
+ *       instance. The reload is reported not carried out.
+ */
+TEST_F(ReloadRouteTest, ShutdownBetweenTheStepsOfASwapKeepsBothInstancesLoaded) {
+  constexpr std::size_t LINKED_NO = 1;
+  constexpr std::size_t PLUGIN_NO = 2;
+
+  probe_.holdBusReady.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  ASSERT_NE(sendReload(), 0u);
+  ASSERT_TRUE(waitFor([&]() { return probe_.inBusReady[PLUGIN_NO].load(); }))
+      << "the replacement was not told the bus is ready:\n"
+      << slurp(swapLog());
+
+  exec_->shutdown();
+  ASSERT_TRUE(waitForLine(fsRoot_ / "system.log", "Task execution stopped"))
+      << slurp(fsRoot_ / "system.log");
+  probe_.holdBusReady.store(false, std::memory_order_release);
+  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=not_bound") == 1U; }))
+      << slurp(swapLog());
+
+  runner_.join();
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
+  EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
+  EXPECT_FALSE(probe_.destroyed[LINKED_NO].load());
+  EXPECT_FALSE(probe_.destroyed[PLUGIN_NO].load())
+      << "the replacement was unloaded with the scheduler's entries naming it";
+  EXPECT_EQ(probe_.entered[PLUGIN_NO].load(), 0U);
+
+  // Both go with the executive.
+  exec_.reset();
+  EXPECT_TRUE(probe_.destroyed[PLUGIN_NO].load());
 }
 
 /**
