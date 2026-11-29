@@ -5,6 +5,11 @@
  *
  * The global operator new of this binary counts while a test has it armed.
  * These tests are a binary of their own for that reason.
+ *
+ * Notes:
+ *  - The thread sanitizer supplies the global allocation functions of every
+ *    binary it instruments, and a second definition does not link. Nothing
+ *    counts in that build, so every case there reports itself skipped.
  */
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
@@ -16,6 +21,19 @@
 #include <cstdlib>
 #include <new>
 #include <vector>
+
+// 1 where this binary replaces the global allocation functions, 0 under the
+// thread sanitizer (GCC names that build with a macro, Clang with a feature).
+#if defined(__SANITIZE_THREAD__)
+#define APEX_ALLOCATIONS_COUNTED 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define APEX_ALLOCATIONS_COUNTED 0
+#endif
+#endif
+#ifndef APEX_ALLOCATIONS_COUNTED
+#define APEX_ALLOCATIONS_COUNTED 1
+#endif
 
 using sim::electronics::algorithms::mna::MnaSolveWorkspace;
 using sim::electronics::algorithms::mna::MnaSystem;
@@ -64,6 +82,8 @@ constexpr std::size_t NETS = 40;
 
 // Every form of the global allocation functions is replaced, so that what
 // one of them allocates another of them frees.
+
+#if APEX_ALLOCATIONS_COUNTED
 
 namespace {
 
@@ -139,6 +159,20 @@ void operator delete[](void* memory, std::align_val_t /*alignment*/,
   std::free(memory);
 }
 
+#endif // APEX_ALLOCATIONS_COUNTED
+
+/* ----------------------------- Fixture ----------------------------- */
+
+/** @brief Skips every case in a build where the allocations are not counted. */
+class MnaAllocationTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    if (APEX_ALLOCATIONS_COUNTED == 0) {
+      GTEST_SKIP() << "The thread sanitizer supplies the allocation functions; nothing is counted.";
+    }
+  }
+};
+
 /* ----------------------------- Tests ----------------------------- */
 
 /**
@@ -146,7 +180,7 @@ void operator delete[](void* memory, std::align_val_t /*alignment*/,
  *       supply, matching it, rebuilding the right-hand side and solving
  *       allocate nothing, the first time as the second.
  */
-TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve) {
+TEST_F(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve) {
   MnaSystemSparse mna(NETS);
   stampLadder(mna, NETS, 10.0);
   ASSERT_TRUE(mna.factorize());
@@ -176,7 +210,7 @@ TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve
  * @test With LAPACKE, clearing, stamping and solving a dense system into a
  *       prepared workspace allocate nothing, the first time as the second.
  */
-TEST(MnaAllocationTest, DenseSolveIntoPreparedWorkspaceAllocatesNothing) {
+TEST_F(MnaAllocationTest, DenseSolveIntoPreparedWorkspaceAllocatesNothing) {
   MnaSystem mna(NETS);
   MnaSolveWorkspace workspace;
   workspace.prepare(NETS + 1);
