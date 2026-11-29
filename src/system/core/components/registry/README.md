@@ -461,19 +461,20 @@ auto zBytes = entry->getBytes(16, 8);
 
 ## 9. Testing
 
-| Directory    | Type                   | Tests | Runs with `make test` |
-| ------------ | ---------------------- | ----- | --------------------- |
-| `apex/utst/` | Unit tests             | 82    | Yes                   |
-| `apex/ptst/` | Performance benchmarks | 9     | No (manual)           |
+| Directory    | Target                   | Runs with `make test` |
+| ------------ | ------------------------ | --------------------- |
+| `apex/utst/` | `TestSystemCoreRegistry` | Yes                   |
+| `apex/ptst/` | `Registry_PTEST`         | No (manual)           |
+
+List a target's cases with `--gtest_list_tests`.
 
 ### Test Organization
 
-| Component      | Test File                  | Tests  |
-| -------------- | -------------------------- | ------ |
-| ApexRegistry   | `ApexRegistry_uTest.cpp`   | 57     |
-| RegistryData   | `RegistryData_uTest.cpp`   | 16     |
-| RegistryStatus | `RegistryStatus_uTest.cpp` | 9      |
-| **Total**      |                            | **82** |
+| Subject                                                           | Test File                  |
+| ----------------------------------------------------------------- | -------------------------- |
+| Registration, freeze, queries, rebinding to a replacement, export | `ApexRegistry_uTest.cpp`   |
+| Entry structures and byte access                                  | `RegistryData_uTest.cpp`   |
+| Status codes                                                      | `RegistryStatus_uTest.cpp` |
 
 ---
 
