@@ -530,9 +530,9 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
     }
 
     // Attach the internal bus as registration does for a schedulable
-    // component. The instance is locked from here until the registry
-    // names it, so none of its tasks runs before it has been told the
-    // bus is ready and bound.
+    // component. The instance is locked from here until it has been
+    // published, so none of its tasks runs in the cycle that publishes
+    // it either.
     if (interface_ && system_core::system_component::isSchedulable(newComp->componentType())) {
       newComp->setInternalBus(interface_.get());
     }
@@ -557,55 +557,78 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
       }
     }
 
-    // Publish: the scheduler's entries are bound to the new instance on
-    // the task thread, with every dispatched task settled. This call
-    // waits for that. The registry keeps naming the old instance.
-    const std::size_t HELD_AT_PUBLISH = actionPhaseHolds_.load(std::memory_order_relaxed);
-    const LibrarySwapOutcome SWAP = publishLibrarySwap(targetUid, *oldComp, *newComp);
-
-    if (SWAP.status == static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT)) {
+    // A step the task thread refused or never took: say why in both
+    // logs, unlock the old instance and give the status back. Nothing
+    // was bound to the new instance, which goes with this handler.
+    const auto refuseStep = [&](const LibrarySwapOutcome& step, bool atPublish) noexcept {
+      const char* const WHEN = atPublish ? " once the new component was told the bus is ready" : "";
+      const char* const TAG = atPublish ? "at_publish_" : "";
+      std::string why;
+      std::string reason;
+      if (step.status == static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT)) {
+        why = fmt::format("tasks did not come to rest for 0x{:06X}{}", targetUid, WHEN);
+        reason = fmt::format("{}not_quiescent wait_us={}", TAG, step.waitNs / 1000U);
+      } else if (step.status == static_cast<std::uint8_t>(ExecCommandResult::TASK_MISMATCH)) {
+        // Every scheduled task needs a counterpart, sequenced as before:
+        // an entry left on the old instance would run it after the swap.
+        why = fmt::format("the new component lacks a scheduled task or sequences one differently "
+                          "({} entries){}",
+                          step.tasksExpected, WHEN);
+        reason = fmt::format("{}task_mismatch expected={} replaced={}", TAG, step.tasksExpected,
+                             step.tasksReplaced);
+      } else if (step.status == static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED)) {
+        why = fmt::format("the new component lacks a registered data block or task of 0x{:06X}{}",
+                          targetUid, WHEN);
+        reason = fmt::format("{}registry_mismatch", TAG);
+      } else {
+        why = fmt::format("component 0x{:06X} was unlocked while its replacement was prepared",
+                          targetUid);
+        reason = "unlocked_in_preparation";
+      }
       sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
-                       fmt::format("RELOAD_LIBRARY: tasks did not come to rest for 0x{:06X}, "
-                                   "nothing swapped",
-                                   targetUid));
+                       fmt::format("RELOAD_LIBRARY: {}, nothing swapped", why));
       if (auto* sl = fileSystem_.swapLog()) {
-        sl->warning("SWAP", SWAP.status,
-                    fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=not_quiescent wait_us={}",
-                                targetUid, SWAP.waitNs / 1000U));
+        sl->warning("SWAP", step.status,
+                    fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason={}", targetUid, reason));
       }
       oldComp->unlock();
-      return SWAP.status;
+      return step.status;
+    };
+
+    // Hold: on the task thread, with every dispatched task settled, the
+    // old instance is confirmed locked and the new one able to take
+    // every binding over. Nothing is bound yet. This call waits for
+    // that; from there the task thread runs no action phase and
+    // delivers no queued command, so the lock stays as it is.
+    const std::size_t HELD_AT_HOLD = actionPhaseHolds_.load(std::memory_order_relaxed);
+    const LibrarySwapOutcome HOLD = stepLibrarySwap(false, targetUid, *oldComp, *newComp);
+    if (HOLD.status != static_cast<std::uint8_t>(CommandResult::SUCCESS)) {
+      return refuseStep(HOLD, false);
+    }
+    if (auto* sl = fileSystem_.swapLog()) {
+      sl->info("SWAP", fmt::format("RELOAD_LIBRARY_HELD: uid=0x{:06X} tasks={} wait_us={}",
+                                   targetUid, HOLD.tasksReplaced, HOLD.waitNs / 1000U));
     }
 
-    // Every scheduled task needs a counterpart, sequenced as before: an
-    // entry left on the old instance would run it after the swap.
-    if (SWAP.status == static_cast<std::uint8_t>(ExecCommandResult::TASK_MISMATCH)) {
-      sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
-                       fmt::format("RELOAD_LIBRARY: the new component lacks a scheduled task or "
-                                   "sequences one differently ({} entries), nothing swapped",
-                                   SWAP.tasksExpected));
-      if (auto* sl = fileSystem_.swapLog()) {
-        sl->warning("SWAP", SWAP.status,
-                    fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=task_mismatch "
-                                "expected={} replaced={}",
-                                targetUid, SWAP.tasksExpected, SWAP.tasksReplaced));
-      }
-      oldComp->unlock();
-      return SWAP.status;
-    }
+    // The new instance is told the bus is ready on this thread, as at
+    // start-up. The scheduler and the registry both still name the old
+    // instance, which is locked: no task of either instance is
+    // dispatched, and whatever a task of another component obtains from
+    // the registry is the old instance's, so nothing runs or reads what
+    // the hook writes.
+    const std::uint64_t HOOK_BEGIN_NS = apex::helpers::cpu::getMonotonicNs();
+    newComp->onBusReady();
+    const std::uint64_t HOOK_NS = apex::helpers::cpu::getMonotonicNs() - HOOK_BEGIN_NS;
 
-    if (SWAP.status == static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED)) {
-      sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
-                       fmt::format("RELOAD_LIBRARY: the new component lacks a registered data "
-                                   "block or task of 0x{:06X}, nothing swapped",
-                                   targetUid));
-      if (auto* sl = fileSystem_.swapLog()) {
-        sl->warning(
-            "SWAP", SWAP.status,
-            fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=registry_mismatch", targetUid));
-      }
-      oldComp->unlock();
-      return SWAP.status;
+    // Publish: the scheduler's entries, the registry's entries and the
+    // component list are bound to the new instance on the task thread,
+    // again with every dispatched task settled, and the hold ends there.
+    // A publication the task thread never took leaves the hold for this
+    // thread to end.
+    const LibrarySwapOutcome SWAP = stepLibrarySwap(true, targetUid, *oldComp, *newComp);
+    if (SWAP.status != static_cast<std::uint8_t>(CommandResult::SUCCESS)) {
+      replacementPreparing_.store(false, std::memory_order_release);
+      return refuseStep(SWAP, true);
     }
     const std::uint8_t TASKS_REPLACED = SWAP.tasksReplaced;
     if (auto* sl = fileSystem_.swapLog()) {
@@ -613,56 +636,7 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
                                    targetUid, TASKS_REPLACED, SWAP.waitNs / 1000U));
     }
 
-    // The new instance is told the bus is ready on this thread, as at
-    // start-up. The registry still names the old instance, which is
-    // locked: none of the component's tasks is dispatched, and whatever
-    // a task of another component obtains from the registry is the old
-    // instance's, so nothing reads what the hook writes. Since the
-    // publication the task thread has run no action phase and delivered
-    // no queued command.
-    const std::uint64_t HOOK_BEGIN_NS = apex::helpers::cpu::getMonotonicNs();
-    newComp->onBusReady();
-    const std::uint64_t HOOK_NS = apex::helpers::cpu::getMonotonicNs() - HOOK_BEGIN_NS;
-
-    // Bind: the registry's entries and the component list are pointed at
-    // the new instance on the task thread, again with every dispatched
-    // task settled. Actions and queued commands resume there.
-    const LibrarySwapOutcome BIND = bindLibrarySwap(targetUid, *oldComp, *newComp);
-
-    if (BIND.status == static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT)) {
-      // The task thread ended first. The scheduler's entries name the
-      // new instance and the registry the old one, and the scheduler's
-      // stop still reads its entries: both stay loaded.
-      strandedPlugins_.push_back(std::move(loader));
-      sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
-                       fmt::format("RELOAD_LIBRARY: the task thread ended before 0x{:06X} was "
-                                   "bound, the swap is left half done",
-                                   targetUid));
-      if (auto* sl = fileSystem_.swapLog()) {
-        sl->warning("SWAP", BIND.status,
-                    fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=not_bound wait_us={}",
-                                targetUid, BIND.waitNs / 1000U));
-      }
-      return BIND.status;
-    }
-
-    if (BIND.status == static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED)) {
-      sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_SWAP_FAILED),
-                       fmt::format("RELOAD_LIBRARY: once told the bus is ready the new component "
-                                   "lacks a registered data block or task of 0x{:06X}, nothing "
-                                   "swapped",
-                                   targetUid));
-      if (auto* sl = fileSystem_.swapLog()) {
-        sl->warning(
-            "SWAP", BIND.status,
-            fmt::format("RELOAD_LIBRARY_FAIL: uid=0x{:06X} reason=registry_mismatch_at_bind",
-                        targetUid));
-      }
-      oldComp->unlock();
-      return BIND.status;
-    }
-
-    // Bound: the new instance's tasks are dispatched from the next
+    // Published: the new instance's tasks are dispatched from the next
     // cycle. The instance it replaced stays locked.
     newComp->unlock();
 
@@ -700,10 +674,9 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
 
     if (auto* sl = fileSystem_.swapLog()) {
       sl->info("SWAP",
-               fmt::format("RELOAD_LIBRARY_READY: uid=0x{:06X} hook_us={} bind_wait_us={} "
-                           "cycles_held={}",
-                           targetUid, HOOK_NS / 1000U, BIND.waitNs / 1000U,
-                           actionPhaseHolds_.load(std::memory_order_relaxed) - HELD_AT_PUBLISH));
+               fmt::format("RELOAD_LIBRARY_READY: uid=0x{:06X} hook_us={} cycles_held={}",
+                           targetUid, HOOK_NS / 1000U,
+                           actionPhaseHolds_.load(std::memory_order_relaxed) - HELD_AT_HOLD));
       sl->info("SWAP",
                fmt::format("RELOAD_LIBRARY_OK: uid=0x{:06X} tasks={} so={} total_us={}", targetUid,
                            TASKS_REPLACED, SO_NAME,

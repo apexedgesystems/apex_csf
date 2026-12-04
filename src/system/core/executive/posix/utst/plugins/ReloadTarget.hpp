@@ -15,7 +15,8 @@
  * task at that moment, and whether each instance was attached to the
  * internal bus and told so before its task first ran, and on which
  * thread it loaded parameters from a file and whether one of its runs
- * was inside the task then, and can hold an instance inside the call
+ * was inside the task then, can hold an instance inside its
+ * initialization, and can hold an instance inside the call
  * that tells it the bus is ready, where the instance keeps writing its
  * output block, and learns whether a command reached the instance or a
  * task of another component copied that block meanwhile, by each way the
@@ -81,6 +82,10 @@ struct ReloadProbe {
   std::array<std::atomic<bool>, MAX_INSTANCES + 1> busAtReady{};
   /// Task runs the instance had begun when it was told the bus is ready.
   std::array<std::atomic<std::uint32_t>, MAX_INSTANCES + 1> runsBeforeBusReady{};
+  /// While set, an instance being initialized stays inside that call (HOLD_LIMIT at most).
+  std::atomic<bool> holdInit{false};
+  /// Set while the instance is inside its initialization.
+  std::array<std::atomic<bool>, MAX_INSTANCES + 1> inInit{};
   /// While set, an instance told the bus is ready stays inside that call (HOLD_LIMIT at most).
   std::atomic<bool> holdBusReady{false};
   /// Set while the instance is inside the call that tells it the bus is ready.
@@ -110,6 +115,7 @@ struct ReloadProbe {
   void reset() noexcept {
     hold.store(false, std::memory_order_release);
     holdBusReady.store(false, std::memory_order_release);
+    holdInit.store(false, std::memory_order_release);
     constructed.store(0, std::memory_order_release);
     holdReader.store(false, std::memory_order_release);
     readerHeld.store(false, std::memory_order_release);
@@ -133,6 +139,7 @@ struct ReloadProbe {
       busAtReady[n].store(false, std::memory_order_release);
       runsBeforeBusReady[n].store(0, std::memory_order_release);
       inBusReady[n].store(false, std::memory_order_release);
+      inInit[n].store(false, std::memory_order_release);
       pokes[n].store(0, std::memory_order_release);
       pokesInBusReady[n].store(0, std::memory_order_release);
     }
@@ -317,6 +324,13 @@ protected:
     }
     if (probe_ != nullptr) {
       probe_->initThread[number_].store(ReloadProbe::thisThread(), std::memory_order_release);
+      probe_->inInit[number_].store(true, std::memory_order_release);
+      const auto DEADLINE = std::chrono::steady_clock::now() + HOLD_LIMIT;
+      while (probe_->holdInit.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < DEADLINE) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+      probe_->inInit[number_].store(false, std::memory_order_release);
     }
 
     output_.instance = static_cast<std::uint32_t>(number_);

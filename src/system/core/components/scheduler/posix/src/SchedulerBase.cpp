@@ -328,17 +328,21 @@ const char* SchedulerBase::internComponentName(const char* name) noexcept {
   return componentNames_.back().c_str();
 }
 
-std::uint8_t
-SchedulerBase::replaceComponentTasks(std::uint32_t fullUid,
-                                     system_component::SystemComponentBase& newComponent) noexcept {
-  // Resolve every entry's binding first; the entries change only if all resolve.
-  struct Binding {
-    TaskEntry* entry;
-    SchedulableTask* task;
-    std::atomic<int>* seqCounter;
-  };
-  std::vector<Binding> bindings;
+namespace {
 
+/// What one entry of a component is bound to in a replacement.
+struct TaskBinding {
+  TaskEntry* entry;
+  SchedulableTask* task;
+  std::atomic<int>* seqCounter;
+};
+
+/// The binding of every entry of FULL_UID in NEW_COMPONENT.
+/// @return false, with BINDINGS not to be used, when an entry has no
+///         counterpart there.
+bool resolveTaskBindings(std::vector<TaskEntry>& entries, std::uint32_t fullUid,
+                         system_component::SystemComponentBase& newComponent,
+                         std::vector<TaskBinding>& bindings) noexcept {
   // Entries that share a counter are one sequence: they must share one
   // counter afterwards too, and two sequences must not be merged into one.
   struct CounterPair {
@@ -347,14 +351,14 @@ SchedulerBase::replaceComponentTasks(std::uint32_t fullUid,
   };
   std::vector<CounterPair> counters;
 
-  for (auto& entry : entries_) {
+  for (auto& entry : entries) {
     if (entry.fullUid != fullUid) {
       continue;
     }
 
     auto* newTask = newComponent.taskByUid(entry.taskUid);
     if (newTask == nullptr) {
-      return 0;
+      return false;
     }
 
     // A sequenced entry keeps its phase numbers, so the replacement must
@@ -371,13 +375,13 @@ SchedulerBase::replaceComponentTasks(std::uint32_t fullUid,
         }
       }
       if (seqCounter == nullptr) {
-        return 0;
+        return false;
       }
       bool known = false;
       for (const CounterPair& pair : counters) {
         if (pair.oldCounter == entry.seqCounter || pair.newCounter == seqCounter) {
           if (pair.oldCounter != entry.seqCounter || pair.newCounter != seqCounter) {
-            return 0; // one old sequence split in two, or two merged into one
+            return false; // one old sequence split in two, or two merged into one
           }
           known = true;
         }
@@ -389,10 +393,32 @@ SchedulerBase::replaceComponentTasks(std::uint32_t fullUid,
 
     bindings.push_back({&entry, newTask, seqCounter});
   }
+  return true;
+}
+
+} // namespace
+
+std::uint8_t SchedulerBase::replaceableComponentTasks(
+    std::uint32_t fullUid, system_component::SystemComponentBase& newComponent) noexcept {
+  std::vector<TaskBinding> bindings;
+  if (!resolveTaskBindings(entries_, fullUid, newComponent, bindings)) {
+    return 0;
+  }
+  return static_cast<std::uint8_t>(bindings.size());
+}
+
+std::uint8_t
+SchedulerBase::replaceComponentTasks(std::uint32_t fullUid,
+                                     system_component::SystemComponentBase& newComponent) noexcept {
+  // Resolve every entry's binding first; the entries change only if all resolve.
+  std::vector<TaskBinding> bindings;
+  if (!resolveTaskBindings(entries_, fullUid, newComponent, bindings)) {
+    return 0;
+  }
 
   const char* newName = internComponentName(newComponent.componentName());
   const TableChange CHANGE(*this);
-  for (const Binding& binding : bindings) {
+  for (const TaskBinding& binding : bindings) {
     binding.entry->task = binding.task;
     binding.entry->seqCounter = binding.seqCounter;
     binding.entry->componentName = newName;

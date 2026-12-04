@@ -144,9 +144,8 @@ public:
   }
 
   /// Cycles on which the action phase and the delivery of queued commands
-  /// were held because a RELOAD_LIBRARY swap was between its two steps:
-  /// published, and the registry not yet bound to the replacement.
-  /// Readable from any thread.
+  /// were held because a RELOAD_LIBRARY swap was between its hold and
+  /// its publication. Readable from any thread.
   [[nodiscard]] std::size_t actionPhaseHolds() const noexcept {
     return actionPhaseHolds_.load(std::memory_order_relaxed);
   }
@@ -666,20 +665,24 @@ private:
   // thread (an action's command) is handed over to it first. The task
   // thread carries the swap out in two steps, each at a point where the
   // scheduler reports every dispatched task settled and with the I/O
-  // thread waiting, so nothing resolves the component while its bindings
-  // change. The first step, the publication, binds the scheduler's
-  // entries to the replacement. The I/O thread then tells the
-  // replacement the bus is ready. The second step binds the registry's
-  // entries and the component list, so the registry names the replaced
-  // instance, which is at rest, until the replacement's hook has
-  // returned. The plugin the swap replaced is destroyed afterwards on
-  // the I/O thread.
+  // thread waiting. The first step, the hold, changes no binding: it
+  // confirms the component is still locked and that the replacement can
+  // take every binding over, and from there the task thread runs no
+  // action and delivers no queued command, so the lock stays. The I/O
+  // thread then tells the replacement the bus is ready, while the
+  // scheduler and the registry both still name the replaced instance:
+  // nothing can dispatch a task of the replacement or read what its hook
+  // writes. The second step, the publication, binds the scheduler's
+  // entries, the registry's entries and the component list to the
+  // replacement, whole or not at all, and ends the hold. The plugin the
+  // swap replaced is destroyed afterwards on the I/O thread.
 
   /// Outcome of one step of a swap.
   struct LibrarySwapOutcome {
-    std::uint8_t status{0};        ///< SUCCESS, NOT_QUIESCENT, TASK_MISMATCH or REGISTRY_FAILED.
+    /// SUCCESS, NOT_QUIESCENT, NOT_SWAPPABLE, TASK_MISMATCH or REGISTRY_FAILED.
+    std::uint8_t status{0};
     std::uint8_t tasksExpected{0}; ///< Scheduler entries of the component.
-    std::uint8_t tasksReplaced{0}; ///< Entries the replacement provided a task for.
+    std::uint8_t tasksReplaced{0}; ///< Entries the replacement provides a task for.
     std::uint64_t waitNs{0};       ///< From the request to the end of the step.
   };
 
@@ -690,8 +693,9 @@ private:
     std::uint32_t fullUid{0};
     system_core::system_component::SystemComponentBase* oldComp{nullptr};
     system_core::system_component::SystemComponentBase* newComp{nullptr};
-    /// Set for the second step of a swap: bind the registry to newComp.
-    bool bindRegistry{false};
+    /// Set for the second step of a swap: publish newComp. Clear for the
+    /// first: hold.
+    bool publish{false};
     /// Set for a parameter reload, which goes through the same hand-over:
     /// the directory oldComp loads from. There is then no replacement.
     const std::filesystem::path* tprmDir{nullptr};
@@ -711,12 +715,31 @@ private:
   };
 
   /**
-   * @brief First step of a swap: bind the scheduler's entries to the
-   *        replacement.
+   * @brief First step of a swap: confirm that it can be published.
    *
-   * The registry is asked whether it can be bound and is left as it is:
-   * it goes on naming the replaced instance, whose lock keeps the
-   * component's tasks from being dispatched.
+   * Nothing is bound. The component must still be locked: the handler
+   * found it so before it loaded the replacement, and an action or a
+   * queued command can have unlocked it since, on this thread. The
+   * registry and the scheduler are each asked whether the replacement
+   * provides every binding of the component.
+   * @return status NOT_QUIESCENT when the scheduler is not settled;
+   *         NOT_SWAPPABLE when the component is no longer locked;
+   *         REGISTRY_FAILED when the replacement lacks a registered data
+   *         block or task; TASK_MISMATCH when it lacks a scheduled task
+   *         or sequences one differently.
+   * @note Task thread only, with the external I/O thread waiting.
+   */
+  [[nodiscard]] LibrarySwapOutcome
+  holdLibrarySwapHere(std::uint32_t fullUid,
+                      system_core::system_component::SystemComponentBase& oldComp,
+                      system_core::system_component::SystemComponentBase& newComp) noexcept;
+
+  /**
+   * @brief Second step of a swap: bind the scheduler's entries, the
+   *        registry's entries and the component list to the replacement.
+   *
+   * The replacement is asked again for every binding: it has been told
+   * the bus is ready since the hold and may offer less.
    * @return status NOT_QUIESCENT when the scheduler is not settled;
    *         REGISTRY_FAILED when the replacement lacks a registered data
    *         block or task; TASK_MISMATCH when it lacks a scheduled task
@@ -730,50 +753,19 @@ private:
                          system_core::system_component::SystemComponentBase& newComp) noexcept;
 
   /**
-   * @brief Hand the first step of a swap to the task thread and wait for
-   *        its outcome.
+   * @brief Hand one step of a swap to the task thread and wait for its
+   *        outcome.
    *
-   * The caller blocks until the swap is published, librarySwapWaitNs()
-   * passes or the task thread ends; a swap not taken by then is
-   * withdrawn and reported NOT_QUIESCENT.
+   * The caller blocks until the step is carried out, librarySwapWaitNs()
+   * passes or the task thread ends; a step not taken by then is
+   * withdrawn and reported NOT_QUIESCENT, with nothing changed. A
+   * publication that ends so leaves the hold in place for the caller to
+   * lift.
+   * @param publish False for the hold, true for the publication.
    * @note External I/O thread only: the task thread cannot wait for itself.
    */
   [[nodiscard]] LibrarySwapOutcome
-  publishLibrarySwap(std::uint32_t fullUid,
-                     system_core::system_component::SystemComponentBase& oldComp,
-                     system_core::system_component::SystemComponentBase& newComp) noexcept;
-
-  /**
-   * @brief Second step of a swap: bind the registry's entries and the
-   *        component list to the replacement.
-   *
-   * From here every lookup of the component gives the replacement and
-   * its data; until here it gave the replaced instance. A replacement
-   * that no longer offers a registered data block or task is refused:
-   * the scheduler's entries go back to the replaced instance and the
-   * registry is left as it is.
-   * @return status NOT_QUIESCENT when the scheduler is not settled, with
-   *         nothing changed; REGISTRY_FAILED for the refusal.
-   * @note Task thread only, with the external I/O thread waiting.
-   */
-  [[nodiscard]] LibrarySwapOutcome
-  bindLibrarySwapHere(std::uint32_t fullUid,
-                      system_core::system_component::SystemComponentBase& oldComp,
-                      system_core::system_component::SystemComponentBase& newComp) noexcept;
-
-  /**
-   * @brief Hand the second step of a swap to the task thread and wait
-   *        until it is carried out.
-   *
-   * The swap is half done when this is called, so a wait that runs out
-   * is not an outcome: the request is made again, with a warning in the
-   * system log each time, until the task thread carries it out or ends.
-   * @return The step's outcome; status NOT_QUIESCENT when the task
-   *         thread ended first, with the registry left as it was.
-   * @note External I/O thread only: the task thread cannot wait for itself.
-   */
-  [[nodiscard]] LibrarySwapOutcome
-  bindLibrarySwap(std::uint32_t fullUid,
+  stepLibrarySwap(bool publish, std::uint32_t fullUid,
                   system_core::system_component::SystemComponentBase& oldComp,
                   system_core::system_component::SystemComponentBase& newComp) noexcept;
 
@@ -792,7 +784,7 @@ private:
   applyTprmAtSettledPoint(system_core::system_component::SystemComponentBase& comp,
                           const std::filesystem::path& dir) noexcept;
 
-  /// Hand REQUEST to the task thread and wait for it as publishLibrarySwap()
+  /// Hand REQUEST to the task thread and wait for it as stepLibrarySwap()
   /// describes. @return true when the task thread carried it out; DONE is
   /// then the request as the task thread left it.
   [[nodiscard]] bool handOverToTaskThread(const LibrarySwap& request, LibrarySwap& done,
@@ -819,16 +811,16 @@ private:
   std::atomic<bool> swapPending_{false}; ///< swap_ is PENDING; the task thread reads it.
   bool swapClosed_{false};               ///< The task thread has ended; guarded by swapMutex_.
   std::atomic<bool> swapKick_{false};    ///< Wakes a waiting task thread for one attempt.
-  /// A swap is between its two steps: the scheduler's entries name the
-  /// replacement and the registry still names the instance it replaces.
-  /// Set by the task thread where it publishes the swap and cleared by
-  /// it where it binds the registry; no other thread touches it. While
-  /// it is set the task thread runs no action phase and delivers no
-  /// queued command: one of them may be for the component, and would
-  /// reach the instance about to be retired, or unlock it and have the
-  /// replacement's tasks dispatched beside its hook. Both are taken up
-  /// in the cycle that binds the registry, by the replacement.
-  bool replacementPreparing_{false};
+  /// A swap is between its hold and its publication. Set by the task
+  /// thread where the hold succeeds. Cleared by the task thread where
+  /// it publishes or refuses the swap, or by the external I/O thread
+  /// when the publication was never taken. While it is set the task
+  /// thread runs no action phase and delivers no queued command: one of
+  /// them could unlock the component, whose own tasks would then run
+  /// beside its replacement's onBusReady(), or reach an instance about
+  /// to be retired. Both are taken up once it is clear, by whichever
+  /// instance the registry then names.
+  std::atomic<bool> replacementPreparing_{false};
   std::atomic<std::size_t> actionPhaseHolds_{0}; ///< Cycles held for replacementPreparing_.
   /// Target of a RELOAD_LIBRARY that arrived on the task thread and waits
   /// for the external I/O thread to run it.
@@ -836,10 +828,6 @@ private:
   /// Plugins a swap replaced, kept until the top of the external I/O
   /// thread's next loop. Touched by that thread only.
   std::vector<system_core::system_component::PluginLoader> retiredPlugins_{};
-  /// Replacements whose swap the end of the task thread left half done:
-  /// the scheduler's entries name them, so they stay loaded for the life
-  /// of the executive. Touched by the external I/O thread only.
-  std::vector<system_core::system_component::PluginLoader> strandedPlugins_{};
   std::atomic<std::thread::id> taskThreadId_{}; ///< Set by the task thread when it starts.
 
   // Simulation configuration

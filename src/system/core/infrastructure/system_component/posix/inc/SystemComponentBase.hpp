@@ -306,18 +306,20 @@ public:
    * are delivered before the first cycle.
    *
    * On a replacement that RELOAD_LIBRARY is swapping in, on the
-   * executive's external I/O thread while the system runs. The registry
-   * names the instance being replaced until the hook has returned and
-   * the task thread has bound the registry to the replacement. Until
-   * then the component's tasks are not dispatched; every registry query
-   * for the component gives the replaced instance and its data, so a
-   * task of another component cannot reach a block the hook is writing
-   * and a hook that looks its own component up finds the instance it
-   * replaces; and the task thread runs no action and delivers no queued
-   * command. Commands the hook posts are delivered in the cycle that
-   * binds the registry. The tasks of other components keep running:
-   * what the hook shares with them by any other route than the registry
-   * is the component's to make safe.
+   * executive's external I/O thread while the system runs. The
+   * scheduler and the registry name the instance being replaced until
+   * the hook has returned and the task thread has published the
+   * replacement. Until then no task of the component is dispatched, the
+   * replacement's included; every registry query for the component
+   * gives the replaced instance and its data, so a task of another
+   * component cannot reach a block the hook is writing and a hook that
+   * looks its own component up finds the instance it replaces; and the
+   * task thread runs no action and delivers no queued command. Commands
+   * the hook posts are delivered in the cycle that publishes the
+   * replacement. The tasks of other components keep running: what the
+   * hook reads or writes of another component, through the registry or
+   * otherwise, and what it shares with them by any other route than the
+   * registry, is the component's to make safe.
    *
    * @note NOT RT-safe. It may block; at run time it holds every action
    *       and queued command for as long as it takes.

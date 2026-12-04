@@ -170,76 +170,80 @@ steps, on the threads that own what each step touches:
 | Step    | Thread                                  | Work                                                                                                                       |
 | ------- | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | Prepare | ExternalIO                              | load the library, create the instance, give it its log, load its parameters, initialize it, archive the old instance's log |
-| Publish | TaskExecution                           | bind the scheduler's entries to the new instance                                                                           |
+| Hold    | TaskExecution                           | confirm the component is still locked and the new instance can take every binding; hold actions and queued commands        |
 | Ready   | ExternalIO                              | tell the new instance the bus is ready (`onBusReady()`)                                                                    |
-| Bind    | TaskExecution                           | bind the registry's entries and the component list to the new instance                                                     |
+| Publish | TaskExecution                           | bind the scheduler's entries, the registry's entries and the component list to the new instance                            |
 | Reclaim | ExternalIO, at the top of its next loop | destroy the plugin the swap replaced and close its library                                                                 |
 
-The publication and the binding each happen only while the scheduler
+The hold and the publication each happen only while the scheduler
 reports every dispatched task settled (no task queued or running, no
 worker still filing a task's completion) and ExternalIO is waiting for
 it. TaskExecution is the thread that drains commands to components,
 dispatches tasks and runs the action phase, so at those points nothing
-resolves the component while its bindings change. Between the two the
-registry names the old instance, which is locked and at rest: the
-registry hands out nothing of the new instance until its `onBusReady()`
-has returned. The new instance is dispatched from the cycle after it is
-bound and unlocked; the old one stays locked.
+resolves the component. The hold changes no binding. Between the two
+the scheduler and the registry both name the old instance, which is
+locked and at rest: nothing dispatches a task of the new instance or
+hands out anything of it until its `onBusReady()` has returned and it
+is published. The new instance is dispatched from the cycle after it is
+published and unlocked; the old one stays locked.
 
 - **What is bound.** In the scheduler, each entry's task and, for a
   sequenced task, its group's counter; the scheduler keeps its own copy
   of component names. In the registry, the component entry, each
   registered data block and each registered task. INSPECT, action data
   access, telemetry and the shared-memory bridge read the new instance's
-  blocks from the first lookup after the binding. Until then every
+  blocks from the first lookup after the publication. Until then every
   registry query for the component (`getComponent()`, `getData()`,
   `getAllData()`, `getDataForComponent()`) gives the old instance and
   its blocks. Data consumers resolve per use: a block pointer kept
-  across the binding names the replaced instance.
+  across the publication names the replaced instance.
 - **Compatibility.** The replacement must provide every registered data
   block (same category, name and size) and every scheduled task,
   sequenced in a group at the same phase, with the tasks of one sequence
   in one group again. Otherwise the reply is
-  `REGISTRY_FAILED` or `TASK_MISMATCH` and nothing was bound. Data
+  `REGISTRY_FAILED` or `TASK_MISMATCH` and nothing was bound. Both are
+  asked at the hold, before the new instance is told the bus is ready,
+  and again at the publication. Data
   blocks beyond the registered ones are not added: the registry is frozen.
-- **Wait.** ExternalIO hands the swap to TaskExecution and blocks until
-  it is published, two seconds pass (four clock periods when that is
-  longer) or TaskExecution ends. Command and telemetry I/O wait with it. TaskExecution takes
+- **Wait.** ExternalIO hands each of the two steps to TaskExecution and
+  blocks until it is carried out, two seconds pass (four clock periods
+  when that is longer) or TaskExecution ends. Command and telemetry I/O wait with it. TaskExecution takes
   the swap after a cycle whose tasks finished within their frame,
-  between cycles, or while paused. The binding is handed over the same
-  way once the hook has returned. The swap is half done by then, so a
-  wait that runs out there is not a refusal: ExternalIO logs
-  `RELOAD_LIBRARY_BIND_WAIT` and asks again, until the tasks settle or
-  TaskExecution ends.
+  between cycles, or while paused.
 - **Refusal.** If the tasks do not settle within the wait, the reply is
   `NOT_QUIESCENT`. A task that overruns every frame keeps a reload out
   until it returns. After any refusal the new instance is destroyed and
-  the old one is unlocked and unchanged. A replacement that no longer
-  offers a registered data block or task once it has been told the bus
-  is ready is refused at the binding (`REGISTRY_FAILED`,
-  `reason=registry_mismatch_at_bind`): the scheduler's entries go back
-  to the old instance. Its hook has run by then.
+  the old one is unlocked and unchanged. That holds after the hook too:
+  if the tasks do not settle within the wait then, or the new instance
+  no longer offers a registered data block or a scheduled task once it
+  has been told the bus is ready, the reply is `NOT_QUIESCENT`,
+  `REGISTRY_FAILED` or `TASK_MISMATCH` (`reason=at_publish_...` in the
+  swap log) and nothing was bound; the new instance's hook has run by
+  then. A component found unlocked at the hold, because an unlock or a
+  parameter reload reached it while the new instance was being loaded
+  and initialized, is refused with `NOT_SWAPPABLE`
+  (`reason=unlocked_in_preparation`).
 - **Bus.** A schedulable replacement is attached to the internal bus
   after it initializes and is told the bus is ready (`onBusReady()`) on
-  ExternalIO, between the publication and the binding. Over that span
-  the registry names the old instance, which is locked. None of the
-  component's tasks is dispatched: the scheduler asks the registry whose
-  lock applies. A task of another component that reads the component's
-  data, by any registry query, reads the old instance's blocks on every
-  run, as it did before the swap; nothing the hook writes can be reached
-  through the registry. The binding follows the hook's return through
-  the hand-over's mutex and comes before the next dispatch, so the first
-  task that reads the new instance's blocks sees what the hook wrote.
-  TaskExecution also runs no action phase and
-  delivers no queued command over that span: one for the component would
-  reach the instance about to be retired, and an unlock would have the
-  new instance's tasks dispatched beside its hook. The cycles go on
-  meanwhile and their tasks run; actions and queued commands are taken
-  up in the cycle that binds the registry, by the new instance. A hook
-  that takes long holds every action and every queued command that
-  long, not only those for the component, and so does a wait for the
-  tasks to settle before the binding. A hook that looks its own
-  component up in the registry finds the instance it replaces.
+  ExternalIO, between the hold and the publication. Over that span the
+  scheduler and the registry name the old instance, which is locked. No
+  task of either instance is dispatched, and a task of another component
+  that reads the component's data, by any registry query, reads the old
+  instance's blocks on every run, as it did before the swap. Nothing can
+  run a task of the new instance or reach what its hook writes. The
+  publication follows the hook's return through the hand-over's mutex
+  and comes before the next dispatch, so the first task that runs in the
+  new instance or reads its blocks sees what the hook wrote.
+  TaskExecution also runs no action phase and delivers no queued command
+  over that span: one could unlock the component, whose old instance's
+  tasks would then run beside the hook, or be meant for the new
+  instance. The cycles go on meanwhile and their tasks run; actions and
+  queued commands are taken up in the cycle that publishes the swap, by
+  the new instance, or after a refusal by the old one. A hook that takes
+  long holds every action and every queued command that long, not only
+  those for the component; the wait for the tasks to settle after it
+  adds at most the reload's wait. A hook that looks its own component up
+  in the registry finds the instance it replaces.
 - **Hardware models.** A reload whose old or new instance is a hardware
   model is refused with `NOT_SWAPPABLE` (`reason=hw_model_transport` in
   the swap log), for a registered hardware model before a library is
@@ -259,12 +263,12 @@ bound and unlocked; the old one stays locked.
   the first flag when evaluated. ExternalIO checks an empty list and
   loads one word per loop.
 
-The swap log times the steps apart: `RELOAD_LIBRARY_PUBLISHED`
-carries the wait for publication (`wait_us`), `RELOAD_LIBRARY_READY` the
-replacement's `onBusReady()` (`hook_us`), the wait for the binding
-(`bind_wait_us`) and the cycles whose action phase was held from the
-publication to the binding (`cycles_held`), `RELOAD_LIBRARY_OK` the
-whole command from its start (`total_us`), and
+The swap log times the steps apart: `RELOAD_LIBRARY_HELD` carries the
+wait for the hold (`wait_us`), `RELOAD_LIBRARY_PUBLISHED` the wait for
+the publication after the hook (`wait_us`), `RELOAD_LIBRARY_READY` the
+replacement's `onBusReady()` (`hook_us`) and the cycles whose action
+phase was held from the hold to the publication (`cycles_held`),
+`RELOAD_LIBRARY_OK` the whole command from its start (`total_us`), and
 `RELOAD_LIBRARY_RECLAIMED` the destruction of the replaced plugin (`us`).
 
 The clock thread names the tasks in flight when it logs a frame loss.
@@ -291,13 +295,8 @@ tasks have finished, and loads there.
 At shutdown the scheduler is stopped by `run()` after its threads have
 been joined: TaskExecution, which alone dispatches and alone publishes a
 swap, has ended, and the components and loaded plugins are still alive.
-When TaskExecution ends, a reload still waiting for publication is
-refused with `NOT_QUIESCENT` at once. One that was published and not yet
-bound is left half done and reported `NOT_QUIESCENT`
-(`reason=not_bound` in the swap log): the registry names the old
-instance, and both instances stay loaded until the executive is
-destroyed, since the scheduler's stop reads entries that name the new
-one.
+When TaskExecution ends, a reload still waiting for its hold or its
+publication is refused with `NOT_QUIESCENT` at once, with nothing bound.
 
 ## Usage
 
@@ -414,7 +413,7 @@ target, and the departures from a fixed cost on that thread are these:
 - **`RELOAD_TPRM`.** The component's `loadTprm()` runs on TaskExecution
   between two cycles and reads the payload file there. The time depends
   on the file and the storage and is logged per reload (`load_us`).
-- **`RELOAD_LIBRARY`.** The publication and the binding each run on
+- **`RELOAD_LIBRARY`.** The hold and the publication each run on
   TaskExecution between two cycles under the hand-over's mutex. From the
   one to the other, TaskExecution runs no action phase and delivers no
   queued command.

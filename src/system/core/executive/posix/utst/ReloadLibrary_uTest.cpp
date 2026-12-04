@@ -667,6 +667,7 @@ protected:
     // A run still held would keep its worker, and the shutdown, waiting.
     probe_.hold.store(false, std::memory_order_release);
     probe_.holdBusReady.store(false, std::memory_order_release);
+    probe_.holdInit.store(false, std::memory_order_release);
     probe_.holdReader.store(false, std::memory_order_release);
     if (exec_) {
       exec_->releaseTheCycle();
@@ -1164,9 +1165,9 @@ TEST_F(ReloadRouteTest, SwappedInComponentIsOnTheInternalBus) {
 }
 
 /**
- * @test From the publication of a replacement until the registry is
- *       bound to it, after it has been told the bus is ready, no action
- *       runs and no queued command is delivered. The replacement is held
+ * @test From the hold of a swap until its publication, after the
+ *       replacement has been told the bus is ready, no action runs and
+ *       no queued command is delivered. The replacement is held
  *       inside onBusReady(); a command action and an internal-bus command
  *       for the component, both queued meanwhile, reach neither instance
  *       then and reach the replacement after the hook returns, and the
@@ -1209,9 +1210,10 @@ TEST_F(ReloadRouteTest, ActionsAndCommandsWaitUntilTheReplacementIsToldTheBusIsR
 }
 
 /**
- * @test Until a replacement has been told the bus is ready, the registry
- *       gives a scheduled task of another component the replaced
- *       instance's data, by every way it has of reaching a block. The
+ * @test Until a replacement has been told the bus is ready and is
+ *       published, none of its tasks runs and the registry gives a
+ *       scheduled task of another component the replaced instance's
+ *       data, by every way it has of reaching a block. The
  *       replacement is held inside onBusReady(), where it keeps writing
  *       its output block; the reader's task runs on every cycle meanwhile
  *       and each of its routes yields a block, the linked instance's;
@@ -1246,6 +1248,8 @@ TEST_F(ReloadRouteTest, ScheduledReadersGetTheReplacedInstanceUntilTheReplacemen
   ASSERT_TRUE(waitCycles(CYCLES_HELD));
   EXPECT_TRUE(probe_.inBusReady[PLUGIN_NO].load());
   EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
+  EXPECT_EQ(probe_.entered[PLUGIN_NO].load(), 0U)
+      << "a task of the replacement ran while it was being told the bus is ready";
   for (std::size_t route = 0; route < ROUTES; ++route) {
     const char* const NAME = OutputReader::ROUTE_NAMES[route];
     EXPECT_GE(probe_.readerReads[route].load(), readsBefore[route] + CYCLES_HELD / 2U)
@@ -1272,14 +1276,71 @@ TEST_F(ReloadRouteTest, ScheduledReadersGetTheReplacedInstanceUntilTheReplacemen
 }
 
 /**
- * @test The registry is bound to a replacement only with every dispatched
- *       task at rest, however long that takes. A run of another
- *       component's task is held as the replacement's hook returns: the
- *       handler waits, past one expiry of its wait, with the registry
- *       still naming the linked instance, and completes the swap once
- *       the run returns.
+ * @test An unlock that reaches the component while its replacement is
+ *       being loaded and initialized refuses the reload before anything
+ *       is bound. The handler found the component locked and is inside
+ *       the replacement's initialization when an action unlocks it; the
+ *       reply is NOT_SWAPPABLE, the replacement was never told the bus
+ *       is ready and never ran, the linked instance runs on, and a
+ *       reload of the component locked again succeeds.
  */
-TEST_F(ReloadRouteTest, TheRegistryIsBoundOnlyWhenTheTasksAreAtRest) {
+TEST_F(ReloadRouteTest, AnUnlockWhileTheReplacementIsPreparedRefusesTheReload) {
+  constexpr std::size_t LINKED_NO = 1;
+  constexpr std::size_t REFUSED_NO = 2;
+  constexpr std::size_t ACCEPTED_NO = 3;
+  std::uint8_t status = 0xFF;
+
+  probe_.holdInit.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t REFUSED = sendReload();
+  ASSERT_NE(REFUSED, 0u);
+  ASSERT_TRUE(waitFor([&]() { return probe_.inInit[REFUSED_NO].load(); }))
+      << "the replacement was not being initialized:\n"
+      << slurp(swapLog());
+
+  // The handler checked the lock before it loaded the library. The
+  // unlock goes the way a sequence sends it: a command action on the
+  // task thread. The linked instance's task is dispatched again.
+  const std::uint32_t LOCKED_RUNS = probe_.entered[LINKED_NO].load();
+  ASSERT_EQ(exec_->queueCommandAction(ApexExecutive::Opcode::CMD_UNLOCK_COMPONENT), 0);
+  ASSERT_TRUE(waitFor([&]() { return probe_.entered[LINKED_NO].load() > LOCKED_RUNS + 5U; }))
+      << "the unlock did not reach the linked instance";
+  probe_.holdInit.store(false, std::memory_order_release);
+
+  ASSERT_TRUE(ground_.reply(REFUSED, POLL_LIMIT, status)) << "no reply to the reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(ExecCommandResult::NOT_SWAPPABLE))
+      << slurp(swapLog());
+  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=unlocked_in_preparation") == 1U; }))
+      << slurp(swapLog());
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_HELD"), 0U);
+  EXPECT_EQ(probe_.busReadyCalls[REFUSED_NO].load(), 0U)
+      << "the replacement was told the bus is ready with its component unlocked";
+  EXPECT_EQ(probe_.entered[REFUSED_NO].load(), 0U) << "a task of the replacement ran";
+  EXPECT_TRUE(waitFor([&]() { return probe_.destroyed[REFUSED_NO].load(); }))
+      << "the refused replacement is still alive";
+  EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
+  const std::uint32_t RUNS = probe_.entered[LINKED_NO].load();
+  EXPECT_TRUE(waitFor([&]() { return probe_.entered[LINKED_NO].load() > RUNS + 5U; }))
+      << "the linked instance is not dispatched after the refusal";
+
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t AGAIN = sendReload();
+  ASSERT_NE(AGAIN, 0u);
+  ASSERT_TRUE(ground_.reply(AGAIN, POLL_LIMIT, status)) << "no reply to the second reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+  EXPECT_TRUE(waitFor([&]() { return probe_.finished[ACCEPTED_NO].load() > 0U; }));
+}
+
+/**
+ * @test A replacement is published only with every dispatched task at
+ *       rest. A run of another component's task is held as the
+ *       replacement's hook returns: nothing is published while it is,
+ *       the scheduler and the registry stay on the linked instance, and
+ *       the swap completes once the run returns.
+ */
+TEST_F(ReloadRouteTest, PublicationWaitsForATaskInFlightWhenTheHookReturns) {
   constexpr std::size_t PLUGIN_NO = 2;
   constexpr std::size_t LOOKUP = 0;
 
@@ -1299,17 +1360,15 @@ TEST_F(ReloadRouteTest, TheRegistryIsBoundOnlyWhenTheTasksAreAtRest) {
   probe_.holdBusReady.store(false, std::memory_order_release);
   ASSERT_TRUE(waitFor([&]() { return !probe_.inBusReady[PLUGIN_NO].load(); }));
 
-  // The handler's wait for the tasks runs out and it asks again.
-  ASSERT_TRUE(waitFor([&]() { return swapLogCount("RELOAD_LIBRARY_BIND_WAIT") >= 1U; }))
-      << slurp(swapLog());
   std::uint8_t status = 0xFF;
+  ASSERT_TRUE(waitCycles(20));
   EXPECT_TRUE(probe_.readerHeld.load());
   EXPECT_FALSE(ground_.reply(RELOAD, std::chrono::milliseconds(0), status))
       << "the reload completed with a task run in flight";
   EXPECT_TRUE(exec_->registryNamesTheLinkedInstance())
-      << "the registry was bound with a task run in flight";
-  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
-  EXPECT_EQ(probe_.entered[PLUGIN_NO].load(), 0U) << "the replacement ran before it was bound";
+      << "the swap was published with a task run in flight";
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_PUBLISHED"), 0U);
+  EXPECT_EQ(probe_.entered[PLUGIN_NO].load(), 0U) << "the replacement ran before it was published";
 
   probe_.holdReader.store(false, std::memory_order_release);
   ASSERT_TRUE(ground_.reply(RELOAD, POLL_LIMIT, status)) << "no reply to the reload";
@@ -1322,12 +1381,75 @@ TEST_F(ReloadRouteTest, TheRegistryIsBoundOnlyWhenTheTasksAreAtRest) {
 }
 
 /**
+ * @test A swap whose tasks do not come to rest within the wait after the
+ *       replacement's hook has returned is refused whole. Nothing was
+ *       bound: the reply is NOT_QUIESCENT, the replacement is destroyed
+ *       without having run, the linked instance is unlocked and runs on
+ *       with the registry naming it, the commands held meanwhile reach
+ *       it, and a later reload succeeds.
+ */
+TEST_F(ReloadRouteTest, AReloadIsRefusedWholeWhenTheTasksDoNotRestAfterTheHook) {
+  constexpr std::size_t LINKED_NO = 1;
+  constexpr std::size_t REFUSED_NO = 2;
+  constexpr std::size_t ACCEPTED_NO = 3;
+  std::uint8_t status = 0xFF;
+
+  probe_.holdBusReady.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t REFUSED = sendReload();
+  ASSERT_NE(REFUSED, 0u);
+  ASSERT_TRUE(waitFor([&]() { return probe_.inBusReady[REFUSED_NO].load(); }))
+      << "the replacement was not told the bus is ready:\n"
+      << slurp(swapLog());
+  ASSERT_TRUE(exec_->pokeTargetBothWays());
+
+  // A run of the reader's task stays in the task past the handler's wait.
+  probe_.holdReader.store(true, std::memory_order_release);
+  ASSERT_TRUE(waitFor([&]() { return probe_.readerHeld.load(); }))
+      << "no run of the reader's task was held";
+  probe_.holdBusReady.store(false, std::memory_order_release);
+
+  ASSERT_TRUE(ground_.reply(REFUSED, POLL_LIMIT, status)) << "no reply to the reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(ExecCommandResult::NOT_QUIESCENT));
+  EXPECT_TRUE(probe_.readerHeld.load());
+  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=at_publish_not_quiescent") == 1U; }))
+      << slurp(swapLog());
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_PUBLISHED"), 0U);
+  EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
+  EXPECT_TRUE(waitFor([&]() { return probe_.destroyed[REFUSED_NO].load(); }))
+      << "the refused replacement is still alive";
+  EXPECT_EQ(probe_.entered[REFUSED_NO].load(), 0U);
+  EXPECT_EQ(probe_.pokes[REFUSED_NO].load(), 0U);
+  EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
+
+  // Whole: once the held run returns, the linked instance is dispatched,
+  // takes the commands held during the swap, and can be reloaded.
+  probe_.holdReader.store(false, std::memory_order_release);
+  const std::uint32_t RUNS = probe_.entered[LINKED_NO].load();
+  EXPECT_TRUE(waitFor([&]() { return probe_.entered[LINKED_NO].load() > RUNS + 5U; }))
+      << "the linked instance is not dispatched after the refusal";
+  EXPECT_TRUE(waitFor([&]() { return probe_.pokes[LINKED_NO].load() == 2U; }))
+      << "the commands held during the swap were to reach the linked instance, "
+      << probe_.pokes[LINKED_NO].load() << " did";
+  EXPECT_EQ(inspectedInstance(), LINKED_NO);
+
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t AGAIN = sendReload();
+  ASSERT_NE(AGAIN, 0u);
+  ASSERT_TRUE(ground_.reply(AGAIN, POLL_LIMIT, status)) << "no reply to the second reload";
+  EXPECT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+  EXPECT_TRUE(waitFor([&]() { return probe_.finished[ACCEPTED_NO].load() > 0U; }));
+}
+
+/**
  * @test A replacement that no longer offers its task once it has been told
- *       the bus is ready is refused whole at the binding: the scheduler's
- *       entries go back to the linked instance, which is unlocked and
- *       runs on with the registry still naming it, the replacement is
- *       destroyed without having run, the commands held meanwhile reach
- *       the linked instance, and a later reload succeeds.
+ *       the bus is ready is refused whole at the publication. Nothing was
+ *       bound: the linked instance is unlocked and runs on with the
+ *       registry naming it, the replacement is destroyed without having
+ *       run, the commands held meanwhile reach the linked instance, and
+ *       a later reload succeeds.
  */
 TEST_F(ReloadRouteTest, AReplacementThatOffersLessOnceReadyIsRefusedWhole) {
   constexpr std::size_t LINKED_NO = 1;
@@ -1341,14 +1463,14 @@ TEST_F(ReloadRouteTest, AReplacementThatOffersLessOnceReadyIsRefusedWhole) {
   const std::uint16_t REFUSED = sendReload();
   ASSERT_NE(REFUSED, 0u);
   ASSERT_TRUE(waitFor([&]() { return probe_.inBusReady[REFUSED_NO].load(); }))
-      << "the replacement was published and told the bus is ready first:\n"
+      << "the replacement was to pass the hold and be told the bus is ready:\n"
       << slurp(swapLog());
   ASSERT_TRUE(exec_->pokeTargetBothWays());
   probe_.holdBusReady.store(false, std::memory_order_release);
 
   ASSERT_TRUE(ground_.reply(REFUSED, POLL_LIMIT, status)) << "no reply to the reload";
   EXPECT_EQ(status, static_cast<std::uint8_t>(ExecCommandResult::REGISTRY_FAILED));
-  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=registry_mismatch_at_bind") == 1U; }))
+  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=at_publish_registry_mismatch") == 1U; }))
       << slurp(swapLog());
   EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
   EXPECT_EQ(probe_.busReadyCalls[REFUSED_NO].load(), 1U);
@@ -1379,12 +1501,12 @@ TEST_F(ReloadRouteTest, AReplacementThatOffersLessOnceReadyIsRefusedWhole) {
 
 /**
  * @test A shutdown that ends the task thread while a replacement is being
- *       told the bus is ready leaves the swap half done and both
- *       instances loaded: the scheduler's entries name the replacement
- *       and its stop reads them, and the registry names the linked
- *       instance. The reload is reported not carried out.
+ *       told the bus is ready refuses the swap whole: nothing was bound
+ *       to the replacement, which is destroyed when its hook returns,
+ *       and the scheduler's stop reads entries that name the linked
+ *       instance.
  */
-TEST_F(ReloadRouteTest, ShutdownBetweenTheStepsOfASwapKeepsBothInstancesLoaded) {
+TEST_F(ReloadRouteTest, ShutdownWhileAReplacementIsToldTheBusIsReadyRefusesTheSwapWhole) {
   constexpr std::size_t LINKED_NO = 1;
   constexpr std::size_t PLUGIN_NO = 2;
 
@@ -1400,20 +1522,16 @@ TEST_F(ReloadRouteTest, ShutdownBetweenTheStepsOfASwapKeepsBothInstancesLoaded) 
   ASSERT_TRUE(waitForLine(fsRoot_ / "system.log", "Task execution stopped"))
       << slurp(fsRoot_ / "system.log");
   probe_.holdBusReady.store(false, std::memory_order_release);
-  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=not_bound") == 1U; }))
+  EXPECT_TRUE(waitFor([&]() { return swapLogCount("reason=at_publish_not_quiescent") == 1U; }))
       << slurp(swapLog());
+  EXPECT_TRUE(waitFor([&]() { return probe_.destroyed[PLUGIN_NO].load(); }))
+      << "the refused replacement is still alive";
 
   runner_.join();
   EXPECT_EQ(swapLogCount("RELOAD_LIBRARY_OK"), 0U);
   EXPECT_TRUE(exec_->registryNamesTheLinkedInstance());
   EXPECT_FALSE(probe_.destroyed[LINKED_NO].load());
-  EXPECT_FALSE(probe_.destroyed[PLUGIN_NO].load())
-      << "the replacement was unloaded with the scheduler's entries naming it";
   EXPECT_EQ(probe_.entered[PLUGIN_NO].load(), 0U);
-
-  // Both go with the executive.
-  exec_.reset();
-  EXPECT_TRUE(probe_.destroyed[PLUGIN_NO].load());
 }
 
 /**
@@ -1662,7 +1780,9 @@ TEST_F(ReloadRouteTest, IncompatibleReplacementIsRefusedWhole) {
     EXPECT_EQ(status, static_cast<std::uint8_t>(refusal.status)) << refusal.plugin;
     EXPECT_TRUE(waitFor([&]() { return swapLogCount(refusal.reason) == 1U; })) << slurp(swapLog());
 
-    // Nothing was bound to the refused instance, and it is gone.
+    // Nothing was bound to the refused instance, which was never told
+    // the bus is ready, and it is gone.
+    EXPECT_EQ(probe_.busReadyCalls[refusedNo].load(), 0U) << refusal.plugin;
     EXPECT_TRUE(waitFor([&]() { return probe_.destroyed[refusedNo].load(); })) << refusal.plugin;
     EXPECT_EQ(probe_.entered[refusedNo].load(), 0U);
     EXPECT_EQ(inspectedInstance(), LINKED_NO);

@@ -450,6 +450,22 @@ public:
   [[nodiscard]] const TaskEntry* getEntry(const SchedulableTask& task) const noexcept;
 
   /**
+   * @brief How many entries of a component replaceComponentTasks() would
+   *        bind to a replacement, without binding any.
+   *
+   * @param fullUid Component fullUid to match.
+   * @param newComponent Instance the entries would be bound to.
+   * @return The component's entry count when every one resolves; 0 when
+   *         one has no counterpart in the replacement.
+   *
+   * @note NOT RT-safe: Control-plane only; allocates. Call on the
+   *       dispatching thread; it reads the entries and changes nothing.
+   */
+  [[nodiscard]] std::uint8_t
+  replaceableComponentTasks(std::uint32_t fullUid,
+                            system_component::SystemComponentBase& newComponent) noexcept;
+
+  /**
    * @brief Bind every entry of a component to a replacement instance.
    *
    * Used during component hot-swap. For each entry matching the fullUid

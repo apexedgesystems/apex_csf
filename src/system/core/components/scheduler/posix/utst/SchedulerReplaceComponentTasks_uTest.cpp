@@ -197,3 +197,42 @@ TEST(SchedulerReplaceComponentTasksTest, AnIncompleteReplacementChangesNothing) 
 
   sched->shutdown();
 }
+
+/**
+ * @test Asking what a replacement could take over gives the answer the
+ *       replacement itself would get, and changes no entry.
+ */
+TEST(SchedulerReplaceComponentTasksTest, AskingAgreesWithReplacingAndChangesNothing) {
+  SequencedModel original("Original");
+  ASSERT_EQ(original.init(), 0u);
+  auto sched = scheduleAllOf(original);
+
+  const auto EXPECT_ORIGINAL_BOUND = [&](const char* after) {
+    for (const auto& entry : sched->entries()) {
+      EXPECT_EQ(entry.task, original.taskByUid(entry.taskUid)) << after;
+      EXPECT_STREQ(entry.componentName, "Original") << after;
+      if (entry.taskUid != PLAIN_UID) {
+        EXPECT_EQ(entry.seqCounter, original.sequenceGroup(0)->counter()) << after;
+      }
+    }
+  };
+
+  SequencedModel accepted("Accepted");
+  ASSERT_EQ(accepted.init(), 0u);
+  EXPECT_EQ(sched->replaceableComponentTasks(MODEL_UID, accepted), 3u);
+  EXPECT_ORIGINAL_BOUND("asking about a complete replacement");
+
+  for (const auto SHAPE :
+       {SequencedModel::Shape::NO_SECOND, SequencedModel::Shape::OTHER_PHASES,
+        SequencedModel::Shape::NOT_SEQUENCED, SequencedModel::Shape::SPLIT_GROUPS}) {
+    SequencedModel refused("Refused", SHAPE);
+    ASSERT_EQ(refused.init(), 0u);
+    EXPECT_EQ(sched->replaceableComponentTasks(MODEL_UID, refused), 0u) << int(SHAPE);
+  }
+  EXPECT_EQ(sched->replaceableComponentTasks(MODEL_UID + 1U, accepted), 0u);
+  EXPECT_ORIGINAL_BOUND("asking about replacements that would be refused");
+
+  EXPECT_EQ(sched->replaceComponentTasks(MODEL_UID, accepted), 3u);
+
+  sched->shutdown();
+}
