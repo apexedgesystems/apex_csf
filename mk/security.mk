@@ -48,12 +48,10 @@ else
 endif
 
 # trivy: vuln + secret + misconfig over the filesystem. Advisory unless
-# SCAN_GATE=1 adds --exit-code 1. build/ is skipped (artifacts). The
-# suppressions, each with its reason and its scope, are in .trivyignore.yaml.
+# SCAN_GATE=1 adds --exit-code 1. build/ is skipped (artifacts).
 trivy:
 	$(call log,trivy,Scanning filesystem -- vulnerabilities, secrets, misconfig)
-	@trivy fs --scanners vuln,secret,misconfig --no-progress --skip-dirs build \
-	  --ignorefile .trivyignore.yaml $(_trivy_exit) .
+	@trivy fs --scanners vuln,secret,misconfig --no-progress --skip-dirs build $(_trivy_exit) .
 
 # sbom: CycloneDX bill of materials for supply-chain provenance.
 sbom: | $(SECURITY_DIR)

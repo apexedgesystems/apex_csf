@@ -131,13 +131,13 @@ cpp py bakes_py         | src/a.cpp tools/uv.lock
 cpp rust_build rust_ops rust_analysis py sh bakes_gate bakes_rust | src/a.cpp tools/Cargo.lock tools/ops/rust/apex-ops-tools/Cargo.toml
 cpp rust_build rust_ops rust_analysis py sh images bakes_gate bakes_rust | docker/base.Dockerfile tools/Cargo.lock
 
-# --- how a Dockerfile's copies are read (stages.Dockerfile is a fixture) ---------
+# --- how a Dockerfile's copies are read (stages.Dockerfile.txt is a fixture) -----
 # Outside the bakes stage a copied file defines the image; in it, the bakes. A
 # directory is its content; a Cargo.toml and a COPY --from are not inputs. A
 # baked file rebuilds for the jobs its own rule selects (its role's other
 # suites do not install from it), and one whose path selects none (docs/
 # here) for every job that has a bake.
-@gates tools/build/fixtures/ci-classify/stages.Dockerfile
+@gates tools/build/fixtures/ci-classify/stages.Dockerfile.txt
 cpp rust_build rust_ops rust_analysis py sh images | fixture/tool.sh
 cpp rust_build rust_ops rust_analysis py sh bakes_gate bakes_rust bakes_py | fixture/Cargo.lock
 cpp rust_build rust_ops rust_analysis py sh | fixture/Cargo.toml
@@ -145,7 +145,7 @@ cpp rust_build rust_ops rust_analysis py sh bakes_gate bakes_rust bakes_py | fix
 cpp rust_build rust_ops rust_analysis py sh | fixture/assets-other/table.bin
 cpp rust_build rust_ops rust_analysis py sh | opt/baked/file opt/other/file
 # The gate file itself defines the image; its path selects no job of its own.
-images                  | tools/build/fixtures/ci-classify/stages.Dockerfile
+images                  | tools/build/fixtures/ci-classify/stages.Dockerfile.txt
 cpp rust_build rust_ops rust_analysis py sh images bakes_gate bakes_rust bakes_py | fixture/tool.sh fixture/assets/a/b.bin
 bakes_gate bakes_rust bakes_py | docs/baked/table.bin
 rust_ops py sh bakes_rust | tools/ops/rust/baked.bin
@@ -181,14 +181,14 @@ cpp rust_build rust_ops rust_analysis py sh | fixture/glob/ab/table.bin
 cpp rust_build rust_ops rust_analysis py sh bakes_gate bakes_rust bakes_py | fixture/glob/dir-x/deep/table.bin
 cpp rust_build rust_ops rust_analysis py sh | fixture/glob/other-x/deep/table.bin
 # An image that copies the whole repository is defined by every file in it.
-@gates tools/build/fixtures/ci-classify/whole_tree.Dockerfile
+@gates tools/build/fixtures/ci-classify/whole_tree.Dockerfile.txt
 images                  | README.md
 cpp images              | src/a.cpp
 cpp rust_build rust_ops rust_analysis py sh | -
 @gates
 
 # --- inputs in a form the reader does not read: each is refused ------------------
-@refused tools/build/fixtures/ci-classify/refused.Dockerfile
+@refused tools/build/fixtures/ci-classify/refused.Dockerfile.txt
 # A file that changes the continuation character is refused whole, at its
 # directive.
 @refused tools/build/fixtures/ci-classify/escape_directive.Dockerfile.txt
