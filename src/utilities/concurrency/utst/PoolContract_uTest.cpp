@@ -42,6 +42,7 @@ using apex::concurrency::test::Crew;
 using apex::concurrency::test::CrewState;
 using apex::concurrency::test::drainHeldPool;
 using apex::concurrency::test::DrainOutcome;
+using apex::concurrency::test::escapesWithin;
 using apex::concurrency::test::Gate;
 using apex::concurrency::test::NullTaskOutcome;
 using apex::concurrency::test::runAroundNullDelegate;
@@ -240,6 +241,79 @@ TYPED_TEST(PoolContract, ShutdownWakesIdleWorkers) {
   crew.start([](Idle& state) { state.pool.shutdown(); });
   ASSERT_TRUE(crew.finish()) << "shutdown() did not return with two idle workers";
   EXPECT_FALSE(crew->pool.isValid());
+}
+
+/** @test A second shutdown() made while the first is still joining the workers returns at once
+ * and leaves the first to finish: one caller joins the workers. The pool's only worker is held
+ * inside a task, so no caller that joins can return before the gate opens. */
+TYPED_TEST(PoolContract, SecondShutdownReturnsWhileTheFirstStillWaits) {
+  struct Stopping : CrewState {
+    Gate gate;
+    std::atomic<std::uint32_t> probes{0};
+    std::atomic<int> returned{0};
+    TypeParam pool{1};
+  };
+  Crew<Stopping> crew;
+  ASSERT_EQ(crew->pool.tryEnqueue("gate", {&Gate::hold, &crew->gate}), PoolStatus::SUCCESS);
+  const bool HELD = settles([&]() { return crew->gate.holding.load() == 1; });
+
+  const auto STOP = [](Stopping& state) {
+    state.pool.shutdown();
+    state.returned.fetch_add(1, std::memory_order_acq_rel);
+  };
+  crew.start(STOP);
+  const bool STOPPING = settles([&]() {
+    return crew->pool.tryEnqueue("probe", {&countRun, &crew->probes}) == PoolStatus::POOL_STOPPED;
+  });
+  crew.start(STOP);
+  const bool ONE_RETURNED = settles([&]() { return crew->returned.load() == 1; });
+  const bool BOTH_RETURNED = escapesWithin([&]() { return crew->returned.load() == 2; });
+  const std::size_t WORKERS_MEANWHILE = crew->pool.workerCount();
+
+  crew->gate.open.store(true, std::memory_order_release);
+  ASSERT_TRUE(crew.finish()) << "a shutdown() call did not return once the worker was free";
+  EXPECT_TRUE(HELD);
+  EXPECT_TRUE(STOPPING) << "the pool went on taking work with a shutdown() in progress";
+  EXPECT_TRUE(ONE_RETURNED) << "a second shutdown() waited behind the first";
+  EXPECT_FALSE(BOTH_RETURNED) << "a shutdown() returned with the worker still inside a task";
+  EXPECT_EQ(WORKERS_MEANWHILE, 1U) << "the second shutdown() took the worker";
+  EXPECT_EQ(crew->returned.load(), 2);
+  EXPECT_EQ(crew->pool.workerCount(), 0U);
+}
+
+/** @test isValid() and workerCount() may be read on one thread while another stops the pool:
+ * every reading is the worker count or zero, and the two calls touch nothing shutdown() writes
+ * without synchronisation, which is what a ThreadSanitizer run of this case checks. */
+TYPED_TEST(PoolContract, ValidityAndWorkerCountAreReadableWhileThePoolStops) {
+  struct Watched : CrewState {
+    std::atomic<bool> stopReading{false};
+    std::atomic<std::uint32_t> readings{0};
+    std::atomic<std::uint32_t> neitherAllNorNone{0};
+    TypeParam pool{2};
+  };
+  Crew<Watched> crew;
+  crew.start([](Watched& state) {
+    while (!state.stopReading.load(std::memory_order_acquire) &&
+           !state.abandoned.load(std::memory_order_acquire)) {
+      const std::size_t COUNT = state.pool.workerCount();
+      if ((COUNT != 0 && COUNT != 2) || (state.pool.isValid() && COUNT == 0)) {
+        state.neitherAllNorNone.fetch_add(1, std::memory_order_acq_rel);
+      }
+      state.readings.fetch_add(1, std::memory_order_acq_rel);
+    }
+  });
+  const bool READING = settles([&]() { return crew->readings.load() > 0; });
+  crew.start([](Watched& state) { state.pool.shutdown(); });
+  const bool STOPPED = settles([&]() { return !crew->pool.isValid(); });
+  const std::uint32_t AT_STOP = crew->readings.load();
+  const bool READ_AFTER = settles([&]() { return crew->readings.load() > AT_STOP; });
+  crew->stopReading.store(true, std::memory_order_release);
+  ASSERT_TRUE(crew.finish());
+  EXPECT_TRUE(READING);
+  EXPECT_TRUE(STOPPED) << "the pool stayed valid after shutdown()";
+  EXPECT_TRUE(READ_AFTER);
+  EXPECT_EQ(crew->neitherAllNorNone.load(), 0U);
+  EXPECT_EQ(crew->pool.workerCount(), 0U);
 }
 
 /** @test Every enqueue reported as SUCCESS runs, including those racing shutdown(): a task a

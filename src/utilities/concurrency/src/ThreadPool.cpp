@@ -43,7 +43,11 @@ void ThreadPool::enqueueTask(const char* label, TaskFn task) {
 void ThreadPool::shutdown() noexcept {
   {
     // Set under the queue mutex, so a worker between its check and its wait cannot miss it.
+    // Only the call that sets it joins the workers.
     const std::lock_guard<std::mutex> LOCK(queueMutex_);
+    if (stop_) {
+      return;
+    }
     stop_ = true;
   }
   queueCv_.notify_all();

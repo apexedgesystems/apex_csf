@@ -270,43 +270,6 @@ TEST_F(ThreadPoolLockFreeTest, ShutdownWaitsForAProducerHoldingAClaimedCellAndRu
   EXPECT_EQ(scenario->pool.workerCount(), 0U);
 }
 
-/** @test A second shutdown() made while the first is still waiting for the workers returns at
- * once and leaves the first to finish: the workers are joined by one caller. */
-TEST_F(ThreadPoolLockFreeTest, SecondShutdownReturnsWhileTheFirstStillWaits) {
-  Held<ShutdownScenario> scenario(1U, 8U);
-  const auto CLAIMED = Access::claimCell(scenario->pool); // keeps the worker, and the first caller
-  ASSERT_TRUE(CLAIMED);
-  Stopper first(scenario.share());
-  ASSERT_TRUE(settles(
-      [&]() {
-        return scenario->pool.tryEnqueue("probe", {&countRun, &scenario->probes}) ==
-               PoolStatus::POOL_STOPPED;
-      },
-      BOUND));
-
-  const auto SECOND_RETURNED = std::make_shared<std::atomic<bool>>(false);
-  std::thread second([held = scenario.share(), SECOND_RETURNED]() {
-    held->pool.shutdown();
-    SECOND_RETURNED->store(true, std::memory_order_release);
-  });
-  const bool RETURNED =
-      settles([&]() { return SECOND_RETURNED->load(std::memory_order_acquire); }, BOUND);
-  if (RETURNED) {
-    second.join();
-  } else {
-    second.detach();
-  }
-  ASSERT_TRUE(RETURNED) << "a second shutdown() waited behind the first";
-  EXPECT_FALSE(first.returned()) << "the first shutdown() returned with a claimed cell not stored";
-  EXPECT_EQ(scenario->pool.workerCount(), 1U) << "the second shutdown() took the worker";
-
-  Access::storeTask(scenario->pool, CLAIMED, "late", {&countRun, &scenario->executed});
-  ASSERT_TRUE(first.returnsWithin(BOUND)) << "the first shutdown() did not return";
-  scenario.settled();
-  EXPECT_EQ(scenario->executed.load(std::memory_order_acquire), 1U);
-  EXPECT_EQ(scenario->pool.workerCount(), 0U);
-}
-
 /** @test shutdown() returns when every worker is asleep on a wake word that the publication
  * counter has since come back to: its mark is a bit the counter never touches, so no turn of the
  * counter makes the word equal a saved one.

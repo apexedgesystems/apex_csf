@@ -124,18 +124,22 @@ public:
   PoolBase& operator=(PoolBase&&) = delete;
 
   /**
-   * @brief Check if pool was constructed successfully.
-   * @return True if at least one worker thread is running.
-   * @note RT-safe: Checks worker count.
+   * @brief Check if the pool has its workers.
+   * @return True from a construction that started every worker until
+   *         shutdown() has joined them.
+   * @note RT-safe: one atomic load. Safe beside shutdown() on another thread.
    */
-  [[nodiscard]] bool isValid() const noexcept { return !workers_.empty(); }
+  [[nodiscard]] bool isValid() const noexcept { return workerCount() != 0; }
 
   /**
    * @brief Get the number of worker threads.
-   * @return Number of workers (0 if construction failed).
-   * @note RT-safe: Returns stored size.
+   * @return The constructor's count while the pool is valid; 0 when
+   *         construction failed and once shutdown() has joined the workers.
+   * @note RT-safe: one atomic load. Safe beside shutdown() on another thread.
    */
-  [[nodiscard]] std::size_t workerCount() const noexcept { return workers_.size(); }
+  [[nodiscard]] std::size_t workerCount() const noexcept {
+    return running_.load(std::memory_order_acquire);
+  }
 
   /**
    * @brief Check if any worker is currently executing a task.
@@ -241,7 +245,8 @@ protected:
 private:
   void recordFailure(const char* label, std::uint8_t code);
 
-  std::vector<std::thread> workers_;           ///< Worker threads.
+  std::vector<std::thread> workers_;    ///< Worker threads; the owner's, in start-up and join.
+  std::atomic<std::size_t> running_{0}; ///< Workers of a valid pool; zero otherwise.
   std::atomic<std::size_t> configFailures_{0}; ///< Workers with a setting that did not apply.
 
   std::vector<WorkerTally> tallies_; ///< One per worker, sized once at construction.

@@ -276,14 +276,23 @@ when the constructor returns; the workers block SIGINT, SIGTERM, SIGQUIT,
 SIGHUP and SIGPIPE, and are created with them blocked (`WorkerSignalScope`,
 which any code starting a worker-like thread can hold around the creation).
 
+#### Shutdown
+
+`shutdown()` stops the pool taking work, runs every task still queued and
+joins the workers; the destructor is a `shutdown()` call. A second
+`shutdown()` call returns at once, whether or not the first has finished:
+only the first caller may take its return as the workers having stopped.
+`isValid()` and `workerCount()` may be read from another thread while the
+pool stops; they turn false and 0 once the workers are joined.
+
 #### RT-Safety
 
 | Method                   | RT-Safe | Reason                         |
 | ------------------------ | ------- | ------------------------------ |
 | `ThreadPool()`           | No      | Spawns threads                 |
 | `~ThreadPool()`          | No      | Joins threads                  |
-| `isValid()`              | Yes     | Checks stored size             |
-| `workerCount()`          | Yes     | Returns stored size            |
+| `isValid()`              | Yes     | Atomic load                    |
+| `workerCount()`          | Yes     | Atomic load                    |
 | `workerConfigFailures()` | Yes     | Atomic load                    |
 | `enqueueTask()`          | No      | Mutex lock, queue may allocate |
 | `tryEnqueue()`           | No      | Mutex lock, queue may allocate |
@@ -382,8 +391,8 @@ calls in progress at once.
 | ------------------------ | ------- | ------------------------------------------------------------------------------------------------- |
 | `ThreadPoolLockFree()`   | No      | Spawns threads, allocates queue                                                                   |
 | `~ThreadPoolLockFree()`  | No      | Joins threads                                                                                     |
-| `isValid()`              | Yes     | Checks stored size                                                                                |
-| `workerCount()`          | Yes     | Returns stored size                                                                               |
+| `isValid()`              | Yes     | Atomic load                                                                                       |
+| `workerCount()`          | Yes     | Atomic load                                                                                       |
 | `capacity()`             | Yes     | Returns queue capacity                                                                            |
 | `workerConfigFailures()` | Yes     | Atomic load                                                                                       |
 | `tryEnqueue()`           | Depends | No allocation or pool mutex; may issue a futex wake for an idle worker; no per-caller retry bound |

@@ -78,6 +78,10 @@ public:
 
   /**
    * @brief Signal shutdown and join all worker threads.
+   *
+   * A second call returns at once, whether or not the first has finished:
+   * only the first caller may take its return as the workers having stopped.
+   *
    * @note NOT RT-safe: Joins threads, blocks until queue is drained.
    */
   void shutdown() noexcept;

@@ -55,7 +55,11 @@ bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, Wo
   configured.wait();
   // A pool asked for no workers runs nothing: it is refused like one whose
   // workers could not start.
-  return WORKERS != 0 && started == WORKERS;
+  if (WORKERS == 0 || started != WORKERS) {
+    return false;
+  }
+  running_.store(WORKERS, std::memory_order_release);
+  return true;
 }
 
 void PoolBase::joinWorkers() noexcept {
@@ -64,6 +68,7 @@ void PoolBase::joinWorkers() noexcept {
     worker.join();
   }
   workers_.clear();
+  running_.store(0, std::memory_order_release);
 }
 
 std::queue<TaskError> PoolBase::collectErrors() {
