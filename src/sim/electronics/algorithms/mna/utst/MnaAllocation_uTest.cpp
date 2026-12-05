@@ -5,6 +5,12 @@
  *
  * The global operator new of this binary counts while a test has it armed.
  * These tests are a binary of their own for that reason.
+ *
+ * Notes:
+ *  - The thread sanitizer supplies the global allocation functions of every
+ *    binary it instruments, and a second definition does not link. In that
+ *    build the replacement is absent, allocationCountAvailable() is false
+ *    and every case skips.
  */
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
@@ -17,11 +23,31 @@
 #include <new>
 #include <vector>
 
+// 1 where this binary replaces the global allocation functions, 0 under the
+// thread sanitizer (GCC names that build with a macro, Clang with a feature).
+#if !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define APEX_ALLOCATION_COUNT 0
+#endif
+#endif
+#ifndef APEX_ALLOCATION_COUNT
+#define APEX_ALLOCATION_COUNT 1
+#endif
+#else
+#define APEX_ALLOCATION_COUNT 0
+#endif
+
 using sim::electronics::algorithms::mna::MnaSolveWorkspace;
 using sim::electronics::algorithms::mna::MnaSystem;
 using sim::electronics::algorithms::mna::MnaSystemSparse;
 
 namespace {
+
+/// Whether this binary replaces the global allocation functions.
+[[nodiscard]] constexpr bool allocationCountAvailable() noexcept {
+  return APEX_ALLOCATION_COUNT != 0;
+}
 
 bool armed = false;
 std::size_t allocations = 0;
@@ -64,6 +90,8 @@ constexpr std::size_t NETS = 40;
 
 // Every form of the global allocation functions is replaced, so that what
 // one of them allocates another of them frees.
+
+#if APEX_ALLOCATION_COUNT
 
 namespace {
 
@@ -139,6 +167,8 @@ void operator delete[](void* memory, std::align_val_t /*alignment*/,
   std::free(memory);
 }
 
+#endif // APEX_ALLOCATION_COUNT
+
 /* ----------------------------- Tests ----------------------------- */
 
 /**
@@ -147,6 +177,9 @@ void operator delete[](void* memory, std::align_val_t /*alignment*/,
  *       allocate nothing, the first time as the second.
  */
 TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
   MnaSystemSparse mna(NETS);
   stampLadder(mna, NETS, 10.0);
   ASSERT_TRUE(mna.factorize());
@@ -177,6 +210,9 @@ TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve
  *       prepared workspace allocate nothing, the first time as the second.
  */
 TEST(MnaAllocationTest, DenseSolveIntoPreparedWorkspaceAllocatesNothing) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
   MnaSystem mna(NETS);
   MnaSolveWorkspace workspace;
   workspace.prepare(NETS + 1);
