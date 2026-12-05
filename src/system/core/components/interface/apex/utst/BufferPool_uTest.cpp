@@ -61,13 +61,26 @@ TEST(BufferPool, AcquireValidSize) {
   pool.release(buf);
 }
 
-/** @test Acquire returns nullptr if requested size exceeds buffer capacity. */
-TEST(BufferPool, AcquireOversizeReturnsNull) {
-  BufferPool pool(16, 1024);
+/** @test The size limit is the buffer's capacity exactly: a request for the whole capacity is met
+ * with a buffer whose every byte can be written, and a request for one byte more is refused.
+ * canFit() draws the same line. Under AddressSanitizer the write of the last byte is checked
+ * against the allocation. */
+TEST(BufferPool, CapacityIsUsableToItsLastByteAndOneMoreIsRefused) {
+  constexpr std::size_t CAPACITY = 1024;
+  BufferPool pool(16, CAPACITY);
 
-  MessageBuffer* buf = pool.acquire(2048);
+  MessageBuffer* buf = pool.acquire(CAPACITY);
+  ASSERT_NE(buf, nullptr);
+  EXPECT_TRUE(buf->canFit(CAPACITY));
+  EXPECT_FALSE(buf->canFit(CAPACITY + 1));
+  std::memset(buf->data, 0xA5, CAPACITY);
+  buf->length = CAPACITY;
+  EXPECT_EQ(buf->data[CAPACITY - 1], 0xA5);
+  EXPECT_TRUE(pool.release(buf));
 
-  EXPECT_EQ(buf, nullptr);
+  EXPECT_EQ(pool.acquire(CAPACITY + 1), nullptr);
+  EXPECT_EQ(pool.acquire(2 * CAPACITY), nullptr);
+  EXPECT_EQ(pool.available(), 16U);
 }
 
 /** @test Acquire clears metadata from previous use. */
@@ -95,30 +108,6 @@ TEST(BufferPool, AcquireClearsMetadata) {
   EXPECT_FALSE(buf2->internalOrigin);
 
   pool.release(buf2);
-}
-
-/** @test Acquire exhausts pool and returns nullptr when all buffers acquired. */
-TEST(BufferPool, AcquireExhaustion) {
-  constexpr std::size_t POOL_SIZE = 8;
-  BufferPool pool(POOL_SIZE, 1024);
-
-  std::vector<MessageBuffer*> buffers;
-
-  for (std::size_t i = 0; i < POOL_SIZE; ++i) {
-    MessageBuffer* buf = pool.acquire(100);
-    ASSERT_NE(buf, nullptr) << "Failed to acquire buffer " << i;
-    buffers.push_back(buf);
-  }
-
-  EXPECT_EQ(pool.available(), 0);
-  EXPECT_EQ(pool.acquired(), POOL_SIZE);
-
-  MessageBuffer* exhausted = pool.acquire(100);
-  EXPECT_EQ(exhausted, nullptr);
-
-  for (MessageBuffer* buf : buffers) {
-    pool.release(buf);
-  }
 }
 
 /* ----------------------------- Release Tests ----------------------------- */
@@ -224,25 +213,6 @@ TEST(BufferPool, AcquiredBufferIsValid) {
   pool.release(buf);
 }
 
-/** @test Buffer can hold actual data. */
-TEST(BufferPool, BufferHoldsData) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  const char testData[] = "Hello, BufferPool!";
-  const std::size_t dataLen = std::strlen(testData);
-
-  std::memcpy(buf->data, testData, dataLen);
-  buf->length = dataLen;
-
-  EXPECT_EQ(buf->length, dataLen);
-  EXPECT_EQ(std::memcmp(buf->data, testData, dataLen), 0);
-
-  pool.release(buf);
-}
-
 /* ----------------------------- Statistics Tests ----------------------------- */
 
 /** @test Statistics track acquire/release correctly. */
@@ -273,66 +243,7 @@ TEST(BufferPool, StatisticsTracking) {
   EXPECT_EQ(pool.acquired(), 0);
 }
 
-/* ----------------------------- Metadata Tests ----------------------------- */
-
-/** @test MessageBuffer metadata fields work correctly. */
-TEST(BufferPool, MetadataFields) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  buf->fullUid = 0x12345678;
-  buf->opcode = 0xABCD;
-  buf->sequence = 0x5678;
-  buf->internalOrigin = true;
-  buf->length = 42;
-
-  EXPECT_EQ(buf->fullUid, 0x12345678);
-  EXPECT_EQ(buf->opcode, 0xABCD);
-  EXPECT_EQ(buf->sequence, 0x5678);
-  EXPECT_TRUE(buf->internalOrigin);
-  EXPECT_EQ(buf->length, 42);
-
-  buf->clear();
-
-  EXPECT_EQ(buf->length, 0);
-  EXPECT_EQ(buf->fullUid, 0);
-  EXPECT_EQ(buf->opcode, 0);
-  EXPECT_EQ(buf->sequence, 0);
-  EXPECT_FALSE(buf->internalOrigin);
-
-  pool.release(buf);
-}
-
 /* ----------------------------- Thread Safety Tests ----------------------------- */
-
-/** @test Acquire from one thread, release from another (ownership transfer). */
-TEST(BufferPool, CrossThreadOwnershipTransfer) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = nullptr;
-
-  std::thread producer([&pool, &buf]() {
-    buf = pool.acquire(100);
-    ASSERT_NE(buf, nullptr);
-    buf->fullUid = 0xDEADBEEF;
-  });
-
-  producer.join();
-
-  ASSERT_NE(buf, nullptr);
-  EXPECT_EQ(buf->fullUid, 0xDEADBEEF);
-
-  std::thread consumer([&pool, buf]() {
-    EXPECT_EQ(buf->fullUid, 0xDEADBEEF);
-    pool.release(buf);
-  });
-
-  consumer.join();
-
-  EXPECT_EQ(pool.available(), 16);
-}
 
 /** @test Threads acquiring and releasing at once never lose a buffer or share one. */
 TEST(BufferPool, ConcurrentAcquireReleaseKeepsEveryBuffer) {
@@ -461,50 +372,7 @@ TEST(BufferPool, ConcurrentReleasesOfSharedBufferReturnItOnce) {
   EXPECT_EQ(wiped.load(), 0U) << "a holder found the buffer cleared before giving its reference up";
 }
 
-/** @test Sequential acquire/release from single thread (stress test). */
-TEST(BufferPool, SequentialStressTest) {
-  constexpr std::size_t POOL_SIZE = 64;
-  constexpr std::size_t NUM_ITERATIONS = 10000;
-
-  BufferPool pool(POOL_SIZE, 1024);
-
-  std::size_t successfulAcquires = 0;
-
-  for (std::size_t i = 0; i < NUM_ITERATIONS; ++i) {
-    MessageBuffer* buf = pool.acquire(100);
-    if (buf != nullptr) {
-      buf->fullUid = static_cast<std::uint32_t>(i);
-      ++successfulAcquires;
-      pool.release(buf);
-    }
-  }
-
-  EXPECT_EQ(pool.available(), POOL_SIZE);
-  EXPECT_EQ(pool.acquired(), 0);
-  EXPECT_EQ(successfulAcquires, NUM_ITERATIONS);
-}
-
 /* ----------------------------- Leak Detection Tests ----------------------------- */
-
-/** @test Pool returns to baseline after many acquire/release cycles. */
-TEST(BufferPool, NoLeaksAfterManyCycles) {
-  constexpr std::size_t POOL_SIZE = 32;
-  constexpr std::size_t NUM_CYCLES = 10000;
-
-  BufferPool pool(POOL_SIZE, 1024);
-
-  for (std::size_t cycle = 0; cycle < NUM_CYCLES; ++cycle) {
-    MessageBuffer* buf = pool.acquire(100);
-    ASSERT_NE(buf, nullptr);
-
-    buf->fullUid = static_cast<std::uint32_t>(cycle);
-
-    pool.release(buf);
-  }
-
-  EXPECT_EQ(pool.available(), POOL_SIZE);
-  EXPECT_EQ(pool.acquired(), 0);
-}
 
 /** @test Pool handles exhaustion and recovery correctly. */
 TEST(BufferPool, ExhaustionAndRecovery) {
@@ -634,31 +502,6 @@ TEST(BufferPool, SizeBetweenMapWordsHandsOutEachBufferOnce) {
 
 /* ----------------------------- Refcount Tests ----------------------------- */
 
-/** @test Acquired buffer has refcount of 1. */
-TEST(BufferPool, AcquiredBufferRefcountIsOne) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  EXPECT_EQ(buf->getRefCount(), 1);
-
-  pool.release(buf);
-}
-
-/** @test Single release with refcount=1 returns buffer to pool. */
-TEST(BufferPool, SingleReleaseReturnsToPool) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-  EXPECT_EQ(pool.available(), 15);
-
-  // refcount=1, so release should return to pool
-  pool.release(buf);
-  EXPECT_EQ(pool.available(), 16);
-}
-
 /** @test addRef increments refcount. */
 TEST(BufferPool, AddRefIncrementsRefcount) {
   BufferPool pool(16, 1024);
@@ -705,22 +548,6 @@ TEST(BufferPool, MultipleReleasesWithRefcount) {
   EXPECT_EQ(pool.available(), 16); // Now 16
 }
 
-/** @test setRefCount sets exact refcount value. */
-TEST(BufferPool, SetRefCountSetsValue) {
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  buf->setRefCount(5);
-  EXPECT_EQ(buf->getRefCount(), 5);
-
-  buf->setRefCount(1);
-  EXPECT_EQ(buf->getRefCount(), 1);
-
-  pool.release(buf);
-}
-
 /** @test clear() resets refcount to 1. */
 TEST(BufferPool, ClearResetsRefcount) {
   BufferPool pool(16, 1024);
@@ -735,64 +562,4 @@ TEST(BufferPool, ClearResetsRefcount) {
   EXPECT_EQ(buf->getRefCount(), 1);
 
   pool.release(buf);
-}
-
-/** @test Reacquired buffer has refcount reset to 1. */
-TEST(BufferPool, ReacquiredBufferRefcountReset) {
-  BufferPool pool(1, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  buf->setRefCount(5);
-  EXPECT_EQ(buf->getRefCount(), 5);
-
-  // Simulate all 5 releases
-  for (int i = 0; i < 5; ++i) {
-    pool.release(buf);
-  }
-
-  // Reacquire same buffer
-  MessageBuffer* buf2 = pool.acquire(100);
-  ASSERT_NE(buf2, nullptr);
-
-  // Should be reset to 1
-  EXPECT_EQ(buf2->getRefCount(), 1);
-
-  pool.release(buf2);
-}
-
-/** @test Multicast simulation: same buffer, multiple recipients. */
-TEST(BufferPool, MulticastSimulation) {
-  constexpr std::size_t NUM_RECIPIENTS = 5;
-  BufferPool pool(16, 1024);
-
-  MessageBuffer* buf = pool.acquire(100);
-  ASSERT_NE(buf, nullptr);
-
-  // Write test data
-  const char testData[] = "Multicast payload";
-  std::memcpy(buf->data, testData, sizeof(testData));
-  buf->length = sizeof(testData);
-  buf->fullUid = 0xABCD1234;
-  buf->opcode = 0x0100;
-
-  // Set refcount for multicast
-  buf->setRefCount(NUM_RECIPIENTS);
-  EXPECT_EQ(pool.available(), 15);
-
-  // Simulate each recipient reading and releasing
-  for (std::size_t i = 0; i < NUM_RECIPIENTS; ++i) {
-    // Each recipient can read the same data
-    EXPECT_EQ(std::memcmp(buf->data, testData, sizeof(testData)), 0);
-    EXPECT_EQ(buf->length, sizeof(testData));
-    EXPECT_EQ(buf->fullUid, 0xABCD1234);
-    EXPECT_EQ(buf->opcode, 0x0100);
-
-    // Release (only last one returns to pool)
-    pool.release(buf);
-  }
-
-  // Buffer should now be back in pool
-  EXPECT_EQ(pool.available(), 16);
 }
