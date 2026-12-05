@@ -1374,6 +1374,11 @@ reading the size (`SizeReader.hpp`), an element that counts its copies and
 moves (`MoveTracking.hpp`) and one that checks its alignment
 (`AlignProbe.hpp`).
 
+The benchmark's contended cases run through `ptst/support/Contended.hpp`:
+the threads start before the measurement, the figure is one thread's time
+per operation, and each thread reports how many of its operations succeeded.
+The interface library's benchmark uses the same header.
+
 ---
 
 ## 10. See Also

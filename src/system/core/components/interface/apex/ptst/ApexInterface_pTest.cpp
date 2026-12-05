@@ -29,6 +29,7 @@
 #include "src/utilities/compatibility/inc/compat_span.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
 #include "src/utilities/concurrency/inc/SPSCQueue.hpp"
+#include "src/utilities/concurrency/ptst/support/Contended.hpp"
 
 #include <gtest/gtest.h>
 
@@ -55,6 +56,10 @@ using system_core::interface::BufferPool;
 using system_core::interface::ComponentQueues;
 using system_core::interface::MessageBuffer;
 using system_core::interface::QueueManager;
+
+using apex::concurrency::perf::ContendedResult;
+using apex::concurrency::perf::measureContended;
+using apex::concurrency::perf::timedCalls;
 
 /* ----------------------------- Helpers ----------------------------- */
 
@@ -89,13 +94,18 @@ PERF_TEST(BufferPoolPerf, AcquireReleaseCycle) {
 
   BufferPool pool(128, 4096);
 
+  std::size_t returned = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(64);
-    pool.release(buf);
+    returned += pool.release(buf) ? 1U : 0U;
   };
 
   perf.warmup(fn);
+  returned = 0;
   perf.throughputLoop(fn, "BufferPool_AcquireRelease");
+
+  EXPECT_EQ(returned, timedCalls(perf)) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure acquire + memcpy + release (simulates real payload fill). */
@@ -120,9 +130,12 @@ PERF_TEST(BufferPoolPerf, AcquireCopyRelease) {
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireCopyRelease_256B");
+
+  // A call that got no buffer would have written through a null pointer.
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
-/** @brief Measure acquire/release under contention (exhaust and refill cycle). */
+/** @brief Measure a batch that takes every buffer of the pool and returns them all. */
 PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   UB_PERF_GUARD(perf);
 
@@ -130,19 +143,26 @@ PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   BufferPool pool(BATCH_SIZE, 512);
   std::array<MessageBuffer*, BATCH_SIZE> acquired{};
 
+  std::size_t returned = 0;
   auto fn = [&]() {
     // Acquire all buffers.
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
       acquired[i] = pool.acquire(64);
     }
     // Release all buffers.
+    std::size_t batch = 0;
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
-      pool.release(acquired[i]);
+      batch += pool.release(acquired[i]) ? 1U : 0U;
     }
+    returned += batch;
   };
 
   perf.warmup(fn);
+  returned = 0;
   perf.throughputLoop(fn, "BufferPool_Batch32_AcquireRelease");
+
+  EXPECT_EQ(returned, timedCalls(perf) * BATCH_SIZE) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure refcount decrement path (multicast release). */
@@ -163,37 +183,40 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_RefcountRelease_4x");
+
+  // A call that got no buffer would have written through a null pointer.
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /**
- * @brief Measure acquire/release with `--threads N` threads working one pool.
+ * @brief Measure acquire/release with `--threads N` threads working one pool, four when the
+ *        flag is not given.
  *
- * The pool is larger than the thread count, so an acquire finds a buffer unless buffers have
- * been lost; the case fails when the pool does not end full.
+ * The threads start before the measurement, so the figure is one thread's time for an acquire
+ * and a release while the others do the same. The pool is larger than the thread count, so an
+ * acquire finds a buffer unless buffers have been lost; the case fails when one did not, or
+ * when the pool does not end full.
  */
 PERF_TEST(BufferPoolPerf, ContendedAcquireRelease) {
   UB_PERF_GUARD(perf);
 
   BufferPool pool(128, 512);
-  std::atomic<std::size_t> exhausted{0};
 
-  auto result = perf.contentionRun(
+  const ContendedResult RESULT = measureContended(
+      perf,
       [&] {
         MessageBuffer* buf = pool.acquire(64);
-        if (buf == nullptr) {
-          exhausted.fetch_add(1U, std::memory_order_relaxed);
-          return;
-        }
-        pool.release(buf);
+        return pool.release(buf);
       },
       "contended");
 
-  std::printf("\nBufferPool contended (%d threads): %.0f calls/s, %zu found the pool empty, "
-              "%zu of %zu buffers in the pool afterwards\n",
-              perf.threads(), result.callsPerSecond, exhausted.load(), pool.available(),
-              pool.size());
+  const double NS = (RESULT.perf.callsPerSecond > 0.0) ? 1e9 / RESULT.perf.callsPerSecond : 0.0;
+  std::printf("\nBufferPool contended (%d threads): %.1f ns per acquire+release of one thread, "
+              "%llu of %llu calls got a buffer, %zu of %zu buffers in the pool afterwards\n",
+              perf.threads(), NS, static_cast<unsigned long long>(RESULT.succeeded),
+              static_cast<unsigned long long>(RESULT.attempted), pool.available(), pool.size());
   EXPECT_EQ(pool.available(), pool.size());
-  EXPECT_EQ(exhausted.load(), 0U);
+  EXPECT_EQ(RESULT.succeeded, RESULT.attempted) << "an acquire found the pool empty";
 }
 
 /* ----------------------------- Queue Benchmarks ----------------------------- */
@@ -205,16 +228,21 @@ PERF_TEST(QueuePerf, SPSCPushPop) {
   apex::concurrency::SPSCQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
+  std::size_t returned = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
-    (void)queue.tryPush(buf);
+    const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
-    (void)queue.tryPop(out);
-    pool.release(out);
+    const bool POPPED = queue.tryPop(out);
+    returned += static_cast<std::size_t>(PUSHED & POPPED & pool.release(out));
   };
 
   perf.warmup(fn);
+  returned = 0;
   perf.throughputLoop(fn, "SPSCQueue_PushPop_Pointer");
+
+  EXPECT_EQ(returned, timedCalls(perf)) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure LockFreeQueue (MPMC) push/pop with MessageBuffer pointers. */
@@ -224,16 +252,21 @@ PERF_TEST(QueuePerf, MPMCPushPop) {
   apex::concurrency::LockFreeQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
+  std::size_t returned = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
-    (void)queue.tryPush(buf);
+    const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
-    (void)queue.tryPop(out);
-    pool.release(out);
+    const bool POPPED = queue.tryPop(out);
+    returned += static_cast<std::size_t>(PUSHED & POPPED & pool.release(out));
   };
 
   perf.warmup(fn);
+  returned = 0;
   perf.throughputLoop(fn, "MPMCQueue_PushPop_Pointer");
+
+  EXPECT_EQ(returned, timedCalls(perf)) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure QueueManager lookup by fullUid (hash map access). */
@@ -926,5 +959,16 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
   EXPECT_EQ(chain.iface.txDropCount(), 0U)
       << "pipe must absorb 8 ticks x 32 frames between flushes";
 }
+
+namespace {
+
+/// Sets this binary's thread default before PERF_MAIN()'s main() parses the flags, so
+/// `--threads` overrides it: the contended case with one thread has nobody to contend with.
+const bool THREAD_DEFAULT_SET = []() noexcept {
+  ub::detail::perfConfigSingleton().threads = 4;
+  return true;
+}();
+
+} // namespace
 
 PERF_MAIN()
