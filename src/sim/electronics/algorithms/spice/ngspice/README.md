@@ -86,16 +86,22 @@ in.
   returns success for a netlist it took and for a command it ran, whatever
   became of either, so the wrapper reads ngspice's messages and reports
   these as failures, keeping nothing to read:
-  - **A netlist ngspice could not read** (an element it cannot parse, a
-    model it does not have, a file it cannot include, no `.end`, a command
-    of its control section that fails): `ERROR_NETLIST_LOAD_FAILED`.
-  - **A netlist ngspice read in part.** A resistor, capacitor or inductor
-    line it cannot use, or an initial condition on a node that is not
-    there, is left out with a warning that says "ignored", and what remains
-    is another circuit: `ERROR_NETLIST_LOAD_FAILED`.
+  - **A netlist ngspice reports an error for** (an element it cannot
+    parse, a model it does not have, a file it cannot include, no `.end`,
+    a command of its control section that fails or that it does not
+    have): `ERROR_NETLIST_LOAD_FAILED`.
+  - **A netlist ngspice says it read in part.** A resistor, capacitor or
+    inductor line it cannot use, or an initial condition on a node that is
+    not there, is left out with a warning that says "ignored", and what
+    remains is another circuit: `ERROR_NETLIST_LOAD_FAILED`.
   - **An analysis ngspice abandoned** (a singular matrix, a transient
     whose step became too small, a stop time or step it refuses):
     `ERROR_SIMULATION_FAILED`.
+  - **A transient that did not reach its stop time.** A breakpoint in the
+    netlist's control section pauses a run partway. A transient is passed
+    on only when its last time is the stop time that was asked for and
+    every vector has a value at every time: `ERROR_SIMULATION_FAILED`,
+    with no part of the waveform kept.
   - **An operating point taken from ngspice's transient fallback.** When
     no iteration finds the operating point, ngspice runs a transient for a
     fixed time, takes where it ended and calls that a success. It need not
@@ -103,12 +109,19 @@ in.
     partly charged. `ERROR_SIMULATION_FAILED`, for the operating point and
     for a transient that would start from it. Loosen the tolerances asked
     of ngspice until its iteration converges instead.
+- **Only what ngspice reports.** The wrapper sees what libngspice says
+  and what it hands back, no more. What ngspice leaves out of a netlist
+  without a message is not detected: an option it does not know is
+  dropped in silence and the netlist loads. `OK` from a load means that
+  ngspice reported no error and no omission, not that every feature the
+  netlist asks for was applied.
 - **One circuit, and the results are its own.** libngspice is one
   simulator for the process and holds one circuit. A load drops the
   circuit before it and the wrapper's results, whether or not the new
   netlist loads; an analysis drops the results of the analysis before it,
-  whether or not it solves. The wrapper that loaded last has the circuit:
-  an analysis on another wrapper returns `ERROR_NOT_INITIALIZED`.
+  whether or not it solves or is refused. The wrapper that loaded last has
+  the circuit: an analysis on another wrapper returns
+  `ERROR_NOT_INITIALIZED` and leaves that wrapper nothing to read.
 - **A netlist can end the library's use.** A control section can tell
   libngspice to quit, as decks written for batch runs do, and libngspice
   exits by itself on an error it does not recover from, such as a
@@ -147,29 +160,29 @@ const char* toString(NgspiceStatus status) noexcept;
 
 #### API
 
-| Method                             | Description                                                          | RT-Safe |
-| ---------------------------------- | -------------------------------------------------------------------- | ------- |
-| `isLibngspiceAvailable()` (static) | Whether libngspice is linked                                         | Yes     |
-| `loadNetlist(path)`                | Load a netlist from a file                                           | No      |
-| `loadNetlistFromString(s)`         | Load a netlist from an in-memory string; its first line is the title | No      |
-| `runDcOperatingPoint()`            | Solve the operating point by iteration                               | No      |
-| `runTransient(tStop, tStep)`       | Solve a transient to `tStop` from such an operating point            | No      |
-| `getNodeVoltage(name, v)`          | Read one node's voltage; after a transient, at its last time         | No      |
-| `getAllNodeVoltages()`             | Read every node's voltage and every source's current                 | No      |
-| `getNodeWaveform(name, ts, vs)`    | Read a transient waveform                                            | No      |
-| `getVersion()`                     | The linked library's version as it reports it, e.g. `ngspice-42`     | No      |
-| `clear()`                          | Drop the results and, if this wrapper has it, the circuit            | No      |
+| Method                             | Description                                                                     | RT-Safe |
+| ---------------------------------- | ------------------------------------------------------------------------------- | ------- |
+| `isLibngspiceAvailable()` (static) | Whether libngspice is linked                                                    | Yes     |
+| `loadNetlist(path)`                | Load a netlist from a file                                                      | No      |
+| `loadNetlistFromString(s)`         | Load a netlist from an in-memory string; its first line is the title            | No      |
+| `runDcOperatingPoint()`            | Solve the operating point by iteration                                          | No      |
+| `runTransient(tStop, tStep)`       | Solve a transient from such an operating point; `OK` only if it reached `tStop` | No      |
+| `getNodeVoltage(name, v)`          | Read one node's voltage; after a transient, at its last time                    | No      |
+| `getAllNodeVoltages()`             | Read every node's voltage and every source's current                            | No      |
+| `getNodeWaveform(name, ts, vs)`    | Read a transient waveform                                                       | No      |
+| `getVersion()`                     | The linked library's version as it reports it, e.g. `ngspice-42`                | No      |
+| `clear()`                          | Drop the results and, if this wrapper has it, the circuit                       | No      |
 
 What each status means:
 
-| Status                           | Returned when                                                                                 |
-| -------------------------------- | --------------------------------------------------------------------------------------------- |
-| `OK`                             | ngspice read every line of the netlist; it solved the analysis; the name is there             |
-| `ERROR_NOT_INITIALIZED`          | An analysis is asked of a wrapper that has no circuit loaded                                  |
-| `ERROR_NETLIST_LOAD_FAILED`      | The file cannot be read, the netlist has no element, or ngspice did not read all of it        |
-| `ERROR_SIMULATION_FAILED`        | ngspice abandoned the analysis, or fell back on its transient operating point                 |
-| `ERROR_NODE_NOT_FOUND`           | The last analysis solved no node of that name, or failed, or none has run                     |
-| `ERROR_LIBNGSPICE_NOT_AVAILABLE` | The build has no libngspice: every load and analysis. libngspice has exited: every later load |
+| Status                           | Returned when                                                                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `OK`                             | ngspice reported no error and no omission reading the netlist; it ran the analysis to its end and solved it; the name is there |
+| `ERROR_NOT_INITIALIZED`          | An analysis is asked of a wrapper that has no circuit loaded                                                                   |
+| `ERROR_NETLIST_LOAD_FAILED`      | The file cannot be read, the netlist has no element, or ngspice did not read all of it                                         |
+| `ERROR_SIMULATION_FAILED`        | ngspice abandoned the analysis, or fell back on its transient operating point                                                  |
+| `ERROR_NODE_NOT_FOUND`           | The last analysis solved no node of that name, or failed, or none has run                                                      |
+| `ERROR_LIBNGSPICE_NOT_AVAILABLE` | The build has no libngspice: every load and analysis. libngspice has exited: every later load                                  |
 
 The results hold every vector of the analysis. Besides node voltages that
 is the current through each voltage source, in amperes, under
