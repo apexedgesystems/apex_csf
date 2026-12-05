@@ -42,6 +42,16 @@ struct Recorded {
   int id;
 };
 
+/// Builds five recorded slots with a constructor that throws at the fourth.
+void buildThrowingAtSlotThree() {
+  RingStorage<Recorded> storage(5, [](void* where, std::size_t i) {
+    if (i == 3) {
+      throw std::runtime_error("slot 3");
+    }
+    ::new (where) Recorded(static_cast<int>(i));
+  });
+}
+
 } // namespace
 
 /* ----------------------------- Construction Tests ----------------------------- */
@@ -77,15 +87,7 @@ TEST(RingStorageTest, ConstructsInOrderAndDestroysInReverse) {
  * and the exception reaches the caller. */
 TEST(RingStorageTest, ThrowingSlotConstructorUnwindsWhatWasBuilt) {
   Recorded::reset();
-  const auto BUILD = []() {
-    RingStorage<Recorded> storage(5, [](void* where, std::size_t i) {
-      if (i == 3) {
-        throw std::runtime_error("slot 3");
-      }
-      ::new (where) Recorded(static_cast<int>(i));
-    });
-  };
-  EXPECT_THROW(BUILD(), std::runtime_error);
+  EXPECT_THROW(buildThrowingAtSlotThree(), std::runtime_error);
   EXPECT_EQ(Recorded::built(), (std::vector<int>{0, 1, 2}));
   EXPECT_EQ(Recorded::destroyed(), (std::vector<int>{2, 1, 0}));
 }
@@ -114,15 +116,7 @@ TEST(RingStorageTest, ReleasesItsBlockOnDestructionAndOnAThrowingConstructor) {
   }
   EXPECT_EQ(alignedArraysLive(), BEFORE) << "the destructor kept the block";
 
-  const auto BUILD = []() {
-    RingStorage<Recorded> storage(5, [](void* where, std::size_t i) {
-      if (i == 3) {
-        throw std::runtime_error("slot 3");
-      }
-      ::new (where) Recorded(static_cast<int>(i));
-    });
-  };
-  EXPECT_THROW(BUILD(), std::runtime_error);
+  EXPECT_THROW(buildThrowingAtSlotThree(), std::runtime_error);
   EXPECT_EQ(alignedArraysLive(), BEFORE) << "the throwing constructor kept the block";
 }
 

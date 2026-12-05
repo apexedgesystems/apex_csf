@@ -139,6 +139,22 @@ void openGate(DrainGate& gate) noexcept {
   gate.open.notify_all();
 }
 
+/// Parks `workers` workers of `pool` at `gate` and returns once all are there. False when the
+/// pool refused a gate task: the gate is then open and the pool stopped.
+template <class Pool> bool holdWorkers(Pool& pool, DrainGate& gate, int workers) {
+  bool held = true;
+  for (int w = 0; w < workers; ++w) {
+    held = (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) == PoolStatus::SUCCESS) && held;
+  }
+  if (!held) {
+    openGate(gate);
+    pool.shutdown();
+    return false;
+  }
+  spinUntil([&] { return gate.held.load(std::memory_order_acquire) == workers; });
+  return true;
+}
+
 std::uint8_t doNothing(void* /*context*/) noexcept { return 0; }
 
 /// Measured rounds plus one warmup round.
@@ -248,16 +264,7 @@ void measureEnqueueFromProducers(ub::PerfCase& perf, Pool& pool, int workers) {
   ASSERT_TRUE(pool.isValid());
 
   DrainGate gate;
-  bool held = true;
-  for (int w = 0; w < workers; ++w) {
-    held = (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) == PoolStatus::SUCCESS) && held;
-  }
-  if (!held) {
-    openGate(gate);
-    pool.shutdown();
-    FAIL() << "the pool refused the gate tasks";
-  }
-  spinUntil([&] { return gate.held.load(std::memory_order_acquire) == workers; });
+  ASSERT_TRUE(holdWorkers(pool, gate, workers)) << "the pool refused the gate tasks";
 
   std::atomic<std::size_t> ran{0};
   const ContendedResult RESULT = measureContended(
@@ -292,16 +299,7 @@ template <class Pool> void measureEnqueueToBusyPool(ub::PerfCase& perf, Pool& po
   ASSERT_TRUE(pool.isValid());
 
   DrainGate gate;
-  bool held = true;
-  for (int w = 0; w < workers; ++w) {
-    held = (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) == PoolStatus::SUCCESS) && held;
-  }
-  if (!held) {
-    openGate(gate);
-    pool.shutdown();
-    FAIL() << "the pool refused the gate tasks";
-  }
-  spinUntil([&] { return gate.held.load(std::memory_order_acquire) == workers; });
+  ASSERT_TRUE(holdWorkers(pool, gate, workers)) << "the pool refused the gate tasks";
 
   std::size_t refused = 0;
   const auto PASS = [&] {
@@ -583,6 +581,41 @@ template <class Pool> void measureWakeLatency(ub::PerfCase& perf, Pool& pool) {
               perf.testName().c_str(), STATS.median, perf.repeats(), SAMPLES, STATS.min, STATS.max);
 }
 
+/* ----------------------------- Queue push and pop ----------------------------- */
+
+/**
+ * @brief A push and a pop of one int on one thread, for any of the three queues.
+ *
+ * The queue's cost with no other thread on its lines. Every timed call must complete its pair:
+ * the count is checked against the calls timed.
+ */
+template <class Queue>
+void measurePushPopPairs(ub::PerfCase& perf, Queue& queue, const char* name) {
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      (void)queue.tryPush(i);
+      int out = 0;
+      (void)queue.tryPop(out);
+    }
+  });
+
+  [[maybe_unused]] volatile int sink = 0;
+  std::size_t pairs = 0;
+  auto result = perf.throughputLoop(
+      [&] {
+        const bool PUSHED = queue.tryPush(42);
+        int out = 0;
+        const bool POPPED = queue.tryPop(out);
+        pairs += static_cast<std::size_t>(PUSHED & POPPED);
+        sink = out;
+      },
+      "push_pop");
+
+  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
+  std::printf("\n%s single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n", name,
+              result.callsPerSecond, nsPerOp(result));
+}
+
 } // namespace
 
 /* ----------------------------- Harness Reference ----------------------------- */
@@ -613,30 +646,7 @@ PERF_TEST(LockFreeQueue, SingleThreadThroughput) {
   UB_PERF_GUARD(perf);
 
   LockFreeQueue<int> queue(1024);
-
-  perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      (void)queue.tryPush(i);
-      int out = 0;
-      (void)queue.tryPop(out);
-    }
-  });
-
-  volatile int sink = 0;
-  std::size_t pairs = 0;
-  auto result = perf.throughputLoop(
-      [&] {
-        const bool PUSHED = queue.tryPush(42);
-        int out = 0;
-        const bool POPPED = queue.tryPop(out);
-        pairs += static_cast<std::size_t>(PUSHED & POPPED);
-        sink = out;
-      },
-      "push_pop");
-
-  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
-  std::printf("\nLockFreeQueue single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n",
-              result.callsPerSecond, nsPerOp(result));
+  measurePushPopPairs(perf, queue, "LockFreeQueue");
 }
 
 /**
@@ -740,30 +750,7 @@ PERF_TEST(SPSCQueue, SingleThreadThroughput) {
   UB_PERF_GUARD(perf);
 
   SPSCQueue<int> queue(1024);
-
-  perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      (void)queue.tryPush(i);
-      int out = 0;
-      (void)queue.tryPop(out);
-    }
-  });
-
-  volatile int sink = 0;
-  std::size_t pairs = 0;
-  auto result = perf.throughputLoop(
-      [&] {
-        const bool PUSHED = queue.tryPush(42);
-        int out = 0;
-        const bool POPPED = queue.tryPop(out);
-        pairs += static_cast<std::size_t>(PUSHED & POPPED);
-        sink = out;
-      },
-      "push_pop");
-
-  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
-  std::printf("\nSPSCQueue single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n",
-              result.callsPerSecond, nsPerOp(result));
+  measurePushPopPairs(perf, queue, "SPSCQueue");
 }
 
 /**
@@ -834,30 +821,7 @@ PERF_TEST(RingBuffer, SingleThreadThroughput) {
   UB_PERF_GUARD(perf);
 
   RingBuffer<int> buffer(1024);
-
-  perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      (void)buffer.tryPush(i);
-      int out = 0;
-      (void)buffer.tryPop(out);
-    }
-  });
-
-  volatile int sink = 0;
-  std::size_t pairs = 0;
-  auto result = perf.throughputLoop(
-      [&] {
-        const bool PUSHED = buffer.tryPush(42);
-        int out = 0;
-        const bool POPPED = buffer.tryPop(out);
-        pairs += static_cast<std::size_t>(PUSHED & POPPED);
-        sink = out;
-      },
-      "push_pop");
-
-  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
-  std::printf("\nRingBuffer single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n",
-              result.callsPerSecond, nsPerOp(result));
+  measurePushPopPairs(perf, buffer, "RingBuffer");
 }
 
 /* ----------------------------- SpinLock Tests ----------------------------- */
@@ -1388,10 +1352,7 @@ PERF_TEST(ThreadPoolLockFree, RefusedEnqueue) {
   ASSERT_TRUE(pool.isValid());
 
   DrainGate gate;
-  if (pool.tryEnqueue("gate", DelegateU8{&parkAtGate, &gate}) != PoolStatus::SUCCESS) {
-    FAIL() << "the pool refused the gate task";
-  }
-  spinUntil([&] { return gate.held.load(std::memory_order_acquire) == 1; });
+  ASSERT_TRUE(holdWorkers(pool, gate, 1)) << "the pool refused the gate task";
 
   std::size_t filled = 0;
   while (pool.tryEnqueue("fill", DelegateU8{&doNothing, nullptr}) == PoolStatus::SUCCESS) {
