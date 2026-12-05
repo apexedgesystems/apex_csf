@@ -8,13 +8,22 @@
  * Provides golden reference simulations for verifying device models
  * (MosfetLevel1, DiodeShockley, etc.) against industry-standard SPICE.
  *
+ * A reference that answers for something other than what it was asked is
+ * worse than none, so every entry point reports what libngspice made of the
+ * request: a netlist it could not read, or read only in part, is not loaded;
+ * an analysis it did not solve is a failure and leaves nothing to read.
+ * libngspice itself returns success in all of those cases; the wrapper reads
+ * its messages.
+ *
+ * libngspice is one simulator for the process and holds one circuit. The
+ * wrapper that loaded a netlist last has the circuit; an analysis on any other
+ * wrapper returns ERROR_NOT_INITIALIZED.
+ *
  * @note NOT RT-safe. Calls libngspice, allocates memory dynamically.
  * @note NOT thread-safe. libngspice is not reentrant.
  */
 
-#include <cstddef>
 #include <cstdint>
-#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,12 +52,14 @@ struct NgspiceWrapper {
    * Initialize libngspice and register callbacks, the first time a wrapper is
    * made in the process; later wrappers find it initialized.
    *
+   * A circuit another wrapper has loaded stays loaded.
+   *
    * @note NOT RT-safe.
    */
   NgspiceWrapper() noexcept;
 
   /**
-   * Clear simulation state and release resources.
+   * Drop the results and, if this wrapper has the circuit, the circuit.
    *
    * @note NOT RT-safe.
    */
@@ -68,17 +79,34 @@ struct NgspiceWrapper {
    * @note NOT RT-safe.
    *
    * @param netlistPath Path to SPICE netlist file (e.g., "circuit.sp")
-   * @return OK on success, error code otherwise
+   * @return As loadNetlistFromString() for the file's text;
+   *         ERROR_NETLIST_LOAD_FAILED when the file cannot be read.
    */
   [[nodiscard]] NgspiceStatus loadNetlist(const std::string& netlistPath) noexcept;
 
   /**
    * Load SPICE netlist from string.
    *
+   * The first line is the netlist's title. Whatever the outcome, the circuit
+   * loaded before, on this wrapper or another, and this wrapper's results are
+   * dropped first.
+   *
    * @note NOT RT-safe.
    *
    * @param netlistContent SPICE netlist as string
-   * @return OK on success, error code otherwise
+   * @return OK when libngspice read every line of the netlist.
+   *         ERROR_NETLIST_LOAD_FAILED, with no circuit loaded, when libngspice
+   *         reported an error reading the netlist (an element it cannot parse,
+   *         a model it does not have, a file it cannot include, a missing
+   *         .end, a command of its control section that fails), when it said
+   *         it ignored something of the netlist and went on, and when the
+   *         circuit it read holds no element: none after the title, in an
+   *         included file or in a subcircuit that is used.
+   *         ERROR_LIBNGSPICE_NOT_AVAILABLE in a build without the library, and
+   *         in a process where libngspice has exited: a netlist's commands can
+   *         tell it to quit, and it exits on an error it does not recover from
+   *         (an undefined parameter is one). That netlist's load fails, and
+   *         the library takes no netlist again in the process.
    */
   [[nodiscard]] NgspiceStatus loadNetlistFromString(const std::string& netlistContent) noexcept;
 
@@ -89,7 +117,11 @@ struct NgspiceWrapper {
    *
    * @note NOT RT-safe.
    *
-   * @return OK on success, error code otherwise
+   * @return OK when ngspice found the operating point by iteration.
+   *         ERROR_NOT_INITIALIZED when this wrapper has no circuit loaded.
+   *         ERROR_SIMULATION_FAILED when it abandoned the analysis, and when it fell back
+   *         on running a transient and taking where that ended, which need not be an
+   *         operating point. The results of the analysis before are dropped either way.
    */
   [[nodiscard]] NgspiceStatus runDcOperatingPoint() noexcept;
 
@@ -98,9 +130,13 @@ struct NgspiceWrapper {
    *
    * @note NOT RT-safe.
    *
-   * @param tstop Stop time in seconds
-   * @param tstep Time step in seconds
-   * @return OK on success, error code otherwise
+   * @param tstop Stop time in seconds, greater than zero
+   * @param tstep Time step in seconds, greater than zero
+   * @return OK when ngspice reached the stop time from an operating point it found by
+   *         iteration. ERROR_NOT_INITIALIZED when this wrapper has no circuit loaded.
+   *         ERROR_SIMULATION_FAILED when it abandoned the analysis (a time it refuses, a
+   *         step that became too small) or started from its transient fallback. The
+   *         results of the analysis before are dropped either way.
    */
   [[nodiscard]] NgspiceStatus runTransient(double tstop, double tstep) noexcept;
 
@@ -109,11 +145,15 @@ struct NgspiceWrapper {
   /**
    * Get node voltage from last simulation.
    *
+   * After a transient analysis it is the voltage at the last time point. Names
+   * are as ngspice gives them, in lower case. The current through a voltage
+   * source is read the same way, in amperes, under "<source>#branch".
+   *
    * @note NOT RT-safe.
    *
-   * @param nodeName Node name (e.g., "OUT", "VDD", "GND")
-   * @param voltage Output: node voltage in volts
-   * @return OK on success, ERROR_NODE_NOT_FOUND if node doesn't exist
+   * @param nodeName Node name (e.g., "out", "vdd")
+   * @param voltage Output: node voltage in volts; untouched unless OK
+   * @return OK on success, ERROR_NODE_NOT_FOUND if the last analysis solved no such node
    */
   [[nodiscard]] NgspiceStatus getNodeVoltage(const std::string& nodeName,
                                              double& voltage) const noexcept;
@@ -123,7 +163,10 @@ struct NgspiceWrapper {
    *
    * @note NOT RT-safe.
    *
-   * @return Map of node name -> voltage in volts
+   * @return Map of node name -> voltage in volts, with each voltage source's
+   *         current in amperes under "<source>#branch"; after a transient
+   *         analysis also its last time under "time". Empty when the last
+   *         analysis failed or none has run.
    */
   [[nodiscard]] const std::unordered_map<std::string, double>& getAllNodeVoltages() const noexcept;
 
@@ -132,10 +175,11 @@ struct NgspiceWrapper {
    *
    * @note NOT RT-safe.
    *
-   * @param nodeName Node name (e.g., "OUT")
-   * @param times Output: time points
-   * @param voltages Output: voltage values
-   * @return OK on success, ERROR_NODE_NOT_FOUND if node doesn't exist
+   * @param nodeName Node name (e.g., "out")
+   * @param times Output: time points; untouched unless OK
+   * @param voltages Output: voltage values; untouched unless OK
+   * @return OK on success, ERROR_NODE_NOT_FOUND if the last analysis was not a
+   *         transient that solved such a node
    */
   [[nodiscard]] NgspiceStatus getNodeWaveform(const std::string& nodeName,
                                               std::vector<double>& times,
@@ -162,14 +206,13 @@ struct NgspiceWrapper {
   [[nodiscard]] std::string getVersion() const noexcept;
 
   /**
-   * Clear all simulation state and results.
+   * Drop the results and, if this wrapper has the circuit, the circuit.
    *
    * @note NOT RT-safe.
    */
   void clear() noexcept;
 
 private:
-  bool initialized_{false};
   std::unordered_map<std::string, double> nodeVoltages_{};
   std::unordered_map<std::string, std::vector<double>> nodeWaveforms_{};
   std::vector<double> timePoints_{};

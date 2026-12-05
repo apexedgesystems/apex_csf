@@ -6,10 +6,14 @@
 #include "src/sim/electronics/algorithms/spice/ngspice/inc/NgspiceWrapper.hpp"
 
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if APEX_HAS_LIBNGSPICE
@@ -40,7 +44,9 @@ const char* toString(NgspiceStatus status) noexcept {
 
 /* ----------------------------- File Helpers ----------------------------- */
 
-static bool readFileToString(const std::string& path, std::string& content) {
+namespace {
+
+bool readFileToString(const std::string& path, std::string& content) {
   std::ifstream file(path);
   if (!file.is_open()) {
     return false;
@@ -54,41 +60,163 @@ static bool readFileToString(const std::string& path, std::string& content) {
 
 #if APEX_HAS_LIBNGSPICE
 
+/* ----------------------------- What ngspice Said ----------------------------- */
+
+/// What libngspice said during one call into it. Short of its own exit a call returns 0 for
+/// a netlist it took and for a command it ran, whatever became of either, so its messages
+/// are the only report.
+struct Heard {
+  bool error = false;   ///< A line of its error stream that begins "Error".
+  bool ignored = false; ///< "ignored": it left something of the netlist out and went on.
+  bool aborted = false; ///< "simulation(s) aborted": the analysis was abandoned.
+  /// "Transient op started": no iteration found the operating point, and it went on to run a
+  /// transient for a fixed time and take where that ended. That need not be an operating
+  /// point (a capacitor fed by a current source is returned partly charged), and ngspice
+  /// calls it a success.
+  bool transientOp = false;
+  std::vector<std::string> output; ///< The lines of its output stream.
+};
+
+// libngspice 42 hands each line to the callback on the calling thread, before the call
+// returns. The lock is for a library built to send its lines from a thread of its own.
+std::mutex heardMutex;
+Heard heard;
+
+/// The wrapper whose circuit libngspice holds, if any. libngspice is one simulator for the
+/// process and holds one circuit for all the wrappers in it.
+const NgspiceWrapper* holder = nullptr;
+
+/// Set once libngspice has run its exit. A netlist's commands can ask that of it ("quit"),
+/// and it does so by itself on an error it does not recover from (an undefined parameter is
+/// one). It expects to be unloaded then, which a linked library cannot be, and refuses or
+/// crashes on another netlist: the wrapper gives it none. The commands the wrapper still
+/// sends it (dropping a circuit and its plots) it takes.
+std::atomic<bool> libraryExited{false};
+
+void forgetWhatWasHeard() noexcept {
+  const std::lock_guard<std::mutex> LOCK(heardMutex);
+  heard = Heard{};
+}
+
+Heard whatWasHeard() noexcept {
+  const std::lock_guard<std::mutex> LOCK(heardMutex);
+  return heard;
+}
+
 /* ----------------------------- ngspice Callbacks ----------------------------- */
 
-static int ngspiceSendChar(char* /*output*/, int /*id*/, void* /*userData*/) {
-  // Suppress ngspice output (set to fprintf for debugging)
+// Nothing ngspice prints is passed on. Each line arrives as "stdout <text>" or
+// "stderr <text>".
+int ngspiceSendChar(char* output, int /*id*/, void* /*userData*/) {
+  if (output == nullptr) {
+    return 0;
+  }
+  constexpr std::string_view ERROR_STREAM = "stderr ";
+  constexpr std::string_view OUTPUT_STREAM = "stdout ";
+  const std::string_view LINE(output);
+  const std::lock_guard<std::mutex> LOCK(heardMutex);
+  if (LINE.starts_with(ERROR_STREAM)) {
+    const std::string_view TEXT = LINE.substr(ERROR_STREAM.size());
+    heard.error = heard.error || TEXT.starts_with("Error");
+    heard.ignored = heard.ignored || TEXT.find("ignored") != std::string_view::npos;
+    heard.aborted = heard.aborted || TEXT.find("simulation(s) aborted") != std::string_view::npos;
+    heard.transientOp =
+        heard.transientOp || TEXT.find("Transient op started") != std::string_view::npos;
+  } else if (LINE.starts_with(OUTPUT_STREAM)) {
+    heard.output.emplace_back(LINE.substr(OUTPUT_STREAM.size()));
+  }
   return 0;
 }
 
-static int ngspiceSendStat(char* /*status*/, int /*id*/, void* /*userData*/) { return 0; }
+int ngspiceSendStat(char* /*status*/, int /*id*/, void* /*userData*/) { return 0; }
 
-static int ngspiceControlledExit(int /*status*/, NG_BOOL /*immediate*/, NG_BOOL /*quitexit*/,
-                                 int /*id*/, void* /*userData*/) {
+int ngspiceControlledExit(int /*status*/, NG_BOOL /*immediate*/, NG_BOOL /*quitexit*/, int /*id*/,
+                          void* /*userData*/) {
+  libraryExited.store(true);
   return 0;
 }
 
-static int ngspiceSendData(pvecvaluesall /*data*/, int /*count*/, int /*id*/, void* /*userData*/
-) {
+int ngspiceSendData(pvecvaluesall /*data*/, int /*count*/, int /*id*/, void* /*userData*/) {
   return 0;
 }
 
-static int ngspiceSendInitData(pvecinfoall /*data*/, int /*id*/, void* /*userData*/) { return 0; }
+int ngspiceSendInitData(pvecinfoall /*data*/, int /*id*/, void* /*userData*/) { return 0; }
 
-static int ngspiceBGThreadRunning(NG_BOOL /*running*/, int /*id*/, void* /*userData*/) { return 0; }
+int ngspiceBGThreadRunning(NG_BOOL /*running*/, int /*id*/, void* /*userData*/) { return 0; }
+
+/* ----------------------------- ngspice Commands ----------------------------- */
 
 /// Initialize libngspice the first time a wrapper is made. It is one simulator for the
 /// process, and initializing it again leaves what the time before allocated unfreed.
-static void initializeOnce() noexcept {
+void initializeOnce() noexcept {
   static const int initialized =
       ngSpice_Init(ngspiceSendChar, ngspiceSendStat, ngspiceControlledExit, ngspiceSendData,
                    ngspiceSendInitData, ngspiceBGThreadRunning, nullptr);
   (void)initialized;
 }
 
+int command(const char* text) noexcept { return ngSpice_Command(const_cast<char*>(text)); }
+
+/// Run an analysis and say whether ngspice found a solution for it. The plots of earlier
+/// analyses are dropped first, so the current plot afterwards is this analysis's.
+bool analysisSolved(const char* text) noexcept {
+  command("destroy all");
+  forgetWhatWasHeard();
+  const int RESULT = command(text);
+  const Heard SAID = whatWasHeard();
+  return RESULT == 0 && !SAID.aborted && !SAID.transientOp;
+}
+
+/// Whether the circuit libngspice holds has an element. It takes a netlist with none and
+/// crashes in the analysis, so the wrapper asks before it lets one run.
+///
+/// What is read is libngspice's own listing of the circuit: the netlist as it stands once
+/// included files are read, comments and the definitions of subcircuits nothing uses are
+/// dropped and continued lines joined. It prints the title, then each line as
+/// "<number> : <text>" in lower case, the title again as line 1; a line reaches the callback
+/// without the blanks before it. After the title an element line begins with a letter; the
+/// lines of a control section are commands.
+bool heldCircuitHasAnElement() noexcept {
+  forgetWhatWasHeard();
+  command("listing");
+  const std::vector<std::string> LISTING = whatWasHeard().output;
+
+  constexpr std::string_view SEPARATOR = " : ";
+  bool inControl = false;
+  for (std::size_t i = 1; i < LISTING.size(); ++i) {
+    const std::string_view LINE = LISTING[i];
+    const std::size_t MARK = LINE.find(SEPARATOR);
+    if (MARK == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view NUMBER = LINE.substr(0, MARK);
+    const std::string_view TEXT = LINE.substr(MARK + SEPARATOR.size());
+    if (NUMBER == "1" || TEXT.empty()) {
+      continue;
+    }
+    if (TEXT.starts_with(".control")) {
+      inControl = true;
+    } else if (TEXT.starts_with(".endc")) {
+      inControl = false;
+    } else if (!inControl && std::isalpha(static_cast<unsigned char>(TEXT.front())) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Take the circuit libngspice holds away from it, with the plots of its analyses.
+void dropHeldCircuit() noexcept {
+  if (holder != nullptr) {
+    command("remcirc");
+    holder = nullptr;
+  }
+  command("destroy all");
+}
+
 /* ----------------------------- ngspice Result Extraction ----------------------------- */
 
-static void extractNodeVoltages(std::unordered_map<std::string, double>& nodeVoltages) {
+void extractNodeVoltages(std::unordered_map<std::string, double>& nodeVoltages) {
   nodeVoltages.clear();
 
   char* curPlot = ngSpice_CurPlot();
@@ -118,13 +246,11 @@ static void extractNodeVoltages(std::unordered_map<std::string, double>& nodeVol
 
 #endif // APEX_HAS_LIBNGSPICE
 
+} // namespace
+
 /* ----------------------------- NgspiceWrapper Methods ----------------------------- */
 
 NgspiceWrapper::NgspiceWrapper() noexcept {
-  // initialized_ tracks whether a netlist has been loaded (not just library
-  // availability). Stays false until loadNetlist/loadNetlistFromString succeeds.
-  initialized_ = false;
-
 #if APEX_HAS_LIBNGSPICE
   initializeOnce();
 #endif
@@ -141,6 +267,7 @@ NgspiceStatus NgspiceWrapper::loadNetlist(const std::string& netlistPath) noexce
 
   std::string content;
   if (!readFileToString(netlistPath, content)) {
+    clear();
     return NgspiceStatus::ERROR_NETLIST_LOAD_FAILED;
   }
 
@@ -153,6 +280,13 @@ NgspiceStatus NgspiceWrapper::loadNetlistFromString(const std::string& netlistCo
   }
 
 #if APEX_HAS_LIBNGSPICE
+  // Whatever becomes of this netlist, the circuit before it and its results are gone: a
+  // wrapper never answers for a circuit other than the last it was given.
+  nodeVoltages_.clear();
+  nodeWaveforms_.clear();
+  timePoints_.clear();
+  dropHeldCircuit();
+
   // Split netlist string into lines for ngSpice_Circ
   std::vector<std::string> lines;
   std::istringstream stream(netlistContent);
@@ -160,6 +294,10 @@ NgspiceStatus NgspiceWrapper::loadNetlistFromString(const std::string& netlistCo
 
   while (std::getline(stream, line)) {
     lines.push_back(line);
+  }
+
+  if (libraryExited.load()) {
+    return NgspiceStatus::ERROR_LIBNGSPICE_NOT_AVAILABLE;
   }
 
   // Build char* array (ngSpice_Circ expects null-terminated array)
@@ -170,12 +308,17 @@ NgspiceStatus NgspiceWrapper::loadNetlistFromString(const std::string& netlistCo
   }
   circArray.push_back(nullptr);
 
-  int result = ngSpice_Circ(circArray.data());
-  if (result != 0) {
+  forgetWhatWasHeard();
+  const int RESULT = ngSpice_Circ(circArray.data());
+  const Heard SAID = whatWasHeard();
+  holder = this;
+  if (RESULT != 0 || SAID.error || SAID.ignored || !heldCircuitHasAnElement()) {
+    // What ngspice kept of a netlist it could not read, or read in part, is not the circuit
+    // that was written, and a circuit without an element cannot be analysed.
+    dropHeldCircuit();
     return NgspiceStatus::ERROR_NETLIST_LOAD_FAILED;
   }
 
-  initialized_ = true;
   return NgspiceStatus::OK;
 #else
   (void)netlistContent;
@@ -190,13 +333,15 @@ NgspiceStatus NgspiceWrapper::runDcOperatingPoint() noexcept {
     return NgspiceStatus::ERROR_LIBNGSPICE_NOT_AVAILABLE;
   }
 
-  if (!initialized_) {
+#if APEX_HAS_LIBNGSPICE
+  if (holder != this) {
     return NgspiceStatus::ERROR_NOT_INITIALIZED;
   }
 
-#if APEX_HAS_LIBNGSPICE
-  int result = ngSpice_Command(const_cast<char*>("op"));
-  if (result != 0) {
+  nodeVoltages_.clear();
+  nodeWaveforms_.clear();
+  timePoints_.clear();
+  if (!analysisSolved("op")) {
     return NgspiceStatus::ERROR_SIMULATION_FAILED;
   }
 
@@ -212,23 +357,21 @@ NgspiceStatus NgspiceWrapper::runTransient(double tstop, double tstep) noexcept 
     return NgspiceStatus::ERROR_LIBNGSPICE_NOT_AVAILABLE;
   }
 
-  if (!initialized_) {
+#if APEX_HAS_LIBNGSPICE
+  if (holder != this) {
     return NgspiceStatus::ERROR_NOT_INITIALIZED;
   }
 
-#if APEX_HAS_LIBNGSPICE
   // Build tran command: "tran <tstep> <tstop>"
   std::array<char, 128> cmd{};
   std::snprintf(cmd.data(), cmd.size(), "tran %e %e", tstep, tstop);
 
-  int result = ngSpice_Command(cmd.data());
-  if (result != 0) {
-    return NgspiceStatus::ERROR_SIMULATION_FAILED;
-  }
-
-  // Extract transient results
+  nodeVoltages_.clear();
   nodeWaveforms_.clear();
   timePoints_.clear();
+  if (!analysisSolved(cmd.data())) {
+    return NgspiceStatus::ERROR_SIMULATION_FAILED;
+  }
 
   char* curPlot = ngSpice_CurPlot();
   if (curPlot == nullptr) {
@@ -261,7 +404,7 @@ NgspiceStatus NgspiceWrapper::runTransient(double tstop, double tstep) noexcept 
     nodeWaveforms_[shortName].assign(info->v_realdata, info->v_realdata + info->v_length);
   }
 
-  // Also populate DC voltages with final time point
+  // The node voltages after a transient are those of its last time point.
   extractNodeVoltages(nodeVoltages_);
 
   return NgspiceStatus::OK;
@@ -324,10 +467,11 @@ void NgspiceWrapper::clear() noexcept {
   nodeVoltages_.clear();
   nodeWaveforms_.clear();
   timePoints_.clear();
-  initialized_ = false;
 
 #if APEX_HAS_LIBNGSPICE
-  ngSpice_Command(const_cast<char*>("destroy all"));
+  if (holder == this) {
+    dropHeldCircuit();
+  }
 #endif
 }
 
