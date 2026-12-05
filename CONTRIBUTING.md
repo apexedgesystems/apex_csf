@@ -1,9 +1,40 @@
 # Contributing to Apex CSF
 
-This guide covers setting up a development environment, running the
-quality gates a change must pass, and shaping a pull request.
+How to set up, what a change must pass, and the conventions that keep
+contributions consistent. Each convention names the published standard it
+follows and the changes this project makes to it; where no widely used
+standard exists, the project's own rule is stated in full.
 
-## Development Environment
+---
+
+## Table of Contents
+
+1. [Ways to Contribute](#1-ways-to-contribute)
+2. [Development Environment](#2-development-environment)
+3. [Build and Test](#3-build-and-test)
+4. [Quality Gates](#4-quality-gates)
+5. [Conventions](#5-conventions)
+6. [Review and Merge](#6-review-and-merge)
+7. [Releases](#7-releases)
+
+---
+
+## 1. Ways to Contribute
+
+| To...                       | Use                                                                                       |
+| --------------------------- | ----------------------------------------------------------------------------------------- |
+| Report a bug                | The [bug report form](https://github.com/apexedgesystems/apex_csf/issues/new/choose)      |
+| Propose a feature           | The [feature request form](https://github.com/apexedgesystems/apex_csf/issues/new/choose) |
+| Ask a question              | [SUPPORT.md](SUPPORT.md) and the question form                                            |
+| Report a vulnerability      | [SECURITY.md](SECURITY.md) -- privately, never through a public issue                     |
+| Change the code or the docs | A pull request against `main`, as described below                                         |
+
+For anything larger than a fix, open an issue first so the approach is
+agreed before the work is done.
+
+---
+
+## 2. Development Environment
 
 Docker is the recommended path -- every toolchain, dependency, and
 analysis tool is pre-installed in the images, and CI runs the same ones:
@@ -14,35 +45,24 @@ make compose-debug    # or: build directly from the host
 ```
 
 For native builds you need a C++23 compiler (Clang 21 recommended),
-CMake 3.24+, and Ninja; see the README's Requirements section for the
-optional extras.
+CMake 3.24+, and Ninja; see the README's
+[Requirements](README.md#7-requirements) for the optional extras.
 
-## Build and Test
+---
+
+## 3. Build and Test
 
 ```bash
 make compose-debug     # configure + build (debug preset)
 make compose-testp     # run the C++ test suite in parallel
 make test-rust         # Rust CLI tool tests
 make test-py           # Python CLI tool tests
+make test-sh           # shell tool smoke
 make compose-coverage  # coverage build + per-language HTML reports
 ```
 
 `make help` lists every target, including per-platform cross builds and
 firmware.
-
-## Quality Gates
-
-The PR gate runs these; run them locally first:
-
-```bash
-make format-check   # formatting (C++, CMake, shell, Markdown, YAML)
-make static         # clang-tidy static analysis (C++)
-make clippy         # clippy, deny warnings (Rust tools)
-make compose-testp  # tests
-```
-
-Tool changes also run their family's suite: `make test-rust`,
-`make test-py`, or `make test-sh`.
 
 The build itself stands on one group of tools, the build role under
 `tools/build/`: `make tools-build` is its only tool prerequisite, and
@@ -51,27 +71,148 @@ invokes it. The ops and analysis roles (`tools/ops/`, `tools/analysis/`)
 are built on request and nothing in the build depends on them; see
 [tools/README.md](tools/README.md) for the layout and for adding a tool.
 
-`make format` applies formatting fixes in place. Static analysis and
-tests run inside the same container images CI uses, so a local pass is
-representative.
+---
 
-## Pull Requests
+## 4. Quality Gates
 
-- Keep PRs small and themed; unrelated changes belong in separate PRs.
-- All gates green, and new behavior comes with tests.
-- Update documentation with the code: the affected module README, and a
-  `CHANGELOG.md` entry under Unreleased for user-facing changes.
-- Commit messages describe the change as present fact; PR descriptions
-  describe the diff.
+A pull request runs the checks below. CI selects them by what the change
+touches: a documentation-only change runs the lint job alone, and a change
+to shared build files runs everything. Run the ones for your change locally
+first; the `compose-` targets run in the same container images CI uses, so
+a local pass is representative.
 
-## Versioning and Releases
+| Check                                     | Run locally                                                       |
+| ----------------------------------------- | ----------------------------------------------------------------- |
+| Formatting and lint hooks                 | `make compose-format-check` (`make compose-format` applies fixes) |
+| Secret scan                               | `make compose-gitleaks`                                           |
+| Platform, release and CI tables           | `make check-platforms check-release-paths check-ci-classify`      |
+| Build and C++ tests                       | `make compose-debug` then `make compose-testp`                    |
+| Address and undefined-behavior sanitizers | `make compose-asan-ubsan`                                         |
+| Static analysis (clang-tidy)              | `make compose-static`                                             |
+| API documentation, zero warnings          | `make compose-docs-check`                                         |
+| Rust tools                                | `make test-rust` and `make clippy`                                |
+| Generated headers and dictionaries        | `make check-cdef` and `make check-data-db`                        |
+| Python tools                              | `make test-py`                                                    |
+| Shell tools                               | `make test-sh`                                                    |
 
-Versions follow semantic versioning, with a pre-1.0 caveat: minor
-releases may contain breaking changes, and every breaking change is
-called out in `CHANGELOG.md`. Releases are cut from tags by maintainers;
-artifacts publish to the GitHub Releases page.
+`make list-checks` lists every check the project defines, including the
+ones that run nightly rather than on a pull request.
 
-## Security Issues
+---
 
-Never report vulnerabilities through public issues -- see
-[SECURITY.md](SECURITY.md) for the private reporting flow.
+## 5. Conventions
+
+### Versioning
+
+Apex CSF follows
+[Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) without
+changes. The major version is 0, the initial development phase in which the
+specification lets anything change: a minor release may contain breaking
+changes, and every one is marked in the changelog.
+
+### Changelog Entries
+
+`CHANGELOG.md` follows
+[Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/): an
+`Unreleased` section at the top, releases newest first with ISO 8601
+dates, and entries grouped under `Added`, `Changed`, `Deprecated`,
+`Removed`, `Fixed` and `Security`. That standard does not say how an entry
+is written, so the project adds these rules:
+
+1. **What earns an entry.** A change that someone building on, building,
+   or deploying Apex CSF would notice. Refactors, test-only changes and CI
+   housekeeping with no visible effect need none.
+2. **One sentence.** State the result for the reader, leading with the
+   API, component or tool affected. Add a second sentence only for
+   something the reader must do or a compatibility limit they need to
+   know.
+3. **The pull request.** End with the pull request in parentheses, as a
+   link. An entry that covers several pull requests lists each.
+4. **Breaking changes.** Begin the entry with `**Breaking:**`, say what to
+   do about it, and place it at the top of its section.
+5. **Where it goes.** At the top of its section, below any breaking
+   entries, so each section reads newest first.
+6. **What stays out.** How the change works, measurements, test lists and
+   the history of the fix belong in the pull request description.
+
+```markdown
+- Cached scalar Legendre evaluation from precomputed tables
+  (`ScalarTables`) for repeated calls up to a fixed degree.
+  ([#167](https://github.com/apexedgesystems/apex_csf/pull/167))
+- **Breaking:** `SystemLog::setNonBlocking`, which had no effect. Delete
+  the call. ([#190](https://github.com/apexedgesystems/apex_csf/pull/190))
+```
+
+### Commits and Pull Request Titles
+
+A pull request is merged as one commit whose subject is the pull request
+title, so the title follows the rule for a commit subject. The project
+uses its own rule here rather than a prefix scheme such as Conventional
+Commits:
+
+- Imperative voice, capitalized, no trailing period: "Add CMake workflow
+  presets", not "Added" or "Adds".
+- At most 65 characters, so the subject fits in 72 with the pull request
+  number appended.
+- No type prefix (`feat:`, `fix:`, `chore:`) and no ticket number.
+- Code identifiers as written, without backticks.
+
+Commit messages on the branch describe the change as present fact and
+explain why it is correct; they do not narrate how the work went.
+
+### Pull Request Description
+
+The description is where the detail lives. The template provides three
+sections:
+
+- **Summary** -- one to three bullets: what changes and why.
+- **Details** -- the problem, the resulting behavior, design decisions,
+  limits and compatibility. Leave it out of a small change.
+- **Test plan** -- a checklist of what was run, with results.
+
+Describe the final change, not the path to it.
+
+### Code and Documentation
+
+- Formatting is mechanical: `make compose-format` applies the formatter
+  settings committed at the repository root (clang-format, cmake-format,
+  shfmt, black, cargo fmt, prettier).
+- Zero warnings from the compiler, the linters and the documentation
+  build.
+- ASCII only, in every file.
+- No `TODO` or `FIXME`, and no commented-out code: finish it, file an
+  issue, or leave it out.
+- Comments and documents say what the code does and why it is shaped
+  that way, never how it used to be.
+- New behavior comes with tests; a fix comes with the test that fails
+  without it.
+- Each library has one `README.md`. Update it in the same pull request as
+  the code it describes.
+
+### Licensing
+
+Contributions are accepted under the project's [MIT License](LICENSE):
+by opening a pull request you agree that your contribution is licensed
+under those terms.
+
+---
+
+## 6. Review and Merge
+
+- Every pull request is reviewed by a maintainer (see
+  [CODEOWNERS](.github/CODEOWNERS)) and must pass the checks that apply
+  to it.
+- Keep a pull request small and on one theme; unrelated changes go in
+  separate pull requests.
+- Pull requests are squash-merged, so the branch history does not need to
+  be tidy but the title and description do.
+
+---
+
+## 7. Releases
+
+Releases are cut from tags by maintainers and published to the
+[GitHub Releases](https://github.com/apexedgesystems/apex_csf/releases)
+page with the artifacts and provenance described in the README. At a
+release the `Unreleased` section of the changelog becomes that version's
+section and its release notes.
