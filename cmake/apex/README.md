@@ -91,7 +91,6 @@ apex_add_library(
   DEPS_PUBLIC   fmt::fmt
   DEPS_PRIVATE  internal_lib
   DEFS_PUBLIC   MYLIB_HAS_FOO=1 # Compile definitions users of the library inherit
-  DEFS_PRIVATE  MYLIB_BUILDING  # Compile definitions of the library only
   REQUIRES      POSIX           # Default; use BAREMETAL to include on bare-metal
 )
 

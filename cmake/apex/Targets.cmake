@@ -218,14 +218,13 @@ endfunction ()
 #   DEPS_PUBLIC  <targets...>       optional
 #   DEPS_PRIVATE <targets...>       optional
 #   DEFS_PUBLIC  <defs...>          optional (compile definitions users inherit)
-#   DEFS_PRIVATE <defs...>          optional (compile definitions of the library only)
 #   REQUIRES     <reqs...>          optional (POSIX, OPENSSL, LINUX, etc.)
 #   BAREMETAL                       optional flag (enables bare-metal build)
 # ------------------------------------------------------------------------------
 function (apex_add_library)
   cmake_parse_arguments(
-    AL "BAREMETAL;NO_PCH" "NAME;TYPE;INC"
-    "SRC;DEPS_PUBLIC;DEPS_PRIVATE;DEFS_PUBLIC;DEFS_PRIVATE;REQUIRES" ${ARGN}
+    AL "BAREMETAL;NO_PCH" "NAME;TYPE;INC" "SRC;DEPS_PUBLIC;DEPS_PRIVATE;DEFS_PUBLIC;REQUIRES"
+    ${ARGN}
   )
   apex_require(AL_NAME AL_TYPE AL_INC AL_SRC)
 
@@ -285,12 +284,10 @@ function (apex_add_library)
     target_link_libraries(${AL_NAME} PRIVATE ${AL_DEPS_PRIVATE})
   endif ()
 
-  if (AL_DEFS_PUBLIC)
+  # A definition may be a word CMake reads as false (OFF, NO), so the list is
+  # tested for being empty, not for being true.
+  if (NOT "${AL_DEFS_PUBLIC}" STREQUAL "")
     target_compile_definitions(${AL_NAME} PUBLIC ${AL_DEFS_PUBLIC})
-  endif ()
-
-  if (AL_DEFS_PRIVATE)
-    target_compile_definitions(${AL_NAME} PRIVATE ${AL_DEFS_PRIVATE})
   endif ()
 
   install(
