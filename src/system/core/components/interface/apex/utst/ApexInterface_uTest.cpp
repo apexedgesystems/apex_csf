@@ -705,6 +705,45 @@ TEST(ApexInterfaceTest, TxBoundaryDropsAreCounted) {
   EXPECT_EQ(iface.shutdown(), Status::SUCCESS);
 }
 
+/** @test A multicast gives up the reference of every recipient it could not reach. One of two
+ * inboxes is kept full (its component is never resolved, so no drain empties it), and the
+ * multicast to both and to an unknown component is repeated more times than the pool has
+ * buffers: each one must reach the open recipient. A reference left on the buffer after a
+ * refused push would keep it out of the pool for good, and the pool would run out. */
+TEST(ApexInterfaceTest, MulticastWithAFullInboxLosesNoBuffer) {
+  ApexInterface iface;
+  constexpr std::uint32_t SRC_UID = 0x00CB00;
+  constexpr std::uint32_t OPEN_UID = 0x00CC00;
+  constexpr std::uint32_t FULL_UID = 0x00CD00;
+  constexpr std::uint32_t UNKNOWN_UID = 0x00CE00;
+  QueuedEchoComponent open;
+  SingleResolver resolver(OPEN_UID, &open);
+  iface.setComponentResolver(&resolver);
+  ASSERT_NE(iface.allocateQueues(OPEN_UID), nullptr);
+  ASSERT_NE(iface.allocateQueues(FULL_UID), nullptr);
+  iface.freezeQueues();
+
+  const std::array<std::uint8_t, 16> PAYLOAD{};
+  std::size_t held = 0;
+  while (iface.postInternalCommand(SRC_UID, FULL_UID, 0x0100, {PAYLOAD.data(), PAYLOAD.size()})) {
+    ++held;
+    ASSERT_LT(held, system_core::interface::DEFAULT_BUFFER_POOL_SIZE)
+        << "the inbox took as many commands as the pool has buffers";
+  }
+  ASSERT_GT(held, 0U);
+
+  std::array<std::uint32_t, 3> recipients{FULL_UID, UNKNOWN_UID, OPEN_UID};
+  constexpr int ROUNDS = 3 * static_cast<int>(system_core::interface::DEFAULT_BUFFER_POOL_SIZE);
+  for (int round = 0; round < ROUNDS; ++round) {
+    ASSERT_EQ(iface.postMulticastCommand(SRC_UID, {recipients.data(), recipients.size()}, 0x0101,
+                                         {PAYLOAD.data(), PAYLOAD.size()}),
+              1U)
+        << "round " << round;
+    ASSERT_EQ(iface.drainCommandsToComponents(), 1U) << "round " << round;
+  }
+  EXPECT_EQ(open.calls.load(), ROUNDS);
+}
+
 /* ----------------------------- One TX owner ----------------------------- */
 
 namespace {

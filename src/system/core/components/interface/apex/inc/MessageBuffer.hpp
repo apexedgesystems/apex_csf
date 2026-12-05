@@ -14,7 +14,8 @@
  * RT-Safety:
  *   - Acquiring from and releasing to the pool: as BufferPool states for acquire() and
  *     release() (BufferPool.hpp, RT-Safety)
- *   - Buffer access is RT-safe (no locks, single-owner)
+ *   - Reading and writing a held buffer's fields takes no lock: one holder writes it, and the
+ *     recipients of a multicast buffer only read it
  *   - addRef() is one atomic update, bounded where the target bounds it (BufferPool.hpp,
  *     Atomic updates)
  */
@@ -45,7 +46,8 @@ namespace interface {
  *   5. Receiver releases back to pool
  *
  * Ownership Rules:
- *   - At any time, exactly ONE owner (pool, queue, or component)
+ *   - One holder at a time (pool, queue, or component), except a multicast buffer: each
+ *     recipient holds a reference to the one buffer and only reads it
  *   - Owner is responsible for release (except during transfer): BufferPool::release() is
  *     how a holder gives up its reference, the last one included
  *   - Never access buffer after releasing

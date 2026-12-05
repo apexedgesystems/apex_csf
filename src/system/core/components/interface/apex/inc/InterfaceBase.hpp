@@ -156,7 +156,8 @@ public:
    * @brief Enqueue one TX message into a server pipe (bounded; drops on overflow).
    * @param serverId Server index.
    * @param data     Encoded message bytes to send.
-   * @note RT-safe: Lock-free acquire from txPool + pointer push (no heap allocation).
+   * @note RT-DEPENDS: an acquire from the TX pool and a pointer push; no lock, no heap
+   *       allocation (BufferPool.hpp, RT-Safety).
    */
   void enqueueTxMessage(std::uint8_t serverId, apex::compat::rospan<std::uint8_t> data) noexcept;
 
@@ -221,7 +222,7 @@ protected:
   [[nodiscard]] bool tryDequeueTxMessage(std::uint8_t serverId, MessageBuffer*& outBuf) noexcept;
 
   /// Release a TX buffer back to the TX pool after use.
-  /// @note RT-safe: Lock-free push to pool free list.
+  /// @note RT-DEPENDS: BufferPool::release() (BufferPool.hpp, RT-Safety).
   void releaseTxBuffer(MessageBuffer* buf) noexcept;
 
 private:

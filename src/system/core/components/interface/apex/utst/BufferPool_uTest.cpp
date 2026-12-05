@@ -1,6 +1,6 @@
 /**
  * @file BufferPool_uTest.cpp
- * @brief Unit tests for BufferPool RT-safe buffer management.
+ * @brief Unit tests for BufferPool.
  */
 
 #include "src/system/core/components/interface/apex/inc/BufferPool.hpp"

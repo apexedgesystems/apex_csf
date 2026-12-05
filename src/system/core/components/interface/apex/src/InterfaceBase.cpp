@@ -352,7 +352,7 @@ void InterfaceBase::enqueueTxMessage(std::uint8_t serverId,
   if (COMPAT_UNLIKELY(!s.txPipe)) {
     return;
   }
-  // Acquire pre-allocated buffer from pool (RT-safe, lock-free).
+  // Acquire a pre-allocated buffer from the pool: no lock, no allocation.
   MessageBuffer* buf = txPool_->acquire(data.size());
   if (COMPAT_UNLIKELY(buf == nullptr)) {
     // A frame the producer believes sent must never vanish silently.
