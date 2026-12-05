@@ -133,7 +133,7 @@ TEST(SwitchNetworkAllocationTest, SettlingANetworkThatKeepsChangingAllocatesNoth
 
   EXPECT_EQ(allocations, 0U);
   EXPECT_EQ(settledCalls, 0U);
-  EXPECT_EQ(net.eventCount() - eventsBefore, 1000U * (200U * 5U + 1U));
+  EXPECT_EQ(net.eventCount() - eventsBefore, 1000U * SwitchNetwork::EVALUATIONS_PER_NODE * 5U);
 }
 
 /**

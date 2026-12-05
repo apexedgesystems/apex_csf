@@ -44,6 +44,7 @@
 #include <cstdint>
 
 #include <bit>
+#include <limits>
 #include <vector>
 
 namespace sim::electronics::algorithms::switchlevel {
@@ -54,6 +55,14 @@ class SwitchNetwork {
 public:
   using Node = std::uint32_t;
   static constexpr Node GROUND = 0;
+
+  /// Evaluations settle() allows itself for each node of the network.
+  static constexpr std::size_t EVALUATIONS_PER_NODE = 200;
+
+  /// The largest capacitance a node takes. A group's charge is a sum over its nodes, and a
+  /// node number is 32 bits wide: as many nodes as there are numbers, each of this
+  /// capacitance, sum to half of the largest double.
+  static constexpr double MAX_CAPACITANCE = std::numeric_limits<double>::max() / 8589934592.0;
 
   /**
    * @brief An empty network.
@@ -71,6 +80,15 @@ public:
     }
   }
 
+  /// A network is moved, not copied. finish() sets aside the room an evaluation works in,
+  /// and a copy would come without it and allocate in settle(). A network that has been
+  /// moved from is only assigned to or destroyed.
+  SwitchNetwork(const SwitchNetwork&) = delete;
+  SwitchNetwork& operator=(const SwitchNetwork&) = delete;
+  SwitchNetwork(SwitchNetwork&&) noexcept = default;
+  SwitchNetwork& operator=(SwitchNetwork&&) noexcept = default;
+  ~SwitchNetwork() = default;
+
   /**
    * @brief Add a transistor: its channel joins @p a and @p b while @p gate is high.
    * @param closesOnLow P-channel: the channel is joined while @p gate is low.
@@ -85,11 +103,11 @@ public:
 
   /**
    * @brief Set a node's capacitance, the weight of its charge in a floating group.
-   * @pre @p node is a node of the network, and @p capacitance is not negative.
+   * @pre @p node is a node of the network, and @p capacitance is from 0 to MAX_CAPACITANCE.
    */
   void setCapacitance(Node node, double capacitance) noexcept {
     assert(node < nodes_.size());
-    assert(capacitance >= 0.0);
+    assert(capacitance >= 0.0 && capacitance <= MAX_CAPACITANCE);
     nodes_[node].capacitance = capacitance;
   }
 
@@ -158,28 +176,45 @@ public:
   /**
    * @brief Evaluate until nothing changes.
    *
-   * Gives up after 200 evaluations per node. The nodes still waiting stay
-   * queued, and the next call goes on from them.
+   * Gives up after EVALUATIONS_PER_NODE evaluations for each node of the
+   * network. The nodes still waiting stay queued, and the next call goes on
+   * from them.
    *
-   * @return Whether the network settled; false if it was still changing after the event limit.
+   * @return Whether the network settled; false if nodes were still waiting at the limit.
    * @note RT-safe after finish(): the queue holds each node at most once
    *       and has more slots than there are nodes, so it does not grow.
    */
-  bool settle() noexcept {
-    const std::size_t LIMIT = 200 * nodes_.size();
+  bool settle() noexcept { return settle(EVALUATIONS_PER_NODE * nodes_.size()); }
+
+  /**
+   * @brief Evaluate until nothing changes, or until @p evaluations nodes have been evaluated.
+   *
+   * An evaluation takes one node from the queue and settles the group it
+   * is joined to: its work grows with the group and with the transistors
+   * at the group's nodes. The limit bounds the number of evaluations, not
+   * their time.
+   *
+   * @param evaluations The most evaluations this call makes.
+   * @return Whether the network settled: true also when the last evaluation
+   *         allowed was the last one needed; false if nodes are still
+   *         waiting, which the next call goes on from.
+   * @note RT-safe after finish().
+   */
+  bool settle(std::size_t evaluations) noexcept {
     std::size_t done = 0;
-    while (head_ != tail_) {
+    while (head_ != tail_ && done < evaluations) {
       const Node NODE = queue_[head_];
       head_ = (head_ + 1) & mask_;
       nodes_[NODE].queued = false;
       evaluate(NODE);
-      if (++done > LIMIT) {
-        unsettled_ = true;
-        break;
-      }
+      ++done;
     }
     events_ += done;
-    return head_ == tail_;
+    if (head_ != tail_) {
+      unsettled_ = true;
+      return false;
+    }
+    return true;
   }
 
   /* ----------------------------- Reading ----------------------------- */
@@ -196,7 +231,7 @@ public:
   /** @brief Node evaluations so far. */
   [[nodiscard]] std::size_t eventCount() const noexcept { return events_; }
 
-  /** @brief Whether any settle() gave up on a network that kept changing. */
+  /** @brief Whether any settle() stopped at its limit with nodes still waiting. */
   [[nodiscard]] bool everUnsettled() const noexcept { return unsettled_; }
 
 private:

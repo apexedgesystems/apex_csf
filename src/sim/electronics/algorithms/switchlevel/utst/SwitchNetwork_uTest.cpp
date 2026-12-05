@@ -17,9 +17,18 @@
 
 #include <cstddef>
 
+#include <limits>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using sim::electronics::algorithms::switchlevel::SwitchNetwork;
+
+// A network is moved, not copied: a copy would come without the room finish() sets aside.
+static_assert(!std::is_copy_constructible_v<SwitchNetwork>);
+static_assert(!std::is_copy_assignable_v<SwitchNetwork>);
+static_assert(std::is_nothrow_move_constructible_v<SwitchNetwork>);
+static_assert(std::is_nothrow_move_assignable_v<SwitchNetwork>);
 
 namespace {
 
@@ -217,6 +226,50 @@ TEST(SwitchNetworkTest, LargerCapacitanceWinsSharedCharge) {
     ASSERT_TRUE(net.settle());
     EXPECT_EQ(net.level(BIG), bigHigh);
     EXPECT_EQ(net.level(SMALL), bigHigh);
+  }
+}
+
+/**
+ * @test Four floating nodes, two high and two low at three quarters of their capacitance,
+ *       joined, are all high at every scale of capacitance the network takes
+ *
+ * At the largest capacitance a node takes the sums are still finite numbers. Beyond it they
+ * are not, and two infinite sums compare as a tie, which is low.
+ */
+TEST(SwitchNetworkTest, SharedChargeIsTheSameAtEveryScaleOfCapacitance) {
+  constexpr SwitchNetwork::Node HIGH_SOURCE = 2;
+  constexpr SwitchNetwork::Node LOW_SOURCE = 3;
+  constexpr SwitchNetwork::Node WRITE = 4;
+  constexpr SwitchNetwork::Node JOIN = 5;
+  constexpr SwitchNetwork::Node FIRST = 6;
+  for (const double scale :
+       {1.0, SwitchNetwork::MAX_CAPACITANCE, 4.0 * std::numeric_limits<double>::min(), 1.0e-15}) {
+    SCOPED_TRACE(scale);
+    SwitchNetwork net(10, SUPPLY);
+    for (SwitchNetwork::Node i = 0; i < 4; ++i) {
+      const bool high = i < 2;
+      net.addSwitch(WRITE, high ? HIGH_SOURCE : LOW_SOURCE, FIRST + i);
+      net.setCapacitance(FIRST + i, high ? scale : 0.75 * scale);
+      if (i > 0) {
+        net.addSwitch(JOIN, FIRST + i - 1, FIRST + i);
+      }
+    }
+    net.finish();
+    net.hold(JOIN, false);
+    net.hold(HIGH_SOURCE, true);
+    net.hold(LOW_SOURCE, false);
+    net.hold(WRITE, true);
+    ASSERT_TRUE(net.settle());
+    net.hold(WRITE, false);
+    ASSERT_TRUE(net.settle());
+    ASSERT_TRUE(net.level(FIRST));
+    ASSERT_FALSE(net.level(FIRST + 3));
+
+    net.hold(JOIN, true);
+    ASSERT_TRUE(net.settle());
+    for (SwitchNetwork::Node i = 0; i < 4; ++i) {
+      EXPECT_TRUE(net.level(FIRST + i)) << "node " << i;
+    }
   }
 }
 
@@ -467,12 +520,96 @@ TEST(SwitchNetworkTest, RingOfThreeInvertersIsReportedUnsettled) {
 }
 
 /**
+ * @test settle() with a number of evaluations makes that many and no more: one too few
+ *       leaves a node waiting and says so, the exact number settles, and none at all
+ *       changes nothing
+ *
+ * A change at the input of eight inverters is one evaluation for the input and one for
+ * each stage.
+ */
+TEST(SwitchNetworkTest, SettleMakesExactlyTheEvaluationsItIsAllowed) {
+  constexpr SwitchNetwork::Node INPUT = 2;
+  constexpr SwitchNetwork::Node STAGES = 8;
+  constexpr std::size_t NEEDED = STAGES + 1;
+  const auto chain = [] {
+    SwitchNetwork net(INPUT + 1 + STAGES, SUPPLY);
+    for (SwitchNetwork::Node stage = 0; stage < STAGES; ++stage) {
+      addLoad(net, INPUT + 1 + stage);
+      net.addSwitch(INPUT + stage, INPUT + 1 + stage, GROUND);
+    }
+    net.finish();
+    net.hold(INPUT, false);
+    EXPECT_TRUE(net.settle());
+    return net;
+  };
+
+  // The exact number: settled on the last evaluation allowed.
+  SwitchNetwork exact = chain();
+  ASSERT_FALSE(exact.everUnsettled());
+  std::size_t before = exact.eventCount();
+  exact.hold(INPUT, true);
+  EXPECT_TRUE(exact.settle(NEEDED));
+  EXPECT_EQ(exact.eventCount() - before, NEEDED);
+  EXPECT_FALSE(exact.everUnsettled());
+  EXPECT_TRUE(exact.level(INPUT + STAGES));
+
+  // One too few: the last stage is still waiting, and one more evaluation finishes it.
+  SwitchNetwork oneShort = chain();
+  before = oneShort.eventCount();
+  oneShort.hold(INPUT, true);
+  EXPECT_FALSE(oneShort.settle(NEEDED - 1));
+  EXPECT_EQ(oneShort.eventCount() - before, NEEDED - 1);
+  EXPECT_TRUE(oneShort.everUnsettled());
+  EXPECT_FALSE(oneShort.level(INPUT + STAGES));
+  EXPECT_FALSE(oneShort.settle(0));
+  EXPECT_EQ(oneShort.eventCount() - before, NEEDED - 1);
+  EXPECT_TRUE(oneShort.settle(1));
+  EXPECT_EQ(oneShort.eventCount() - before, NEEDED);
+  EXPECT_TRUE(oneShort.level(INPUT + STAGES));
+
+  // Nothing waiting: settled whatever the number, and nothing is evaluated.
+  EXPECT_TRUE(oneShort.settle(0));
+  EXPECT_TRUE(oneShort.settle());
+  EXPECT_EQ(oneShort.eventCount() - before, NEEDED);
+}
+
+/**
+ * @test A network that is moved goes on where it was, by construction and by assignment
+ */
+TEST(SwitchNetworkTest, MovedNetworkGoesOnWhereItWas) {
+  constexpr SwitchNetwork::Node IN = 2;
+  constexpr SwitchNetwork::Node OUT = 3;
+  SwitchNetwork first(4, SUPPLY);
+  addLoad(first, OUT);
+  first.addSwitch(IN, OUT, GROUND);
+  first.finish();
+  first.hold(IN, true);
+  ASSERT_TRUE(first.settle());
+  ASSERT_FALSE(first.level(OUT));
+  const std::size_t events = first.eventCount();
+
+  SwitchNetwork constructed(std::move(first));
+  EXPECT_FALSE(constructed.level(OUT));
+  EXPECT_EQ(constructed.eventCount(), events);
+  constructed.hold(IN, false);
+  EXPECT_TRUE(constructed.settle());
+  EXPECT_TRUE(constructed.level(OUT));
+
+  SwitchNetwork assigned(2, SUPPLY);
+  assigned = std::move(constructed);
+  EXPECT_TRUE(assigned.level(OUT));
+  assigned.hold(IN, true);
+  EXPECT_TRUE(assigned.settle());
+  EXPECT_FALSE(assigned.level(OUT));
+}
+
+/**
  * @test A network that keeps changing goes on from where it stopped at
  *       each settle(), however many times, and settles once it can.
  *
  * The ring of three inverters is evaluated through two thousand calls,
- * each of which gives up at its limit of 200 evaluations per node and one
- * more: the nodes still waiting are carried to the next call. Then the
+ * each of which stops at its limit of 200 evaluations per node, no more:
+ * the nodes still waiting are carried to the next call. Then the
  * ring's first node is held low, which leaves nothing to chase: the second
  * is high, the third low, and the network has settled.
  */
@@ -484,7 +621,8 @@ TEST(SwitchNetworkTest, NetworkThatKeepsChangingGoesOnAndSettlesWhenItCan) {
     net.addSwitch(FIRST + (stage + 2) % 3, FIRST + stage, GROUND);
   }
   net.finish();
-  constexpr std::size_t PER_CALL = 200 * 5 + 1;
+  constexpr std::size_t PER_CALL = SwitchNetwork::EVALUATIONS_PER_NODE * 5;
+  ASSERT_EQ(PER_CALL, 1000U);
   for (int call = 0; call < 2000; ++call) {
     const std::size_t before = net.eventCount();
     ASSERT_FALSE(net.settle()) << "call " << call;
