@@ -83,6 +83,19 @@ bool SystemComponentBase::initComponentLog(const std::filesystem::path& logDir) 
   return OPENED;
 }
 
+bool SystemComponentBase::adoptComponentLog(const SystemComponentBase& other,
+                                            const std::filesystem::path& logDir) noexcept {
+  const std::shared_ptr<logs::SystemLog> LOG = other.componentLog_;
+  if (!LOG || LOG->lastOpenStatus() != logs::Status::OK) {
+    return false;
+  }
+  if (LOG->fpath() != componentLogPath(logDir).string()) {
+    return false;
+  }
+  setComponentLog(LOG);
+  return true;
+}
+
 std::string SystemComponentBase::tprmFilename(std::uint32_t fullUid) noexcept {
   return fmt::format("{:06x}.tprm", fullUid);
 }

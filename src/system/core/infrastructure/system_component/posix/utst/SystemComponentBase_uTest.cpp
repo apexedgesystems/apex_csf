@@ -83,6 +83,7 @@ public:
   [[nodiscard]] const char* label() const noexcept override { return "LOGGING"; }
 
   [[nodiscard]] bool hasLog() const noexcept { return componentLog() != nullptr; }
+  [[nodiscard]] const logs::SystemLog* log() const noexcept { return componentLog(); }
 
   /// One INFO line and a flush; the log's status for the pair.
   [[nodiscard]] logs::Status logLine(const std::string& message) noexcept {
@@ -275,6 +276,78 @@ TEST(SystemComponentBaseTest, InitComponentLogCreatesItsSubdirectory) {
   ASSERT_TRUE(std::filesystem::exists(LOG_FILE)) << LOG_FILE;
   const std::string CONTENT = slurp(LOG_FILE);
   EXPECT_NE(CONTENT.find(" INFO: LOGGING - first line\n"), std::string::npos) << CONTENT;
+}
+
+/**
+ * @test A component with the same name, type and index takes the log
+ *       another has open: one object, and both components' lines reach
+ *       the file through it, the taker's after the other is gone.
+ */
+TEST(SystemComponentBaseTest, AdoptComponentLogTakesTheOpenLogOnItsOwnFile) {
+  const TempDir DIR;
+  ASSERT_FALSE(DIR.path().empty()) << "no private directory";
+  auto first = std::make_unique<LoggingComponent>();
+  first->setInstanceIndex(3);
+  ASSERT_TRUE(first->initComponentLog(DIR.path()));
+
+  LoggingComponent second;
+  second.setInstanceIndex(3);
+  ASSERT_TRUE(second.adoptComponentLog(*first, DIR.path()));
+  EXPECT_EQ(second.log(), first->log());
+  EXPECT_EQ(first->logLine("from the first"), logs::Status::OK);
+  EXPECT_EQ(second.logLine("from the second"), logs::Status::OK);
+
+  first.reset();
+  EXPECT_EQ(second.logLine("after the first is gone"), logs::Status::OK);
+
+  const std::string CONTENT = slurp(second.componentLogPath(DIR.path()));
+  const auto FIRST_AT = CONTENT.find(" INFO: LOGGING - from the first\n");
+  const auto SECOND_AT = CONTENT.find(" INFO: LOGGING - from the second\n");
+  const auto LAST_AT = CONTENT.find(" INFO: LOGGING - after the first is gone\n");
+  ASSERT_NE(FIRST_AT, std::string::npos) << CONTENT;
+  ASSERT_NE(SECOND_AT, std::string::npos) << CONTENT;
+  ASSERT_NE(LAST_AT, std::string::npos) << CONTENT;
+  EXPECT_LT(FIRST_AT, SECOND_AT);
+  EXPECT_LT(SECOND_AT, LAST_AT);
+}
+
+/**
+ * @test adoptComponentLog() takes nothing, and leaves the caller's log as
+ *       it was, when the other component has no log, when its file is not
+ *       the caller's (another index), and when its file did not open.
+ */
+TEST(SystemComponentBaseTest, AdoptComponentLogRefusesALogThatIsNotItsOpenFile) {
+  const TempDir DIR;
+  ASSERT_FALSE(DIR.path().empty()) << "no private directory";
+
+  LoggingComponent without;
+  without.setInstanceIndex(3);
+  LoggingComponent taker;
+  taker.setInstanceIndex(3);
+  EXPECT_FALSE(taker.adoptComponentLog(without, DIR.path()));
+  EXPECT_FALSE(taker.hasLog());
+
+  LoggingComponent otherIndex;
+  otherIndex.setInstanceIndex(4);
+  ASSERT_TRUE(otherIndex.initComponentLog(DIR.path()));
+  EXPECT_FALSE(taker.adoptComponentLog(otherIndex, DIR.path()));
+  EXPECT_FALSE(taker.hasLog());
+
+  // A regular file where the log tree's root should be: the log is installed and not open.
+  const auto NOT_A_DIR = DIR.path() / "occupied";
+  std::ofstream(NOT_A_DIR) << "x";
+  LoggingComponent unopened;
+  unopened.setInstanceIndex(3);
+  ASSERT_FALSE(unopened.initComponentLog(NOT_A_DIR));
+  ASSERT_TRUE(unopened.hasLog());
+  EXPECT_FALSE(taker.adoptComponentLog(unopened, NOT_A_DIR));
+  EXPECT_FALSE(taker.hasLog());
+
+  // The taker's own log stays when nothing is taken.
+  ASSERT_TRUE(taker.initComponentLog(DIR.path()));
+  const logs::SystemLog* const OWN = taker.log();
+  EXPECT_FALSE(taker.adoptComponentLog(otherIndex, DIR.path()));
+  EXPECT_EQ(taker.log(), OWN);
 }
 
 /** @test A component stays movable, and a move carries its lock. */

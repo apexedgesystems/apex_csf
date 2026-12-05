@@ -68,6 +68,8 @@ struct ReloadProbe {
   std::array<std::atomic<bool>, MAX_INSTANCES + 1> destroyedInTask{};
   /// Hash of the id of the thread that initialized the instance; 0 until then.
   std::array<std::atomic<std::size_t>, MAX_INSTANCES + 1> initThread{};
+  /// The log object the instance held when it was initialized; null until then.
+  std::array<std::atomic<const void*>, MAX_INSTANCES + 1> logAtInit{};
   /// Parameter loads the instance took from a file.
   std::array<std::atomic<std::uint32_t>, MAX_INSTANCES + 1> tprmLoads{};
   /// Set when a parameter load ran while a run of the instance was inside the task.
@@ -131,6 +133,7 @@ struct ReloadProbe {
       destroyed[n].store(false, std::memory_order_release);
       destroyedInTask[n].store(false, std::memory_order_release);
       initThread[n].store(0, std::memory_order_release);
+      logAtInit[n].store(nullptr, std::memory_order_release);
       tprmLoads[n].store(0, std::memory_order_release);
       tprmLoadedInTask[n].store(false, std::memory_order_release);
       tprmLoadThread[n].store(0, std::memory_order_release);
@@ -324,6 +327,7 @@ protected:
     }
     if (probe_ != nullptr) {
       probe_->initThread[number_].store(ReloadProbe::thisThread(), std::memory_order_release);
+      probe_->logAtInit[number_].store(componentLog(), std::memory_order_release);
       probe_->inInit[number_].store(true, std::memory_order_release);
       const auto DEADLINE = std::chrono::steady_clock::now() + HOLD_LIMIT;
       while (probe_->holdInit.load(std::memory_order_acquire) &&

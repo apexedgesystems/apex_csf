@@ -938,6 +938,15 @@ TEST_F(ReloadLibraryTest, SwappedInComponentHasItsLog) {
   EXPECT_NE(SWAP_LOG.find("RELOAD_LIBRARY_LOG_ARCHIVED: uid=0x00FB00"), std::string::npos);
   EXPECT_NE(SWAP_LOG.find("RELOAD_LIBRARY_OK: uid=0x00FB00"), std::string::npos);
 
+  // It keeps the name, so the log is the one the linked instance has
+  // open on that file: one object, and the swap log says where it came from.
+  ASSERT_NE(probe_.logAtInit[1].load(), nullptr);
+  EXPECT_EQ(probe_.logAtInit[2].load(), probe_.logAtInit[1].load())
+      << "the replacement was given a second log on the file the linked instance has open";
+  EXPECT_NE(SWAP_LOG.find("log=" + LOG_FILE.string() + " from=replaced_instance"),
+            std::string::npos)
+      << SWAP_LOG;
+
   // The action's command was handed over: the replacement (instance 2 on
   // the probe) was initialized on a thread other than the task thread.
   EXPECT_NE(SWAP_LOG.find("RELOAD_LIBRARY_DEFERRED: uid=0x00FB00"), std::string::npos) << SWAP_LOG;
@@ -969,6 +978,12 @@ TEST_F(ReloadLibraryTest, RenamedReplacementIsReportedWithItsOwnLog) {
             std::string::npos)
       << SWAP_LOG;
   EXPECT_EQ(SWAP_LOG.find("log=" + OLD_LOG_FILE.string()), std::string::npos) << SWAP_LOG;
+
+  // Another file, so another log object, opened for it.
+  ASSERT_NE(probe_.logAtInit[2].load(), nullptr);
+  EXPECT_NE(probe_.logAtInit[2].load(), probe_.logAtInit[1].load());
+  EXPECT_NE(SWAP_LOG.find("log=" + NEW_LOG_FILE.string() + " from=open"), std::string::npos)
+      << SWAP_LOG;
 
   // The archive is of the file the linked instance wrote.
   const auto ARCHIVES = archivedLogs();

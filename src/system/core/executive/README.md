@@ -203,6 +203,14 @@ published and unlocked; the old one stays locked.
   still loaded while the next one is prepared; the loader opens each
   file under a spelling of its path that no earlier load used, so a
   second reload runs the library uploaded for it.
+- **Log.** The new instance has its log before it loads parameters and
+  initializes. One that keeps the component's name and type takes the
+  log the old instance has open: both write through one queue to one
+  file, in the order the lines were offered, and ExternalIO builds no
+  queue. One whose name or type selects another file opens its own log
+  there, which costs ExternalIO the construction of that log's queue.
+  `RELOAD_LIBRARY_LOG_ATTACHED` in the swap log names the file and which
+  of the two it was (`from=replaced_instance` or `from=open`).
 - **Compatibility.** The replacement must provide every registered data
   block (same category, name and size) and every scheduled task,
   sequenced in a group at the same phase, with the tasks of one sequence

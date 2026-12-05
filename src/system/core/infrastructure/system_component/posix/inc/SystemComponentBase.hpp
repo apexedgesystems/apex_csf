@@ -449,6 +449,23 @@ public:
    */
   [[nodiscard]] bool initComponentLog(const std::filesystem::path& logDir) noexcept;
 
+  /**
+   * @brief Take the log another component holds, when it is this one's file.
+   * @param other Component whose log is taken.
+   * @param logDir Root of the log tree.
+   * @return true when this component now holds other's log. false, with
+   *         this component's log unchanged, when other has none, when its
+   *         file did not open, or when its file is not
+   *         componentLogPath(logDir).
+   * @note For an instance that takes another's place under the same name,
+   *       type and index: both then write through one queue to one open
+   *       file, and no queue is built. other keeps its log.
+   * @note Must be called AFTER setInstanceIndex().
+   * @note NOT RT-safe: Acquires the log's mutex to read its path.
+   */
+  [[nodiscard]] bool adoptComponentLog(const SystemComponentBase& other,
+                                       const std::filesystem::path& logDir) noexcept;
+
 protected:
   /**
    * @brief Set dedicated component log (for operational logging).

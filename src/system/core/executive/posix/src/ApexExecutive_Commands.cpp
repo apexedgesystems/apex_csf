@@ -484,13 +484,17 @@ std::uint8_t ApexExecutive::handleCommand(std::uint16_t opcode,
 
     // The new instance gets its log before it loads parameters and
     // initializes, as registration does. The file is the one its own name
-    // and type select: a replacement that keeps both appends to the file
-    // the old instance wrote, and any other replacement opens its own.
+    // and type select. A replacement that keeps both takes the log the
+    // old instance has open on that file, so the two write through one
+    // queue and this thread builds none; any other replacement opens its
+    // own.
     const std::string NEW_LOG_PATH = newComp->componentLogPath(fileSystem_.logDir()).string();
-    if (newComp->initComponentLog(fileSystem_.logDir())) {
+    const bool LOG_TAKEN = newComp->adoptComponentLog(*oldComp, fileSystem_.logDir());
+    if (LOG_TAKEN || newComp->initComponentLog(fileSystem_.logDir())) {
       if (auto* sl = fileSystem_.swapLog()) {
-        sl->info("SWAP", fmt::format("RELOAD_LIBRARY_LOG_ATTACHED: uid=0x{:06X} log={}", targetUid,
-                                     NEW_LOG_PATH));
+        sl->info("SWAP",
+                 fmt::format("RELOAD_LIBRARY_LOG_ATTACHED: uid=0x{:06X} log={} from={}", targetUid,
+                             NEW_LOG_PATH, LOG_TAKEN ? "replaced_instance" : "open"));
       }
     } else {
       sysLog_->warning(label(), static_cast<std::uint8_t>(WARN_IO_ERROR),
