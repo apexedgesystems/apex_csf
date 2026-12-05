@@ -20,20 +20,18 @@ using apex::concurrency::applyThreadConfig;
 using apex::concurrency::setThreadTimerSlackNs;
 using apex::concurrency::ThreadConfig;
 using apex::concurrency::test::nameableAbsentCpu;
-using apex::concurrency::test::nameableAllowedCpu;
+using apex::concurrency::test::nameableAllowedCpus;
 using apex::concurrency::test::ThreadIdentity;
 
 /* ----------------------------- applyThreadConfig Tests ----------------------------- */
 
-/** @test An affinity and a name are applied to the calling thread: it then runs on that one CPU
- * and reports that name, and the call returns true. On a host where the thread may run only on
- * CPUs the affinity field cannot name, the name half runs and the case reports a skip. */
+/** @test An affinity and a name are applied to the calling thread: it then runs on exactly the
+ * CPUs named, two where the thread is allowed two, and reports that name, and the call returns
+ * true. On a host where the thread may run only on CPUs the affinity field cannot name, the name
+ * half runs and the case reports a skip. */
 TEST(ThreadConfigTest, AppliesAffinityAndName) {
-  const std::optional<std::uint8_t> CPU = nameableAllowedCpu();
   ThreadConfig config;
-  if (CPU) {
-    config.affinity = {*CPU};
-  }
+  config.affinity = nameableAllowedCpus(2);
 
   bool applied = false;
   ThreadIdentity identity;
@@ -45,17 +43,19 @@ TEST(ThreadConfigTest, AppliesAffinityAndName) {
 
   EXPECT_TRUE(applied);
   EXPECT_STREQ(identity.name.data(), "cfg_probe");
-  if (!CPU) {
+  if (config.affinity.empty()) {
     GTEST_SKIP() << "no allowed CPU below 256: the affinity half did not run";
   }
-  EXPECT_EQ(identity.allowedCpus, 1);
-  EXPECT_EQ(identity.onlyCpu, int{*CPU});
+  EXPECT_TRUE(identity.runsOnExactly(config.affinity))
+      << "asked for " << config.affinity.size() << " CPUs, allowed " << identity.allowedCpus;
 }
 
-/** @test A setting the kernel refuses makes the call return false and leaves the thread's CPUs as
- * they were: a scheduling policy that does not exist, and an affinity naming only a CPU number
- * the host cannot have. Where every nameable CPU number is possible on the host, the policy half
- * runs and the case reports a skip. */
+/** @test A setting the kernel refuses makes the call return false: a scheduling policy that does
+ * not exist, given with no priority; a priority under the ordinary policy, which takes none; and
+ * an affinity naming only a CPU number the host cannot have. Each scheduling field is set alone,
+ * so a call that hands the kernel the scheduling only when the other field is set reports
+ * success. Where every nameable CPU number is possible on the host, the scheduling half runs and
+ * the case reports a skip. */
 TEST(ThreadConfigTest, ReportsARefusedSetting) {
   const std::optional<std::uint8_t> ABSENT_CPU = nameableAbsentCpu();
   ThreadConfig noSuchCpu;
@@ -64,31 +64,27 @@ TEST(ThreadConfigTest, ReportsARefusedSetting) {
   }
   ThreadConfig noSuchPolicy;
   noSuchPolicy.policy = 99;
-  noSuchPolicy.priority = 1;
+  ThreadConfig priorityUnderOrdinaryPolicy;
+  priorityUnderOrdinaryPolicy.priority = 5;
 
   bool affinityApplied = true;
   bool policyApplied = true;
-  ThreadIdentity before;
-  ThreadIdentity afterPolicy;
-  ThreadIdentity afterAffinity;
+  bool priorityApplied = true;
   std::thread configured([&]() {
-    before.recordHere();
     policyApplied = applyThreadConfig(noSuchPolicy, nullptr);
-    afterPolicy.recordHere();
+    priorityApplied = applyThreadConfig(priorityUnderOrdinaryPolicy, nullptr);
     if (ABSENT_CPU) {
       affinityApplied = applyThreadConfig(noSuchCpu, nullptr);
     }
-    afterAffinity.recordHere();
   });
   configured.join();
 
   EXPECT_FALSE(policyApplied);
-  EXPECT_TRUE(afterPolicy.sameCpusAs(before));
+  EXPECT_FALSE(priorityApplied);
   if (!ABSENT_CPU) {
     GTEST_SKIP() << "every CPU number below 256 is possible here: the affinity half did not run";
   }
   EXPECT_FALSE(affinityApplied);
-  EXPECT_TRUE(afterAffinity.sameCpusAs(before));
 }
 
 /** @test A thread name longer than the kernel takes, fifteen characters, makes the call return

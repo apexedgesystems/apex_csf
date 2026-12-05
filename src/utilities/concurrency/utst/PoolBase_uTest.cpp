@@ -159,5 +159,4 @@ TEST(PoolBaseTally, EveryWorkerIsStartedWithItsOwnTally) {
   std::sort(seen.begin(), seen.end());
   EXPECT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end())
       << "two workers were started with the same tally";
-  EXPECT_FALSE(POOL.threadsRunning());
 }

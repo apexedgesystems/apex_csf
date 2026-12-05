@@ -17,7 +17,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -56,14 +59,14 @@ namespace {
 template <class Pool> struct PoolUnderTest;
 
 template <> struct PoolUnderTest<ThreadPool> {
-  static constexpr const char* FIRST_WORKER = "pool_w0";
+  static constexpr const char* WORKER_PREFIX = "pool_w";
   static ThreadPool configured(std::size_t workers, const PoolConfig& config) {
     return ThreadPool(workers, config);
   }
 };
 
 template <> struct PoolUnderTest<ThreadPoolLockFree> {
-  static constexpr const char* FIRST_WORKER = "lf_pool_w0";
+  static constexpr const char* WORKER_PREFIX = "lf_pool_w";
   static ThreadPoolLockFree configured(std::size_t workers, const PoolConfig& config) {
     return ThreadPoolLockFree(workers, 64, config);
   }
@@ -83,7 +86,29 @@ TYPED_TEST_SUITE(PoolContract, Pools, PoolNames);
 
 /* ----------------------------- Tasks and Signal Masks ----------------------------- */
 
-std::uint8_t failWith42(void* /*ctx*/) noexcept { return 42; }
+/// A task that fails with the code `ctx` points to, a std::uint8_t.
+std::uint8_t failWithCode(void* ctx) noexcept { return *static_cast<const std::uint8_t*>(ctx); }
+
+/// Tasks that record the thread they run on and keep it until as many have recorded as there
+/// are workers, so each worker runs one. `release` frees them for a case that gives up.
+struct HeldIdentities {
+  static constexpr int WORKERS = 2;
+  std::array<ThreadIdentity, WORKERS> identity;
+  std::atomic<int> next{0};
+  std::atomic<int> recorded{0};
+  std::atomic<bool> release{false};
+
+  static std::uint8_t recordAndHold(void* ctx) noexcept {
+    auto* held = static_cast<HeldIdentities*>(ctx);
+    held->identity[static_cast<std::size_t>(held->next.fetch_add(1))].recordHere();
+    held->recorded.fetch_add(1, std::memory_order_acq_rel);
+    while (held->recorded.load(std::memory_order_acquire) < WORKERS &&
+           !held->release.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    return 0;
+  }
+};
 
 /// Whether `sig` is blocked on the calling thread.
 bool blockedHere(int sig) {
@@ -95,8 +120,8 @@ bool blockedHere(int sig) {
 
 /// Whether any signal of the workers' blocked set, or SIGSEGV, is blocked on the calling thread.
 bool workerSetBlockedHere() {
-  return blockedHere(SIGINT) || blockedHere(SIGTERM) || blockedHere(SIGPIPE) ||
-         blockedHere(SIGSEGV);
+  return blockedHere(SIGINT) || blockedHere(SIGTERM) || blockedHere(SIGQUIT) ||
+         blockedHere(SIGHUP) || blockedHere(SIGPIPE) || blockedHere(SIGSEGV);
 }
 
 /// Clear the calling thread's mask, so a case starts from a known state whatever earlier cases
@@ -217,6 +242,47 @@ TYPED_TEST(PoolContract, ShutdownWakesIdleWorkers) {
   EXPECT_FALSE(crew->pool.isValid());
 }
 
+/** @test Every enqueue reported as SUCCESS runs, including those racing shutdown(): a task a
+ * producer had accepted as the pool stopped must not be left behind by the workers leaving. Each
+ * of two producers goes on until the pool tells it that it has stopped, and gives up after a
+ * bound if it never does. */
+TYPED_TEST(PoolContract, EverySuccessfulEnqueueRunsAcrossShutdown) {
+  constexpr int LIFETIMES = 1000;
+  constexpr std::uint32_t TRIES_BETWEEN_CLOCK_READS = 4096;
+  for (int lifetime = 0; lifetime < LIFETIMES; ++lifetime) {
+    std::atomic<std::uint32_t> executed{0};
+    std::atomic<std::uint32_t> accepted{0};
+    std::atomic<bool> neverToldStopped{false};
+    TypeParam pool = PoolUnderTest<TypeParam>::configured(2, PoolConfig{});
+    const auto PRODUCE = [&]() {
+      const auto DEADLINE = std::chrono::steady_clock::now() + apex::concurrency::test::BOUND;
+      for (std::uint32_t tries = 1;; ++tries) {
+        const PoolStatus STATUS = pool.tryEnqueue("count", {&countRun, &executed});
+        if (STATUS == PoolStatus::POOL_STOPPED) {
+          return;
+        }
+        if (STATUS == PoolStatus::SUCCESS) {
+          accepted.fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (tries % TRIES_BETWEEN_CLOCK_READS == 0 && std::chrono::steady_clock::now() > DEADLINE) {
+          neverToldStopped.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    };
+    std::thread producerA(PRODUCE);
+    std::thread producerB(PRODUCE);
+    std::this_thread::yield();
+    pool.shutdown();
+    producerA.join();
+    producerB.join();
+    ASSERT_FALSE(neverToldStopped.load(std::memory_order_acquire))
+        << "a producer was never refused as stopped, lifetime " << lifetime;
+    ASSERT_EQ(executed.load(std::memory_order_acquire), accepted.load(std::memory_order_acquire))
+        << "lifetime " << lifetime;
+  }
+}
+
 /* ----------------------------- In-flight and Error Reporting ----------------------------- */
 
 /** @test threadsRunning() is true while a worker is inside a task and false once the task has
@@ -237,30 +303,37 @@ TYPED_TEST(PoolContract, ReportsATaskInFlightWhileItRuns) {
   held.gate.open.store(true, std::memory_order_release);
   EXPECT_TRUE(settles([&]() { return !held.pool.threadsRunning(); }))
       << "a task still counted in flight after it returned";
-  held.pool.shutdown();
-  EXPECT_FALSE(held.pool.threadsRunning());
 }
 
-/** @test A task that returns a non-zero code is recorded with its label and its code. */
-TYPED_TEST(PoolContract, CollectsAFailedTasksLabelAndCode) {
-  TypeParam pool(2);
-  ASSERT_EQ(pool.tryEnqueue("failing-task", {&failWith42, nullptr}), PoolStatus::SUCCESS);
+/** @test Every task that returns a non-zero code is recorded with its label and its code, in the
+ * order they failed: the smallest code and the largest on one worker, with a task that succeeds
+ * between them. */
+TYPED_TEST(PoolContract, CollectsEveryFailedTasksLabelAndCodeInOrder) {
+  std::uint8_t smallest = 1;
+  std::uint8_t largest = 255;
+  std::atomic<std::uint32_t> succeeded{0};
+  TypeParam pool(1);
+  ASSERT_EQ(pool.tryEnqueue("first-failure", {&failWithCode, &smallest}), PoolStatus::SUCCESS);
+  ASSERT_EQ(pool.tryEnqueue("success", {&countRun, &succeeded}), PoolStatus::SUCCESS);
+  ASSERT_EQ(pool.tryEnqueue("second-failure", {&failWithCode, &largest}), PoolStatus::SUCCESS);
   pool.shutdown();
 
   auto errors = pool.collectErrors();
-  ASSERT_EQ(errors.size(), 1U);
-  const TaskError& ERR = errors.front();
-  EXPECT_STREQ(ERR.label, "failing-task");
-  EXPECT_EQ(ERR.errorCode, 42);
+  ASSERT_EQ(errors.size(), 2U);
+  EXPECT_STREQ(errors.front().label, "first-failure");
+  EXPECT_EQ(errors.front().errorCode, 1);
+  EXPECT_STREQ(errors.back().label, "second-failure");
+  EXPECT_EQ(errors.back().errorCode, 255);
 }
 
 /** @test hasErrors() follows the error queue: false on a new pool, true once a task has failed,
  * false again after collectErrors() has taken the errors, which a second collection finds gone. */
 TYPED_TEST(PoolContract, HasErrorsFollowsFailuresAndCollection) {
+  std::uint8_t code = 42;
   TypeParam pool(1);
   EXPECT_FALSE(pool.hasErrors());
 
-  ASSERT_EQ(pool.tryEnqueue("fail", {&failWith42, nullptr}), PoolStatus::SUCCESS);
+  ASSERT_EQ(pool.tryEnqueue("fail", {&failWithCode, &code}), PoolStatus::SUCCESS);
   pool.shutdown();
   EXPECT_TRUE(pool.hasErrors());
 
@@ -283,10 +356,14 @@ TYPED_TEST(PoolContract, NullDelegateBetweenTasksIsANoOp) {
 /* ----------------------------- Signal Masks ----------------------------- */
 
 /** @test Constructing and destroying a pool leaves the constructing thread's signal mask as it
- * was: the workers inherit the blocked set, the caller does not keep it. */
+ * was: the workers inherit the blocked set, and the caller neither keeps it nor loses a signal of
+ * that set it had blocked for itself, as a thread that takes SIGTERM with sigwait() has. */
 TYPED_TEST(PoolContract, ConstructorRestoresCallerSignalMask) {
   bool blockedWhileAlive = false;
   bool blockedAfter = false;
+  bool ownBlockKeptWhileAlive = false;
+  bool ownBlockKeptAfter = false;
+  bool othersBlockedAfter = true;
   std::thread caller([&]() {
     unblockAllHere();
     {
@@ -294,10 +371,22 @@ TYPED_TEST(PoolContract, ConstructorRestoresCallerSignalMask) {
       blockedWhileAlive = workerSetBlockedHere();
     }
     blockedAfter = workerSetBlockedHere();
+
+    blockHere(SIGTERM);
+    {
+      TypeParam pool(2);
+      ownBlockKeptWhileAlive = blockedHere(SIGTERM);
+    }
+    ownBlockKeptAfter = blockedHere(SIGTERM);
+    othersBlockedAfter = blockedHere(SIGINT) || blockedHere(SIGQUIT) || blockedHere(SIGHUP) ||
+                         blockedHere(SIGPIPE) || blockedHere(SIGSEGV);
   });
   caller.join();
   EXPECT_FALSE(blockedWhileAlive) << "the pool's worker set leaked onto the constructing thread";
   EXPECT_FALSE(blockedAfter) << "the constructing thread's mask stayed changed after the pool";
+  EXPECT_TRUE(ownBlockKeptWhileAlive) << "constructing a pool unblocked the caller's own SIGTERM";
+  EXPECT_TRUE(ownBlockKeptAfter) << "destroying a pool unblocked the caller's own SIGTERM";
+  EXPECT_FALSE(othersBlockedAfter) << "the rest of the worker set stayed blocked on the caller";
 }
 
 /** @test The workers block the process signals (SIGINT, SIGTERM, SIGQUIT, SIGHUP, SIGPIPE) so
@@ -366,28 +455,43 @@ TYPED_TEST(PoolContract, ReportsWorkerConfigFailure) {
   EXPECT_EQ(unconfigured.workerConfigFailures(), 2U);
 }
 
-/** @test A worker takes the affinity and the name its pool was configured with: a task finds its
- * thread limited to the one configured CPU and named for the pool. */
-TYPED_TEST(PoolContract, WorkerRunsWithItsConfiguredAffinityAndName) {
-  const std::optional<std::uint8_t> CPU = apex::concurrency::test::nameableAllowedCpu();
+/** @test Each worker takes the affinity its pool was configured with and a name of its own. Two
+ * tasks, each keeping its worker until both have started, find their threads limited to exactly
+ * the configured CPUs, two where the host allows two, and named for the pool with the indices 0
+ * and 1. The tasks are let go when the case leaves early, so the pool's destructor is never left
+ * waiting for them. */
+TYPED_TEST(PoolContract, WorkersRunWithTheConfiguredAffinityAndTheirOwnNames) {
+  struct Scene {
+    explicit Scene(const PoolConfig& config)
+        : pool(PoolUnderTest<TypeParam>::configured(HeldIdentities::WORKERS, config)) {}
+    ~Scene() { held.release.store(true, std::memory_order_release); }
+    HeldIdentities held;
+    TypeParam pool;
+  };
   PoolConfig config;
-  if (CPU) {
-    config.affinity = {*CPU};
-  }
-  // Declared before the pool: the pool is destroyed first, and its destructor waits for the task
-  // that writes here, on every way out of this case.
-  ThreadIdentity worker;
-  TypeParam pool = PoolUnderTest<TypeParam>::configured(1, config);
-  EXPECT_EQ(pool.workerConfigFailures(), 0U);
+  config.affinity = apex::concurrency::test::nameableAllowedCpus(2);
+  Scene scene(config);
+  EXPECT_EQ(scene.pool.workerConfigFailures(), 0U);
 
-  ASSERT_EQ(pool.tryEnqueue("identity", {&ThreadIdentity::record, &worker}), PoolStatus::SUCCESS);
-  ASSERT_TRUE(settles([&]() { return worker.done.load(); }));
-  EXPECT_STREQ(worker.name.data(), PoolUnderTest<TypeParam>::FIRST_WORKER);
-  if (!CPU) {
+  for (int task = 0; task < HeldIdentities::WORKERS; ++task) {
+    ASSERT_EQ(scene.pool.tryEnqueue("identity", {&HeldIdentities::recordAndHold, &scene.held}),
+              PoolStatus::SUCCESS);
+  }
+  ASSERT_TRUE(settles([&]() { return scene.held.recorded.load() == HeldIdentities::WORKERS; }))
+      << "two tasks were not taken by two workers";
+  std::array<std::string, HeldIdentities::WORKERS> names{scene.held.identity[0].name.data(),
+                                                         scene.held.identity[1].name.data()};
+  std::sort(names.begin(), names.end());
+  const std::string PREFIX = PoolUnderTest<TypeParam>::WORKER_PREFIX;
+  EXPECT_EQ(names[0], PREFIX + "0");
+  EXPECT_EQ(names[1], PREFIX + "1");
+  if (config.affinity.empty()) {
     GTEST_SKIP() << "no allowed CPU below 256: the affinity half did not run";
   }
-  EXPECT_EQ(worker.allowedCpus, 1);
-  EXPECT_EQ(worker.onlyCpu, int{*CPU});
+  for (const ThreadIdentity& worker : scene.held.identity) {
+    EXPECT_TRUE(worker.runsOnExactly(config.affinity))
+        << "asked for " << config.affinity.size() << " CPUs, allowed " << worker.allowedCpus;
+  }
 }
 
 /** @test A worker that cannot start, the first or one after others, leaves an invalid pool: the

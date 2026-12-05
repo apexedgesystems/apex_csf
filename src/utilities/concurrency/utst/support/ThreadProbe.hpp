@@ -9,7 +9,6 @@
  */
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <pthread.h>
 #include <sched.h>
@@ -28,22 +28,23 @@ namespace apex {
 namespace concurrency {
 namespace test {
 
-/// The first CPU the calling thread may run on that an affinity setting can name. The affinity
-/// field holds CPU numbers as uint8_t, so only CPUs 0 to 255 qualify. Empty when the thread may
-/// run only on higher-numbered CPUs or its mask cannot be read: a test then has no affinity it
-/// can request and expect to see applied.
-inline std::optional<std::uint8_t> nameableAllowedCpu() noexcept {
+/// The first CPUs, `most` at the most, that the calling thread may run on and an affinity setting
+/// can name. The affinity field holds CPU numbers as uint8_t, so only CPUs 0 to 255 qualify.
+/// Empty when the thread may run only on higher-numbered CPUs or its mask cannot be read: a test
+/// then has no affinity it can request and expect to see applied.
+inline std::vector<std::uint8_t> nameableAllowedCpus(std::size_t most) {
+  std::vector<std::uint8_t> cpus;
   cpu_set_t allowed;
   CPU_ZERO(&allowed);
   if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
-    return std::nullopt;
+    return cpus;
   }
-  for (int cpu = 0; cpu <= std::numeric_limits<std::uint8_t>::max(); ++cpu) {
+  for (int cpu = 0; cpu <= std::numeric_limits<std::uint8_t>::max() && cpus.size() < most; ++cpu) {
     if (CPU_ISSET(cpu, &allowed)) {
-      return static_cast<std::uint8_t>(cpu);
+      cpus.push_back(static_cast<std::uint8_t>(cpu));
     }
   }
-  return std::nullopt;
+  return cpus;
 }
 
 /// A CPU number from 0 to 255 that this host cannot have: one outside the set the kernel lists
@@ -82,12 +83,11 @@ inline std::optional<std::uint8_t> nameableAbsentCpu() {
   return std::nullopt;
 }
 
-/// A thread's own account of itself, published by `done`.
+/// A thread's own account of itself. Whoever reads it waits for the thread or for a signal the
+/// thread gives after recording.
 struct ThreadIdentity {
-  std::atomic<bool> done{false};
   cpu_set_t allowed{};         ///< The CPUs the thread may run on, when allowedCpus is not -1.
   int allowedCpus{-1};         ///< How many CPUs the thread may run on.
-  int onlyCpu{-1};             ///< That CPU when there is exactly one, else -1.
   std::array<char, 16> name{}; ///< The thread's name.
 
   /// Fill from the calling thread.
@@ -95,16 +95,8 @@ struct ThreadIdentity {
     CPU_ZERO(&allowed);
     if (pthread_getaffinity_np(pthread_self(), sizeof(allowed), &allowed) == 0) {
       allowedCpus = CPU_COUNT(&allowed);
-      if (allowedCpus == 1) {
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-          if (CPU_ISSET(cpu, &allowed)) {
-            onlyCpu = cpu;
-          }
-        }
-      }
     }
     pthread_getname_np(pthread_self(), name.data(), name.size());
-    done.store(true, std::memory_order_release);
   }
 
   /// True when both records read their CPU set and the two sets are the same.
@@ -112,10 +104,17 @@ struct ThreadIdentity {
     return allowedCpus >= 0 && other.allowedCpus >= 0 && CPU_EQUAL(&allowed, &other.allowed) != 0;
   }
 
-  /// The same, as a pool task: `ctx` is a ThreadIdentity.
-  static std::uint8_t record(void* ctx) noexcept {
-    static_cast<ThreadIdentity*>(ctx)->recordHere();
-    return 0;
+  /// True when the record read its CPU set and the set is exactly `cpus`, each named once.
+  [[nodiscard]] bool runsOnExactly(const std::vector<std::uint8_t>& cpus) const noexcept {
+    if (allowedCpus < 0 || static_cast<std::size_t>(allowedCpus) != cpus.size()) {
+      return false;
+    }
+    for (const std::uint8_t CPU : cpus) {
+      if (!CPU_ISSET(CPU, &allowed)) {
+        return false;
+      }
+    }
+    return true;
   }
 };
 
