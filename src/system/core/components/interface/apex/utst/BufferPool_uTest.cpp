@@ -83,9 +83,11 @@ TEST(BufferPool, CapacityIsUsableToItsLastByteAndOneMoreIsRefused) {
   EXPECT_EQ(pool.available(), 16U);
 }
 
-/** @test Acquire clears metadata from previous use. */
-TEST(BufferPool, AcquireClearsMetadata) {
-  BufferPool pool(16, 1024);
+/** @test A released buffer reaches its next holder with every field of the last use cleared. The
+ * pool has one buffer, so the next acquire hands back the same one whatever order the pool
+ * reuses buffers in. */
+TEST(BufferPool, ReleaseClearsEveryFieldForTheNextHolder) {
+  BufferPool pool(1, 1024);
 
   MessageBuffer* buf = pool.acquire(100);
   ASSERT_NE(buf, nullptr);
@@ -95,19 +97,25 @@ TEST(BufferPool, AcquireClearsMetadata) {
   buf->opcode = 0xABCD;
   buf->sequence = 0x1234;
   buf->internalOrigin = true;
+  buf->originServerId = 7;
+  buf->ackRequested = true;
+  buf->status = 3;
 
   pool.release(buf);
 
-  MessageBuffer* buf2 = pool.acquire(100);
-  ASSERT_NE(buf2, nullptr);
+  MessageBuffer* next = pool.acquire(100);
+  ASSERT_EQ(next, buf);
 
-  EXPECT_EQ(buf2->length, 0);
-  EXPECT_EQ(buf2->fullUid, 0);
-  EXPECT_EQ(buf2->opcode, 0);
-  EXPECT_EQ(buf2->sequence, 0);
-  EXPECT_FALSE(buf2->internalOrigin);
+  EXPECT_EQ(next->length, 0);
+  EXPECT_EQ(next->fullUid, 0);
+  EXPECT_EQ(next->opcode, 0);
+  EXPECT_EQ(next->sequence, 0);
+  EXPECT_FALSE(next->internalOrigin);
+  EXPECT_EQ(next->originServerId, 0);
+  EXPECT_FALSE(next->ackRequested);
+  EXPECT_EQ(next->status, 0);
 
-  pool.release(buf2);
+  pool.release(next);
 }
 
 /* ----------------------------- Release Tests ----------------------------- */
@@ -245,7 +253,9 @@ TEST(BufferPool, StatisticsTracking) {
 
 /* ----------------------------- Thread Safety Tests ----------------------------- */
 
-/** @test Threads acquiring and releasing at once never lose a buffer or share one. */
+/** @test Threads acquiring and releasing at once never lose a buffer or share one, and none is
+ * refused: each of four threads holds one buffer of four at the most, so one is always free and
+ * an acquire that comes back empty gave up when another thread changed the map under it. */
 TEST(BufferPool, ConcurrentAcquireReleaseKeepsEveryBuffer) {
   constexpr std::size_t POOL_SIZE = 4;
   constexpr std::size_t THREADS = 4;
@@ -254,17 +264,19 @@ TEST(BufferPool, ConcurrentAcquireReleaseKeepsEveryBuffer) {
   BufferPool pool(POOL_SIZE, 64);
   std::atomic<bool> start{false};
   std::atomic<std::size_t> shared{0};
+  std::atomic<std::size_t> refused{0};
 
   std::vector<std::thread> crew;
   crew.reserve(THREADS);
   for (std::size_t id = 0; id < THREADS; ++id) {
-    crew.emplace_back([&pool, &start, &shared, id]() {
+    crew.emplace_back([&pool, &start, &shared, &refused, id]() {
       while (!start.load(std::memory_order_acquire)) {
         std::this_thread::yield();
       }
       for (std::size_t cycle = 0; cycle < CYCLES; ++cycle) {
         MessageBuffer* buf = pool.acquire(8);
         if (buf == nullptr) {
+          refused.fetch_add(1U, std::memory_order_relaxed);
           continue;
         }
         // The owner's mark must survive until the owner releases the buffer.
@@ -286,6 +298,7 @@ TEST(BufferPool, ConcurrentAcquireReleaseKeepsEveryBuffer) {
   }
 
   EXPECT_EQ(shared.load(), 0U);
+  EXPECT_EQ(refused.load(), 0U) << "an acquire was refused with a buffer free";
   EXPECT_EQ(pool.available(), POOL_SIZE);
 
   // Every buffer can be taken again, each once.
