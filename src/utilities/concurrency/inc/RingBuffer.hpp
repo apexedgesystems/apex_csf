@@ -8,7 +8,7 @@
  *  - Maximum throughput for single-threaded use (zero atomics).
  *  - Fixed capacity, non-blocking tryPush/tryPop API.
  *  - No heap allocation after construction.
- *  - API compatible with SPSCQueue and LockFreeQueue.
+ *  - tryPush and tryPop as on SPSCQueue and LockFreeQueue.
  *
  * Requirements:
  *  - Capacity >= 2. The buffer holds one less than a power of two: the smallest such count
@@ -17,9 +17,8 @@
  *    construction, and a push assigns into it.
  *  - NOT thread-safe: Use SPSCQueue or LockFreeQueue for multi-threaded access.
  *
- * Performance:
- *  - ~100M+ ops/s (no synchronization overhead).
- *  - Use for processing pipelines, event buffers, batch operations.
+ * Use cases:
+ *  - Processing pipelines, event buffers and batch operations on one thread.
  */
 
 #include "src/utilities/concurrency/inc/RingIndex.hpp"
@@ -78,7 +77,7 @@ public:
    * @brief Try to push a copy of value.
    * @param value Value to copy into the buffer.
    * @return True if pushed, false if buffer is full.
-   * @note RT-safe: No allocations, O(1).
+   * @note RT-safe when T's copy assignment is: no allocation, O(1).
    */
   [[nodiscard]] bool tryPush(const T& value) noexcept { return push(value); }
 
@@ -86,7 +85,7 @@ public:
    * @brief Try to push a moved value.
    * @param value Value to move into the buffer.
    * @return True if pushed, false if buffer is full.
-   * @note RT-safe: No allocations, O(1).
+   * @note RT-safe when T's move assignment is: no allocation, O(1).
    */
   [[nodiscard]] bool tryPush(T&& value) noexcept { return push(std::move(value)); }
 
@@ -94,7 +93,7 @@ public:
    * @brief Try to pop a value from the buffer.
    * @param out Output parameter receiving the popped value.
    * @return True if popped, false if buffer is empty.
-   * @note RT-safe: No allocations, O(1).
+   * @note RT-safe when T's move assignment is: no allocation, O(1).
    */
   [[nodiscard]] bool tryPop(T& out) noexcept;
 
@@ -102,7 +101,7 @@ public:
    * @brief Peek at front element without removing.
    * @param out Output parameter receiving a copy of front value.
    * @return True if peeked, false if buffer is empty.
-   * @note RT-safe: No allocations, O(1).
+   * @note RT-safe when T's copy assignment is: no allocation, O(1).
    */
   [[nodiscard]] bool tryPeek(T& out) const noexcept;
 

@@ -2,14 +2,16 @@
 #define APEX_UTILITIES_CONCURRENCY_THREAD_POOL_HPP
 /**
  * @file ThreadPool.hpp
- * @brief Real-time optimized thread pool for concurrent task execution.
+ * @brief Thread pool with an unbounded queue behind a mutex and a condition variable.
  *
  * Design goals:
- *  - Zero-allocation tasks via DelegateU8 (fnptr + context).
- *  - Condition-variable queue for predictable wakeups (no busy spin).
- *  - Cacheline-aligned hot atomics to reduce false sharing.
+ *  - A task is a DelegateU8 (function pointer and context): nothing is allocated per task
+ *    beyond the queue's own growth.
+ *  - Idle workers sleep on the condition variable (no busy spin).
+ *  - No task is refused for lack of room. Every enqueue takes the mutex, so the pool is
+ *    not for submission from a real-time thread: ThreadPoolLockFree is.
  *  - Workers block the process signals; the constructing thread keeps its mask (POSIX).
- *  - Graceful shutdown with queue draining.
+ *  - shutdown() runs every queued task before it returns.
  */
 
 #include "src/utilities/concurrency/inc/PoolBase.hpp"
@@ -27,7 +29,7 @@ namespace concurrency {
 
 /**
  * @class ThreadPool
- * @brief Real-time friendly thread pool for concurrent task execution.
+ * @brief Thread pool whose tasks wait in a FIFO behind a mutex.
  *
  * Uses mutex + condition-variable protected FIFO for dispatch. Tasks are
  * represented by DelegateU8 to avoid allocations and type erasure overhead.

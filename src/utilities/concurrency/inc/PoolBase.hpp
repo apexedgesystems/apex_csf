@@ -50,7 +50,7 @@ struct TaskError {
 /* ----------------------------- PoolConfig ----------------------------- */
 
 /// What every worker of a pool applies to itself once, at start-up: a thread's
-/// configuration, so that no task pays the 10 to 30 microseconds of those system calls.
+/// configuration, so that no task pays for those system calls.
 using PoolConfig = ThreadConfig;
 
 /* ----------------------------- WorkerTally ----------------------------- */
@@ -228,8 +228,9 @@ protected:
    *        delegate returns zero from its call, so it runs as a task that
    *        succeeds.
    * @param tally The calling worker's own tally.
-   * @note RT-safe unless the task fails: two plain stores around the call.
-   *       Recording a failure takes the error mutex and may allocate.
+   * @note RT-safe when the task is and returns zero: two loads and two
+   *       stores around the call. Recording a failure takes the error mutex
+   *       and may allocate.
    */
   void runTask(WorkerTally& tally, const char* label, TaskFn task) {
     tally.started.store(tally.started.load(std::memory_order_relaxed) + 1,

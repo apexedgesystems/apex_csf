@@ -522,11 +522,13 @@ public:
 | -------------- | ------- | ---------------------- |
 | `SPSCQueue()`  | No      | Allocates buffer       |
 | `~SPSCQueue()` | No      | Deallocates buffer     |
-| `tryPush()`    | Yes     | Single-producer atomic |
-| `tryPop()`     | Yes     | Single-consumer atomic |
+| `tryPush()`    | Yes\*   | Single-producer atomic |
+| `tryPop()`     | Yes\*   | Single-consumer atomic |
 | `empty()`      | Yes     | Atomic loads           |
 | `sizeApprox()` | Yes     | Atomic loads           |
 | `capacity()`   | Yes     | Returns stored value   |
+
+\*When `T`'s assignment is: it runs inside the call.
 
 #### Requirements
 
@@ -578,14 +580,16 @@ public:
 | --------------- | ------- | -------------------- |
 | `RingBuffer()`  | No      | Allocates buffer     |
 | `~RingBuffer()` | No      | Deallocates buffer   |
-| `tryPush()`     | Yes     | No atomics, O(1)     |
-| `tryPop()`      | Yes     | No atomics, O(1)     |
-| `tryPeek()`     | Yes     | No atomics, O(1)     |
+| `tryPush()`     | Yes\*   | No atomics, O(1)     |
+| `tryPop()`      | Yes\*   | No atomics, O(1)     |
+| `tryPeek()`     | Yes\*   | No atomics, O(1)     |
 | `empty()`       | Yes     | Simple comparison    |
 | `full()`        | Yes     | Simple comparison    |
 | `size()`        | Yes     | Simple arithmetic    |
 | `capacity()`    | Yes     | Returns stored value |
 | `clear()`       | Yes     | Resets pointers      |
+
+\*When `T`'s assignment is: it runs inside the call.
 
 #### Requirements
 
@@ -630,14 +634,14 @@ public:
 
 #### RT-Safety
 
-| Method            | RT-Safe | Reason                                        |
-| ----------------- | ------- | --------------------------------------------- |
-| `Semaphore()`     | Yes     | No allocation                                 |
-| `acquire()`       | No      | May block (futex wait)                        |
-| `tryAcquire()`    | Depends | Lock-free CAS loop, no per-caller retry bound |
-| `tryAcquireFor()` | No      | Timed wait                                    |
-| `release()`       | Yes     | Atomic fetch_add + notify                     |
-| `count()`         | Yes     | Atomic load                                   |
+| Method            | RT-Safe | Reason                                                           |
+| ----------------- | ------- | ---------------------------------------------------------------- |
+| `Semaphore()`     | Yes     | No allocation                                                    |
+| `acquire()`       | No      | May block (futex wait)                                           |
+| `tryAcquire()`    | Depends | Lock-free CAS loop, no per-caller retry bound                    |
+| `tryAcquireFor()` | No      | Timed wait                                                       |
+| `release()`       | Depends | One atomic add and a load; a futex wake while a thread is parked |
+| `count()`         | Yes     | Atomic load                                                      |
 
 #### Requirements
 
@@ -671,19 +675,24 @@ public:
 
 #### RT-Safety
 
-| Method       | RT-Safe | Reason                               |
-| ------------ | ------- | ------------------------------------ |
-| `SpinLock()` | Yes     | No allocation                        |
-| `lock()`     | Yes\*   | Busy-wait, bounded if contention low |
-| `tryLock()`  | Yes     | Single atomic operation              |
-| `unlock()`   | Yes     | Atomic clear                         |
-| `isLocked()` | Yes     | Atomic load                          |
+| Method       | RT-Safe | Reason                                                         |
+| ------------ | ------- | -------------------------------------------------------------- |
+| `SpinLock()` | Yes     | No allocation                                                  |
+| `lock()`     | Depends | Busy-wait with no bound of its own (see below)                 |
+| `tryLock()`  | Depends | One exchange; bounded where the target bounds an atomic update |
+| `unlock()`   | Yes     | Atomic store                                                   |
+| `isLocked()` | Yes     | Atomic load                                                    |
 
-\*Note: `lock()` spins indefinitely under high contention.
+`lock()` makes no system call and allocates nothing, but nothing bounds its
+wait. A holder that is descheduled keeps every waiter spinning until it runs
+again, and the lock is not fair: with two or more threads asking, a waiter can
+lose any number of releases to the others. On a real-time path use
+`tryLock()`, or `lock()` only where every holder stays on its CPU for the
+whole hold.
 
 #### Platform Optimizations
 
-- **x86/x64**: Uses `_mm_pause()` intrinsic
+- **x86/x64**: Uses the `pause` instruction (`__builtin_ia32_pause()`)
 - **ARM64**: Uses `yield` instruction
 - **Other**: Falls back to spin-only loop
 
@@ -719,19 +728,19 @@ later callers, which must be known to be finished.
 
 #### RT-Safety
 
-| Method            | RT-Safe | Reason                                                                    |
-| ----------------- | ------- | ------------------------------------------------------------------------- |
-| `Latch()`         | Yes     | No allocation                                                             |
-| `countDown()`     | No      | Mutex lock, CV notify                                                     |
-| `tryWait()`       | No\*    | One atomic load while the count is nonzero; a true result takes the mutex |
-| `wait()`          | No      | May block on CV                                                           |
-| `waitFor()`       | No      | Mutex lock, timed wait                                                    |
-| `arriveAndWait()` | No      | Mutex lock, may block                                                     |
-| `count()`         | Yes     | Single atomic load                                                        |
+| Method            | RT-Safe | Reason                                                                      |
+| ----------------- | ------- | --------------------------------------------------------------------------- |
+| `Latch()`         | Depends | Member initialisation: no allocation or system call with libstdc++ on glibc |
+| `countDown()`     | No      | Mutex lock, CV notify                                                       |
+| `tryWait()`       | Depends | One atomic load while the count is nonzero; a true result takes the mutex   |
+| `wait()`          | No      | May block on CV                                                             |
+| `waitFor()`       | No      | Mutex lock, timed wait                                                      |
+| `arriveAndWait()` | No      | Mutex lock, may block                                                       |
+| `count()`         | Yes     | Single atomic load                                                          |
 
-\*Note: the not-ready path is one atomic load. The mutex a true result takes
-is shared with every other call on the latch, and acquiring it may block for
-as long as any holder is scheduled out; a true `tryWait()` is not RT-safe.
+The not-ready path of `tryWait()` is one atomic load. The mutex a true result
+takes is shared with every other call on the latch, and acquiring it may block
+for as long as any holder is scheduled out; a true `tryWait()` is not RT-safe.
 
 ---
 
@@ -775,14 +784,14 @@ clock's last instant instead of overflowing into the past.
 
 #### RT-Safety
 
-| Method               | RT-Safe | Reason                |
-| -------------------- | ------- | --------------------- |
-| `Barrier()`          | Yes     | No allocation         |
-| `arriveAndWait()`    | No      | Mutex lock, may block |
-| `arriveAndWaitFor()` | No      | Timed wait            |
-| `arriveAndDrop()`    | No      | Mutex lock            |
-| `expected()`         | Yes     | Atomic load           |
-| `generation()`       | Yes     | Atomic load           |
+| Method               | RT-Safe | Reason                                                                      |
+| -------------------- | ------- | --------------------------------------------------------------------------- |
+| `Barrier()`          | Depends | Member initialisation: no allocation or system call with libstdc++ on glibc |
+| `arriveAndWait()`    | No      | Mutex lock, may block                                                       |
+| `arriveAndWaitFor()` | No      | Timed wait                                                                  |
+| `arriveAndDrop()`    | No      | Mutex lock; wakes the waiters when it completes a phase                     |
+| `expected()`         | Yes     | Atomic load                                                                 |
+| `generation()`       | Yes     | Atomic load                                                                 |
 
 ---
 
@@ -829,7 +838,8 @@ template <typename Ret, typename... Args> struct Delegate; // Ret(void*, Args...
 // + void specialization and makeDelegate(fn, ctx)
 ```
 
-**RT-Safety:** Fully RT-safe. No allocation, constexpr-compatible.
+**RT-Safety:** RT-safe to hold, copy and test: no allocation, constexpr-compatible.
+A call is one indirect call, RT-safe when the function it points to is.
 
 **MCU subset:** the delegate types are the concurrency library's freestanding
 core, shipped as the `utilities_concurrency_mcu` interface library
@@ -1127,35 +1137,72 @@ Linux with glibc.
 
 ## 7. Real-Time Considerations
 
+### Labels
+
+Every function's header comment carries one of these labels:
+
+| Label           | Meaning                                                                                             |
+| --------------- | --------------------------------------------------------------------------------------------------- |
+| **RT-safe**     | No allocation, lock or system call, and a bound on its work that other threads cannot stretch       |
+| **RT-CAUTION**  | May make a system call on first use                                                                 |
+| **RT-DEPENDS**  | Bounded only under the condition the label states: the target, the build, the path or other threads |
+| **NOT RT-safe** | Allocates, blocks or makes a system call on its ordinary path                                       |
+
+"RT-safe when X is" marks a call that adds nothing unbounded of its own and
+runs X inside it: the element type's assignment in a queue, the function a
+delegate points to.
+
+### Atomic updates
+
+Several RT-DEPENDS labels say a call is as bounded as the target makes an
+atomic update. Such a call's own work is an atomic read-modify-write: an
+exchange (`SpinLock`), an add (`Semaphore::release()`, the lock-free pool's
+wake word) or a compare-exchange (`LockFreeQueue`,
+`Semaphore::tryAcquire()`). On x86-64, and on AArch64 with the LSE
+instructions (Armv8.1 and later), each is one instruction. On AArch64 without
+LSE, the Raspberry Pi 4 among them, each is an exclusive load and store
+repeated until the store succeeds, with no per-caller bound on the repeats
+while other threads write the same word. A build that does not fix the
+instruction set calls a helper that chooses between the two forms on the
+running CPU.
+
 ### RT-Safe Components
 
-- **RingBuffer::tryPush/tryPop/tryPeek** - No atomics, O(1) operations
-- **SPSCQueue::tryPush/tryPop** - Lock-free, single producer/consumer
-- **SpinLock::tryLock/unlock** - Atomic operations only
-- **Semaphore::release/count** - Atomic operations (`release()` then notifies any waiter)
-- **Latch::count** - Atomic load only; `tryWait()` is one load while the count is nonzero and takes the mutex once it is zero
+- **RingBuffer::tryPush/tryPop/tryPeek** - No atomics, O(1) operations, when `T`'s assignment is RT-safe
+- **SPSCQueue::tryPush/tryPop** - One atomic load and store, no read-modify-write, when `T`'s assignment is RT-safe
+- **LockFreeQueue::tryPopSoleConsumer** - Loads and stores only, when `T`'s move assignment is RT-safe
+- **SpinLock::unlock/isLocked** - One atomic store or load
+- **Semaphore::count** - Atomic load only
+- **Latch::count** - Atomic load only
 - **Barrier::expected/generation** - Atomic load only
-- **DelegateU8** - No allocation, direct function call
+- **DelegateU8 / Delegate** - No allocation; a call is one indirect call, RT-safe when its function is
 - **cache::AlignCl** - Compile-time alignment only
-- **ThreadPool / ThreadPoolLockFree::hasErrors** - Single atomic load
+- **ThreadPool / ThreadPoolLockFree::isValid/workerCount/workerConfigFailures/hasErrors** - Single atomic load
 - **ThreadPool / ThreadPoolLockFree::threadsRunning** - Two atomic loads per worker, no lock
 
 ### RT-Dependent Components
 
-- **LockFreeQueue::tryPush/tryPop** - Lock-free, with no allocation, lock or syscall. The compare-and-swap loop has no per-caller retry bound: a competing producer or consumer, or a spurious failure of the weak exchange, sends the call round again. The call runs `T`'s assignment and needs a lock-free `std::atomic<std::size_t>`
+- **LockFreeQueue::tryPush/tryPop** - No allocation, lock or syscall, and no wait on another thread. The compare-and-swap loop has no per-caller retry bound: a competing producer or consumer, or a spurious failure of the weak exchange, sends the call round again. The call runs `T`'s assignment and needs a lock-free `std::atomic<std::size_t>`
+- **LockFreeQueue::close** - Two atomic updates, no loop in the source
 - **Semaphore::tryAcquire** - Lock-free compare-and-swap loop with no per-caller retry bound while other threads take or return permits
+- **Semaphore::release** - One atomic add and a load; a futex wake, a system call, while a thread is parked in `acquire()`
+- **SpinLock::lock** - No system call or allocation, and no bound of its own on the wait: not fair, and a descheduled holder keeps every waiter spinning
+- **SpinLock::tryLock** - One exchange, no loop in the source
+- **Latch::tryWait** - One atomic load while the count is nonzero; a true result takes the mutex
+- **Latch / Barrier construction** - Member initialisation only where the standard library builds its mutex and condition variable in place, as libstdc++ does on glibc
 - **ThreadPoolLockFree::tryEnqueue/enqueueTask** - No allocation and no pool mutex: a lock-free queue push and one atomic load while every worker is busy. For an idle worker the call also advances the wake generation and issues a futex syscall. The push has no per-caller retry bound
 
 ### NOT RT-Safe Components
 
-- **ThreadPool construction/destruction** - Thread creation/joining
+- **ThreadPool construction/destruction/shutdown** - Thread creation/joining
 - **ThreadPool::enqueueTask/tryEnqueue** - Mutex lock, std::queue allocation
-- **ThreadPoolLockFree construction/destruction** - Thread creation, queue allocation
-- **ThreadPoolLockFree::collectErrors** - Mutex lock
+- **ThreadPoolLockFree construction/destruction/shutdown** - Thread creation and joining, queue allocation
+- **ThreadPool / ThreadPoolLockFree::collectErrors** - Mutex lock
 - **RingBuffer/LockFreeQueue/SPSCQueue construction/destruction** - Buffer allocation
 - **Semaphore::acquire/tryAcquireFor** - May block
-- **Latch::countDown/wait/arriveAndWait** - Mutex lock, may block
-- **Barrier::arriveAndWait/arriveAndDrop** - Mutex lock, may block
+- **Latch::countDown/wait/waitFor/arriveAndWait** - Mutex lock; the waits block, and the last count-down wakes the waiters
+- **Barrier::arriveAndWait/arriveAndWaitFor/arriveAndDrop** - Mutex lock; the waits block, and the arrival that completes a phase wakes the waiters
+- **applyThreadConfig / setThreadTimerSlackNs / WorkerSignalScope** - System calls
 
 ### Recommendations
 
@@ -1164,7 +1211,7 @@ Linux with glibc.
 3. **Use SPSCQueue for dedicated producer/consumer** - Minimal atomic overhead
 4. **Use ThreadPoolLockFree for RT task dispatch** - No lock or allocation on enqueue, bounded queue; see its RT-safety table for the wake syscall
 5. **Use lock-free tryPush/tryPop for RT paths** - Avoid blocking operations
-6. **SpinLock for very short critical sections** - Only when contention is low
+6. **SpinLock for very short critical sections** - Only where every holder stays on its CPU for the whole hold; `tryLock()` on a real-time path
 7. **Size queues appropriately** - Prevent allocation during operation
 8. **Profile under load** - Measure latency distributions
 

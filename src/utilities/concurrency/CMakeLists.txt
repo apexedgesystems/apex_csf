@@ -4,15 +4,15 @@
 # Thread-safe concurrency primitives for real-time systems.
 #
 # Components:
-#   ThreadPool         - RT-optimized thread pool with zero-allocation tasks
+#   ThreadPool         - Thread pool with an unbounded queue behind a mutex
 #   ThreadPoolLockFree - Lock-free thread pool with bounded MPMC queue
 #   LockFreeQueue      - Bounded MPMC queue (Vyukov algorithm)
 #   SPSCQueue          - Lock-free single-producer/single-consumer queue
-#   RingBuffer         - Single-threaded queue (zero atomics, maximum speed)
+#   RingBuffer         - Single-threaded queue (no atomics)
 #   Semaphore          - Counting semaphore with atomic fast-path
 #   SpinLock           - Busy-wait lock with PAUSE hints
-#   Latch              - One-shot countdown synchronization (C++20 backport)
-#   Barrier            - Reusable multi-phase synchronization (C++20 backport)
+#   Latch              - One-shot countdown synchronization
+#   Barrier            - Reusable multi-phase synchronization
 #   DelegateU8         - Allocation-free callable wrapper
 #   AlignCl            - Cacheline-alignment helper
 # ==============================================================================

@@ -93,11 +93,12 @@ public:
    * @param value Value to copy into the queue.
    * @return True if pushed. False if the queue is full, or if a consumer still holds the cell at
    *         the producer cursor (see "Held cells" above); value is then untouched.
-   * @note RT-DEPENDS: lock-free, with no allocation, lock or syscall. The
-   *       compare-and-swap loop has no per-caller retry bound: a competing
-   *       producer, or a spurious failure of the weak exchange, sends the
-   *       call round again. Also depends on T's copy assignment, which runs
-   *       inside the call, and on a lock-free std::atomic<std::size_t>.
+   * @note RT-DEPENDS: no allocation, lock or syscall, and no wait on another
+   *       thread. The compare-and-swap loop has no per-caller retry bound: a
+   *       competing producer, or a spurious failure of the weak exchange,
+   *       sends the call round again. Also depends on T's copy assignment,
+   *       which runs inside the call, and on a lock-free
+   *       std::atomic<std::size_t>.
    */
   [[nodiscard]] bool tryPush(const T& value) noexcept { return push(value); }
 
@@ -130,11 +131,12 @@ public:
    * @param out Output parameter receiving the popped value.
    * @return True if popped. False if the queue is empty, or if a producer still holds the cell at
    *         the consumer cursor (see "Held cells" above); out is then untouched.
-   * @note RT-DEPENDS: lock-free, with no allocation, lock or syscall. The
-   *       compare-and-swap loop has no per-caller retry bound: a competing
-   *       consumer, or a spurious failure of the weak exchange, sends the
-   *       call round again. Also depends on T's move assignment, which runs
-   *       inside the call, and on a lock-free std::atomic<std::size_t>.
+   * @note RT-DEPENDS: no allocation, lock or syscall, and no wait on another
+   *       thread. The compare-and-swap loop has no per-caller retry bound: a
+   *       competing consumer, or a spurious failure of the weak exchange,
+   *       sends the call round again. Also depends on T's move assignment,
+   *       which runs inside the call, and on a lock-free
+   *       std::atomic<std::size_t>.
    */
   [[nodiscard]] bool tryPop(T& out) noexcept;
 

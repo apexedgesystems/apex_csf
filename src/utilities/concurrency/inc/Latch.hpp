@@ -43,7 +43,9 @@ public:
   /**
    * @brief Construct a latch with initial count.
    * @param count Initial countdown value.
-   * @note NOT RT-safe: May allocate internally (mutex, CV).
+   * @note RT-DEPENDS: member initialisation only, with no allocation or
+   *       system call, where the standard library builds its mutex and
+   *       condition variable in place, as libstdc++ does on glibc.
    */
   explicit Latch(std::size_t count) noexcept;
 
@@ -63,7 +65,9 @@ public:
   /**
    * @brief Decrement the counter by n.
    * @param n Amount to decrement (default 1).
-   * @note RT-safe when uncontended: Single mutex lock.
+   * @note NOT RT-safe: takes the mutex the waiters and every other caller
+   *       share, which has no priority inheritance, and the count-down that
+   *       reaches zero wakes the waiters: a system call when one is parked.
    */
   void countDown(std::size_t n = 1);
 
@@ -77,8 +81,8 @@ public:
    * acquisition may block for as long as any holder is scheduled out.
    *
    * @return True if count is zero.
-   * @note RT-safe only while the count is nonzero (one atomic load); a true
-   *       result may block on the mutex.
+   * @note RT-DEPENDS: one atomic load while the count is nonzero; a true
+   *       result takes the mutex and may block.
    */
   [[nodiscard]] bool tryWait() const noexcept;
 

@@ -49,11 +49,10 @@ bool Semaphore::tryAcquire() {
 void Semaphore::release(std::size_t count) {
   count_.fetch_add(static_cast<std::uint32_t>(count), std::memory_order_seq_cst);
 
-  // Only touch the futex when a thread is actually parked. The common hot
-  // path (busy pool, no waiters) is a single atomic add plus a relaxed-cost
-  // load of waiters_ -- no notify syscall and no waiter-pool lookup, so it
-  // stays lock-free and RT-safe. The seq_cst above pairs with acquire()'s
-  // waiter registration so the wake is never lost.
+  // Only touch the futex when a thread is actually parked. With no waiter
+  // the call is the atomic add and a load of waiters_: no notify call, so no
+  // system call and no waiter-pool lookup. The seq_cst above pairs with
+  // acquire()'s waiter registration so the wake is never lost.
   if (waiters_.load(std::memory_order_seq_cst) != 0) {
     if (count == 1) {
       count_.notify_one();

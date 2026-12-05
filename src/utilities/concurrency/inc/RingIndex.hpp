@@ -4,11 +4,12 @@
  * @file RingIndex.hpp
  * @brief Slot-count and index arithmetic the ring queues share.
  *
- * The queues size their rings to a power of two so an index is reduced with
- * a mask. They keep a head and a tail index that only ever increase and wrap
- * at the width of std::size_t; their difference is meaningful only in that
- * modular arithmetic, and comparing the two values numerically is wrong on
- * either side of a wrap.
+ * The ring queues size their rings to a power of two so an index is reduced
+ * with a mask. SPSCQueue and LockFreeQueue keep a head and a tail index that
+ * only ever increase and wrap at the width of std::size_t; their difference
+ * is meaningful only in that modular arithmetic, and comparing the two values
+ * numerically is wrong on either side of a wrap. RingBuffer keeps its two
+ * indices masked.
  */
 
 #include <cstddef>

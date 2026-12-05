@@ -53,7 +53,9 @@ public:
   /**
    * @brief Construct a barrier for the specified number of threads.
    * @param expected Number of threads that must arrive.
-   * @note NOT RT-safe: May allocate internally (mutex, CV).
+   * @note RT-DEPENDS: member initialisation only, with no allocation or
+   *       system call, where the standard library builds its mutex and
+   *       condition variable in place, as libstdc++ does on glibc.
    */
   explicit Barrier(std::size_t expected) noexcept;
 
@@ -98,7 +100,9 @@ public:
    * left, every arrival, a drop included, completes a phase by itself and
    * advances the generation.
    *
-   * @note RT-safe when uncontended: Single mutex lock.
+   * @note NOT RT-safe: takes the mutex every arrival shares, which has no
+   *       priority inheritance, and a drop that completes the phase wakes
+   *       the waiters: a system call when one is parked.
    */
   void arriveAndDrop();
 

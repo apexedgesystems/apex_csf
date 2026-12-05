@@ -27,7 +27,8 @@ namespace concurrency {
  * Designed for task dispatch where heap allocation must be avoided.
  * The function returns a uint8_t status code (0 = success).
  *
- * @note RT-safe: No allocation, constexpr-compatible, trivially copyable.
+ * @note RT-safe to hold, copy and test: no allocation, constexpr-compatible,
+ *       trivially copyable. A call is one indirect call, RT-safe when fn is.
  */
 struct DelegateU8 {
   using Fn = uint8_t (*)(void*) noexcept;
@@ -66,7 +67,8 @@ struct DelegateU8 {
  * @tparam Ret Return type.
  * @tparam Args Argument types (excluding the context pointer).
  *
- * @note RT-safe: No allocation, constexpr-compatible, trivially copyable.
+ * @note RT-safe to hold, copy and test: no allocation, constexpr-compatible,
+ *       trivially copyable. A call is one indirect call, RT-safe when fn is.
  */
 template <typename Ret, typename... Args> struct Delegate {
   using Fn = Ret (*)(void*, Args...) noexcept;
@@ -84,7 +86,7 @@ template <typename Ret, typename... Args> struct Delegate {
    * @brief Invoke the delegate.
    * @param args Arguments to pass to the function.
    * @return Result from fn, or default-constructed Ret if fn is null.
-   * @note RT-safe: Direct function call.
+   * @note RT-safe when fn is: one indirect call.
    */
   constexpr Ret operator()(Args... args) const noexcept { return fn ? fn(ctx, args...) : Ret{}; }
 
@@ -100,6 +102,8 @@ template <typename Ret, typename... Args> struct Delegate {
  * @brief Specialization for void return type.
  *
  * Does nothing if fn is null (no return value to synthesize).
+ *
+ * @note As Delegate: a call is one indirect call, RT-safe when fn is.
  */
 template <typename... Args> struct Delegate<void, Args...> {
   using Fn = void (*)(void*, Args...) noexcept;

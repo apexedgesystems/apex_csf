@@ -77,8 +77,9 @@ public:
    * @brief Try to push a copy of value (producer only).
    * @param value Value to copy into the queue.
    * @return True if pushed, false if queue is full.
-   * @note RT-safe: No locks. One atomic load and store, one more load when
-   *       the queue looks full.
+   * @note RT-safe when T's copy assignment is: no lock, no loop and no
+   *       atomic read-modify-write. One atomic load and store, one more load
+   *       when the queue looks full.
    */
   [[nodiscard]] bool tryPush(const T& value) noexcept { return push(value); }
 
@@ -86,7 +87,7 @@ public:
    * @brief Try to push a moved value (producer only).
    * @param value Value to move into the queue.
    * @return True if pushed, false if queue is full.
-   * @note RT-safe: As the copying overload.
+   * @note RT-safe when T's move assignment is: as the copying overload.
    */
   [[nodiscard]] bool tryPush(T&& value) noexcept { return push(std::move(value)); }
 
@@ -94,8 +95,9 @@ public:
    * @brief Try to pop a value from the queue (consumer only).
    * @param out Output parameter receiving the popped value.
    * @return True if popped, false if queue is empty.
-   * @note RT-safe: No locks. One atomic load and store, one more load when
-   *       the queue looks empty.
+   * @note RT-safe when T's move assignment is: no lock, no loop and no
+   *       atomic read-modify-write. One atomic load and store, one more load
+   *       when the queue looks empty.
    */
   [[nodiscard]] bool tryPop(T& out) noexcept;
 

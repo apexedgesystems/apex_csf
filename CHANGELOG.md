@@ -155,6 +155,9 @@ any such change is called out explicitly in its entry.
   producers: an enqueue is the queue push plus a wake only for an idle
   worker. The pool must outlive every `tryEnqueue()` call. Breaking for
   binaries: rebuild consumers of `utilities_concurrency`.
+- Real-time labels of the concurrency library corrected in the headers and
+  the README: `Semaphore::release()`, `SpinLock::lock()` and `tryLock()` are
+  RT-DEPENDS; `Latch::countDown()` and `Barrier::arriveAndDrop()` NOT RT-safe.
 - Breaking: the constructors of `LockFreeQueue`, `SPSCQueue` and
   `RingBuffer` are no longer `noexcept`: a ring that cannot be built
   throws (`std::bad_array_new_length`, `std::bad_alloc`, or the element's
