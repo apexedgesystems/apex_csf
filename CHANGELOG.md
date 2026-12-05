@@ -68,6 +68,9 @@ any such change is called out explicitly in its entry.
   packager.
 - `MnaSystem::addTransconductance` stamps a voltage-controlled current
   source. ([#195](https://github.com/apexedgesystems/apex_csf/pull/195))
+- `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
+  network of on/off transistors by events, with no matrix and no time step.
+  ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
 
 ### Changed
 
