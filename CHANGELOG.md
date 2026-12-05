@@ -254,7 +254,9 @@ any such change is called out explicitly in its entry.
 - A sequence group orders its tasks among those dispatched on the same
   tick, so tasks at different rates are ordered where they meet; a task
   its pool refuses takes no part, and a group still running from an
-  earlier tick is skipped until it has finished. The ops and HIL demos'
+  earlier tick is skipped until it has finished. The group's counter is
+  set to 1 at each dispatch and counts that tick's completions; it no
+  longer returns to 1 after the last one. The ops and HIL demos'
   components sequence their own tasks.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - Scheduler preflight: fails a table that sequences a task its component

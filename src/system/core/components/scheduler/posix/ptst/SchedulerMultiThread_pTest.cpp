@@ -823,8 +823,8 @@ PERF_TEST(SchedulerMtPerf, SequencedChain4) {
   const Shape SH = loadShape();
 
   // 4-task sequence: pre1/pre2 (parallel) -> step -> post
-  // After all 4 complete, counter wraps to 1. Declared before the
-  // scheduler: it must outlive the shutdown sentinel sweep.
+  // Declared before the scheduler: it must outlive the shutdown
+  // sentinel sweep.
   SequenceGroup seq(4);
   auto sched = makeScheduler(SH);
 

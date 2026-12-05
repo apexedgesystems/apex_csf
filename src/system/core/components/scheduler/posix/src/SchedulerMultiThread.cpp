@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include <algorithm>
+#include <limits>
 #include <thread>
 
 #include <fmt/core.h>
@@ -377,7 +378,6 @@ void SchedulerMultiThread::dispatchSlot(const std::vector<std::size_t>& entryInd
                                         std::uint64_t dispatchNs, logs::SystemLog* lg,
                                         int logLevel) noexcept {
   if constexpr (kSequenced) {
-    slotDispatch_.clear();
     ++seqStamp_;
   }
   for (std::size_t idx : entryIndices) {
@@ -436,27 +436,28 @@ void SchedulerMultiThread::dispatchSlot(const std::vector<std::size_t>& entryInd
         // the group is met on it. A group counts its completions from
         // rest. While any of its tasks is still running from an earlier
         // tick the count is under way, and a task dispatched into it
-        // would be counted with that tick: it could wrap the counter
-        // under a task still waiting, which then never runs. So the
-        // group is not dispatched again until it has come to rest; its
-        // tasks due now are skipped and counted, whether or not busy
-        // tasks are otherwise skipped. The question is asked before any
-        // task of the group is handed over on this tick and its answer
-        // kept, so a task found running is of an earlier one.
+        // would be counted with that tick. So the group is not dispatched
+        // again until it has come to rest; its tasks due now are skipped
+        // and counted, whether or not busy tasks are otherwise skipped.
+        // The question is asked before any task of the group is handed
+        // over on this tick and its answer kept, so a task found running
+        // is of an earlier one. A group at rest has no task reading its
+        // counter, and the count starts again at 1 here.
         SeqGroupState& group = seqGroups_[entry.seqGroup];
         if (group.stamp != seqStamp_) {
           group.stamp = seqStamp_;
-          group.head = NO_SLOT_DISPATCH;
           group.together = 0;
           group.aheadOfPhase = 0;
-          group.lastPhase = entry.seqPhase;
+          group.phase = std::numeric_limits<int>::min();
           group.busy = false;
-          group.unordered = false;
           for (const std::size_t MEMBER : group.entries) {
             if (entries_[MEMBER].stillRunning()) {
               group.busy = true;
               break;
             }
+          }
+          if (!group.busy) {
+            entry.seqCounter->store(1, std::memory_order_release);
           }
         }
         if (group.busy) {
@@ -470,61 +471,57 @@ void SchedulerMultiThread::dispatchSlot(const std::vector<std::size_t>& entryInd
           }
           continue;
         }
-        // It goes to its pool with its wait unset: a worker that takes it
-        // holds at the start of the trampoline until placeSequencedSlot()
-        // has placed it. A pool can refuse any entry, and which it
-        // refused is known only once the slot has been walked.
-        TaskCtx* const CTX = enqueueTask<true>(&entry, tick, dispatchNs);
-        if (CTX != nullptr) {
-          // A group's entries normally sit on the slot in ascending
-          // phase order, the order its preflight asks for. Then every
-          // entry accepted before a new phase begins is ahead of it,
-          // and the count is kept as the entries come. An entry that
-          // comes after one of a higher phase sends its group to the
-          // walk in placeSequencedSlot().
-          if (entry.seqPhase > group.lastPhase) {
-            group.aheadOfPhase = group.together;
-            group.lastPhase = entry.seqPhase;
-          } else if (entry.seqPhase < group.lastPhase) {
-            group.unordered = true;
-          }
-          slotDispatch_.push_back({&entry, CTX, group.head, group.aheadOfPhase});
-          group.head = static_cast<std::uint32_t>(slotDispatch_.size() - 1U);
-          ++group.together;
+        // A group that sits on the slots in ascending phase order is
+        // handed over as it is met. One that does not waits for the end
+        // of the walk, where its entries are taken in phase order.
+        if (group.outOfOrder) {
+          heldBack_.push_back(&entry);
+        } else {
+          handOverSequenced(entry, tick, dispatchNs);
         }
         continue;
       }
     }
-    enqueueTask<false>(&entry, tick, dispatchNs);
+    static_cast<void>(enqueueTask<false>(&entry, tick, dispatchNs));
   }
   if constexpr (kSequenced) {
-    placeSequencedSlot();
+    if (!heldBack_.empty()) {
+      // Insertion sort by phase, stable and in place: the entries are
+      // few, and nothing is allocated.
+      for (std::size_t i = 1; i < heldBack_.size(); ++i) {
+        TaskEntry* const MOVED = heldBack_[i];
+        std::size_t at = i;
+        while (at > 0 && heldBack_[at - 1]->seqPhase > MOVED->seqPhase) {
+          heldBack_[at] = heldBack_[at - 1];
+          --at;
+        }
+        heldBack_[at] = MOVED;
+      }
+      for (TaskEntry* const HELD : heldBack_) {
+        handOverSequenced(*HELD, tick, dispatchNs);
+      }
+      heldBack_.clear();
+    }
   }
 }
 
-void SchedulerMultiThread::placeSequencedSlot() noexcept {
-  // A group's counter rests at 1 between ticks and each of the group's
-  // tasks advances it once when it completes. So a task that must follow
-  // AHEAD tasks waits for the counter to reach AHEAD + 1, and the last
-  // completion of TOGETHER tasks wraps it back to 1. Both are counted
-  // over the entries the pools accepted this tick: a task whose earlier
+void SchedulerMultiThread::handOverSequenced(TaskEntry& entry, std::uint16_t tick,
+                                             std::uint64_t dispatchNs) noexcept {
+  // A group's counter is 1 when its first task of a tick is handed over
+  // and each of its tasks advances it once on completing. So a task that
+  // must follow AHEAD tasks waits for the counter to reach AHEAD + 1.
+  // AHEAD counts the entries the pools accepted: a task whose earlier
   // phases are not on this tick, were skipped, or were refused by their
-  // pool waits for none of them, and the counter wraps without them. The
-  // count ahead was kept as the entries were accepted; a group whose
-  // entries did not come in phase order is walked along its chain.
-  for (const SlotDispatch& item : slotDispatch_) {
-    const SeqGroupState& GROUP = seqGroups_[item.entry->seqGroup];
-    std::uint32_t ahead = item.ahead;
-    if (GROUP.unordered) {
-      ahead = 0;
-      for (std::uint32_t at = GROUP.head; at != NO_SLOT_DISPATCH; at = slotDispatch_[at].next) {
-        if (slotDispatch_[at].entry->seqPhase < item.entry->seqPhase) {
-          ++ahead;
-        }
-      }
-    }
-    item.ctx->seqMaxPhase = static_cast<int>(GROUP.together);
-    item.ctx->seqPhase.store(static_cast<int>(ahead) + 1, std::memory_order_release);
+  // pool waits for none of them. Entries of one group come here in
+  // ascending phase order, so when a phase begins every entry accepted
+  // so far is ahead of it.
+  SeqGroupState& group = seqGroups_[entry.seqGroup];
+  if (entry.seqPhase > group.phase) {
+    group.aheadOfPhase = group.together;
+    group.phase = entry.seqPhase;
+  }
+  if (enqueueTask<true>(&entry, tick, dispatchNs, static_cast<int>(group.aheadOfPhase) + 1)) {
+    ++group.together;
   }
 }
 
@@ -639,13 +636,11 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
   auto* ctx = static_cast<TaskCtx*>(raw);
   TaskEntry* entry = ctx->entry;
 
-  // Wait for sequencing phase if this task is sequenced: first for the
-  // tick thread to place this dispatch, then for the counter. An aborted
+  // Wait for sequencing phase if this task is sequenced. An aborted
   // wait (scheduler stopping) skips execution and the phase advance --
   // the chain is dying, and advancing would fake phase completion.
   if (entry != nullptr && entry->isSequenced()) {
-    const int WAIT = awaitPlacement(*ctx);
-    if (WAIT == 0 || !waitForPhase(*entry->seqCounter, WAIT, &ctx->self->stopping_)) {
+    if (!waitForPhase(*entry->seqCounter, ctx->seqWait, &ctx->self->stopping_)) {
       entry->markCompleted();
       const std::uint8_t poolIdAbort = ctx->poolId;
       if (poolIdAbort < ctx->self->ctxPools_.size()) {
@@ -657,9 +652,11 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
 
   const std::uint8_t rc = ctx->task->execute();
 
-  // Advance sequencing counter after task completion
+  // Advance sequencing counter after task completion. The count only
+  // rises within a tick; the tick thread starts it again at 1 when it
+  // next dispatches the group.
   if (entry != nullptr && entry->isSequenced()) {
-    advancePhase(*entry->seqCounter, ctx->seqMaxPhase);
+    advancePhase(*entry->seqCounter, std::numeric_limits<int>::max());
   }
 
   // Mark task as completed (for deadline tracking)
@@ -677,37 +674,10 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
   return rc;
 }
 
-int SchedulerMultiThread::awaitPlacement(const TaskCtx& ctx) noexcept {
-  // The tick thread places a dispatch before it leaves the slot that
-  // enqueued it, a few entries' work after the enqueue, so the wait is a
-  // spin in all but one case: the tick thread losing its CPU inside the
-  // slot. Past the spin the worker sleeps in short slices, which gives
-  // the CPU up under every scheduling policy and needs no wake from the
-  // tick thread.
-  constexpr unsigned SPIN_LIMIT = 1024U;
-  constexpr std::uint64_t SLEEP_NS = 20000U;
-  apex::helpers::cpu::ExponentialBackoff bk;
-  for (;;) {
-    const int WAIT = ctx.seqPhase.load(std::memory_order_acquire);
-    if (WAIT != 0) {
-      return WAIT;
-    }
-    if (ctx.self->stopping_.load(std::memory_order_acquire)) {
-      return 0;
-    }
-    if (bk.n < SPIN_LIMIT) {
-      bk.spinOnce();
-    } else {
-      std::this_thread::sleep_for(std::chrono::nanoseconds(SLEEP_NS));
-    }
-  }
-}
-
-template <bool kUnplaced>
-std::conditional_t<kUnplaced, TaskCtx*, void>
-SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
-                                  std::uint64_t dispatchNs) noexcept {
-  using Out = std::conditional_t<kUnplaced, TaskCtx*, void>;
+template <bool kSequenced>
+bool SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
+                                       std::uint64_t dispatchNs,
+                                       [[maybe_unused]] int seqWait) noexcept {
   // First drop and every interval-th after: surfaces sustained exhaustion
   // without logging at tick rate from the dispatch path. Power of two so the
   // modulo compiles to a mask; the totalDispatchDrops_ counter stays exact.
@@ -736,7 +706,7 @@ SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
                             "(total drops: {})",
                             task->getLabel(), tick, totalDispatchDrops_));
     }
-    return static_cast<Out>(nullptr);
+    return false;
   }
 
   // Mark task as dispatched (for deadline tracking)
@@ -745,8 +715,8 @@ SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
   ctx->tick = tick;
   ctx->poolId = poolId;
   ctx->entry = entry; // Store entry for sequencing in trampoline
-  if constexpr (kUnplaced) {
-    ctx->seqPhase.store(0, std::memory_order_relaxed);
+  if constexpr (kSequenced) {
+    ctx->seqWait = seqWait;
   }
   const auto STATUS = pools_[poolId]->tryEnqueue(task->getLabel().data(), {&taskTrampoline, ctx});
   if (STATUS != apex::concurrency::PoolStatus::SUCCESS) {
@@ -766,9 +736,9 @@ SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
                             "(status {}, total drops: {})",
                             task->getLabel(), tick, static_cast<int>(STATUS), totalDispatchDrops_));
     }
-    return static_cast<Out>(nullptr);
+    return false;
   }
-  return static_cast<Out>(ctx);
+  return true;
 }
 
 } // namespace scheduler

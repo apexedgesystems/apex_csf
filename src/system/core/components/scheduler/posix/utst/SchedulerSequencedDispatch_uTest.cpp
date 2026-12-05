@@ -18,10 +18,14 @@
  *  - Two tasks at one phase both finish before the phase after them
  *    starts, and the phase numbers need not count tasks; so too when
  *    the later phase is listed first on the slot.
- *  - The group's counter rests at 1 after every tick.
+ *  - The group's counter starts at 1 on every tick the group is
+ *    dispatched on and counts the completions of that tick.
  *  - A task the scheduler could not hand to its pool is not counted by
  *    the tasks of its group that it did hand over: a later phase does not
- *    wait for it, and the counter rests at 1 so the next tick is ordered.
+ *    wait for it, and the next tick is ordered.
+ *  - A group listed with a later phase ahead of an earlier one is handed
+ *    over in phase order: it runs on a pool with one worker, and a
+ *    refused earlier phase is not waited for.
  *  - A group whose tasks from an earlier tick are still running is not
  *    dispatched again until they have finished: no task of it joins the
  *    unfinished tick, and none is left waiting once it ends.
@@ -233,7 +237,7 @@ TEST_P(StepAndSlowerTask, TheSlowerTaskNeverOverlapsTheStep) {
 
   EXPECT_EQ(shared.laterRuns.load(), 4);
   EXPECT_EQ(shared.overlaps.load(), 0) << "the report ran while the step was inside its body";
-  EXPECT_EQ(seq.counter()->load(), 1) << "the counter rests at 1 between ticks";
+  EXPECT_EQ(seq.counter()->load(), 2) << "the last tick ran the step alone, counted from 1";
   sched->shutdown();
 }
 
@@ -261,7 +265,7 @@ TEST(SchedulerSequencedDispatchTest, ALaterPhaseAloneOnItsTickRuns) {
   runTicks(*sched, 200);
 
   EXPECT_EQ(shared.laterRuns.load(), 2) << "the report waited for a step that is not on its tick";
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 2) << "the last tick of the group ran the step alone";
   sched->shutdown();
 }
 
@@ -284,7 +288,7 @@ TEST(SchedulerSequencedDispatchTest, ALaterPhaseRunsWhenTheEarlierOneIsNotDue) {
   EXPECT_EQ(shared.earlierRuns.load(), 2);
   EXPECT_EQ(shared.laterRuns.load(), 4);
   EXPECT_EQ(shared.overlaps.load(), 0);
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 2) << "the fourth second ran the later phase alone";
   sched->shutdown();
 }
 
@@ -316,7 +320,7 @@ TEST(SchedulerSequencedDispatchTest, APhaseWaitsForEveryTaskOfTheEarlierPhase) {
   EXPECT_EQ(shared.overlaps.load(), 0);
   EXPECT_EQ(shared.laterTooSoon.load(), 0) << "the last phase started before both earlier "
                                               "tasks had finished";
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 4) << "three completions counted from 1";
   sched->shutdown();
 }
 
@@ -348,18 +352,53 @@ TEST(SchedulerSequencedDispatchTest, APhaseListedFirstStillFollowsTheEarlierPhas
   EXPECT_EQ(shared.laterRuns.load(), 50);
   EXPECT_EQ(shared.overlaps.load(), 0);
   EXPECT_EQ(shared.laterTooSoon.load(), 0) << "the phase listed first ran before the earlier two";
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 4) << "three completions counted from 1";
+  sched->shutdown();
+}
+
+/**
+ * @test A later phase listed ahead of the earlier one on a pool with one
+ *       worker. The group is handed over in phase order, so the worker
+ *       takes the earlier phase first and is never left holding the later
+ *       one with the earlier one queued behind it.
+ */
+TEST(SchedulerSequencedDispatchTest, APhaseListedFirstRunsOnOneWorker) {
+  Shared shared;
+  SequenceGroup seq(2);
+  auto sched = withPools({1});
+
+  SchedulableTask last(DelegateU8{&Shared::later, &shared}, "last");
+  SchedulableTask first(DelegateU8{&Shared::earlier, &shared}, "first");
+  seq.addTask(last, 2);
+  seq.addTask(first, 1);
+  ASSERT_EQ(sched->addTask(last, TaskConfig(100, 1, 0, 127), &seq), Status::SUCCESS);
+  ASSERT_EQ(sched->addTask(first, TaskConfig(100, 1, 0, -128), &seq), Status::SUCCESS);
+  ASSERT_EQ(sched->init(), 0U);
+
+  runTicks(*sched, 20);
+
+  EXPECT_EQ(shared.earlierRuns.load(), 20);
+  EXPECT_EQ(shared.laterRuns.load(), 20) << "the later phase held the only worker";
+  EXPECT_EQ(shared.laterTooSoon.load(), 0);
+  EXPECT_EQ(shared.overlaps.load(), 0);
   sched->shutdown();
 }
 
 /* ----------------------------- A task that is not admitted ----------------------------- */
 
+/// Whether the second phase of the refused group is listed ahead of the first.
+class RefusedFirstPhase : public ::testing::TestWithParam<bool> {};
+
 /**
  * @test The first phase of a group cannot be handed to its pool, whose
  *       contexts are all held; the second phase, in another pool, runs
- *       without waiting for it and the counter rests at 1.
+ *       without waiting for it and is the one completion counted. So too
+ *       when the second phase is listed ahead of the first and the group
+ *       is handed over after the slot's walk.
  */
-TEST(SchedulerSequencedDispatchTest, ALaterPhaseDoesNotWaitForATaskThatWasNotAdmitted) {
+TEST_P(RefusedFirstPhase, ALaterPhaseDoesNotWaitForATaskThatWasNotAdmitted) {
+  const std::int8_t FIRST_PRIORITY = GetParam() ? -128 : 127;
+  const std::int8_t SECOND_PRIORITY = GetParam() ? 127 : -128;
   Admission state;
   SequenceGroup seq(2);
   auto sched = withPools({1, 1});
@@ -377,8 +416,8 @@ TEST(SchedulerSequencedDispatchTest, ALaterPhaseDoesNotWaitForATaskThatWasNotAdm
   SchedulableTask second(DelegateU8{&Admission::second, &state}, "second");
   seq.addTask(first, 1);
   seq.addTask(second, 2);
-  ASSERT_EQ(sched->addTask(first, TaskConfig(1, 1, 2, 127, 0), &seq), Status::SUCCESS);
-  ASSERT_EQ(sched->addTask(second, TaskConfig(1, 1, 2, -128, 1), &seq), Status::SUCCESS);
+  ASSERT_EQ(sched->addTask(first, TaskConfig(1, 1, 2, FIRST_PRIORITY, 0), &seq), Status::SUCCESS);
+  ASSERT_EQ(sched->addTask(second, TaskConfig(1, 1, 2, SECOND_PRIORITY, 1), &seq), Status::SUCCESS);
   ASSERT_EQ(sched->init(), 0U);
   sched->setContextFallback(false);
   const ReleaseAndStop AT_EXIT{state, *sched};
@@ -396,13 +435,15 @@ TEST(SchedulerSequencedDispatchTest, ALaterPhaseDoesNotWaitForATaskThatWasNotAdm
   EXPECT_TRUE(sched->waitForInFlightTasks(5 * ONE_SECOND_NS));
   EXPECT_EQ(state.firstRuns.load(), 0);
   EXPECT_EQ(state.secondRuns.load(), 1);
-  EXPECT_EQ(seq.counter()->load(), 1) << "the counter rests at 1 after the tick's tasks";
+  EXPECT_EQ(seq.counter()->load(), 2) << "one task ran, and one completion was counted";
 }
 
+INSTANTIATE_TEST_SUITE_P(SecondPhaseListedFirst, RefusedFirstPhase, ::testing::Values(false, true));
+
 /**
- * @test The second phase of a group finds no context; the first runs
- *       alone and leaves the counter at 1, so on the next tick the second
- *       phase waits for the first as on any other.
+ * @test The second phase of a group finds no context and the first runs
+ *       alone; on the next tick the second phase waits for the first as
+ *       on any other.
  */
 TEST(SchedulerSequencedDispatchTest, ATaskThatWasNotAdmittedLeavesTheNextTickInOrder) {
   Admission state;
@@ -437,7 +478,7 @@ TEST(SchedulerSequencedDispatchTest, ATaskThatWasNotAdmittedLeavesTheNextTickInO
   ASSERT_TRUE(sched->waitForInFlightTasks(5 * ONE_SECOND_NS));
   EXPECT_EQ(state.firstRuns.load(), 1);
   EXPECT_EQ(state.secondRuns.load(), 0);
-  EXPECT_EQ(seq.counter()->load(), 1) << "one task ran, and the counter is back at rest";
+  EXPECT_EQ(seq.counter()->load(), 2) << "one task ran, and one completion was counted";
 
   // Next second: both are admitted, and the first is held in its body.
   state.holdFirstOnRun.store(2, std::memory_order_release);
@@ -454,7 +495,7 @@ TEST(SchedulerSequencedDispatchTest, ATaskThatWasNotAdmittedLeavesTheNextTickInO
   EXPECT_TRUE(sched->waitForInFlightTasks(5 * ONE_SECOND_NS));
   EXPECT_EQ(state.secondRuns.load(), 1);
   EXPECT_EQ(state.overlaps.load(), 0);
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 3) << "the count started again at 1 for the two tasks";
 }
 
 /* ----------------------------- A group still running ----------------------------- */
@@ -504,7 +545,7 @@ TEST_P(GroupStillRunning, IsNotDispatchedAgainUntilItHasComeToRest) {
   EXPECT_EQ(state.besideRuns.load(), 1);
   EXPECT_EQ(state.secondRuns.load(), 1);
   EXPECT_EQ(state.overlaps.load(), 0);
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 4) << "tick 1 was not counted into tick 0's three";
   EXPECT_EQ(sched->totalSkipCount(), 3U) << "the three tasks due on tick 1 were to be held back";
 
   // Tick 2: the group is at rest and runs whole.
@@ -513,7 +554,7 @@ TEST_P(GroupStillRunning, IsNotDispatchedAgainUntilItHasComeToRest) {
   EXPECT_EQ(state.firstRuns.load(), 2);
   EXPECT_EQ(state.besideRuns.load(), 2);
   EXPECT_EQ(state.secondRuns.load(), 2);
-  EXPECT_EQ(seq.counter()->load(), 1);
+  EXPECT_EQ(seq.counter()->load(), 4) << "the count started again at 1 on tick 2";
 }
 
 INSTANTIATE_TEST_SUITE_P(SkipOnBusy, GroupStillRunning, ::testing::Values(true, false));

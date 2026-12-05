@@ -34,13 +34,11 @@ struct TaskCtx {
   SchedulableTask* task{nullptr};
   TaskEntry* entry{nullptr}; ///< TaskEntry for sequencing info.
   TaskCtx* next{nullptr};
-  /// For a sequenced task, the counter value this dispatch waits for and
-  /// the value its group's counter wraps after, both counted over the
-  /// group's tasks handed to their pools on the same tick. The tick thread
-  /// writes them once it knows which those are, the wrap first and then
-  /// the wait; the wait reads 0 until then, and its store publishes both.
-  std::atomic<int> seqPhase{0};
-  int seqMaxPhase{0};
+  /// For a sequenced task, the value of its group's counter this
+  /// dispatch waits for: one more than the group's tasks of an earlier
+  /// phase handed to their pools on the same tick. The tick thread writes
+  /// it before it hands the dispatch over, and the hand-over publishes it.
+  int seqWait{0};
   std::uint16_t tick{0};
   std::uint8_t poolId{0}; ///< Pool ID for multi-pool context release.
 };

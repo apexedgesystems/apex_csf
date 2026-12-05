@@ -42,8 +42,6 @@
 namespace system_core {
 namespace scheduler {
 
-struct TaskCtx;
-
 // Import types from schedulable namespace
 using ::system_core::schedulable::SchedulableTask;
 using ::system_core::schedulable::SchedulableTaskBase;
@@ -633,56 +631,36 @@ protected:
    *
    * A sequenced task waits for the tasks of its group that are dispatched
    * on the same tick at an earlier phase, so a slot that holds one is
-   * dispatched in two steps: which entries run this tick, then each
-   * sequenced entry's place among them. A slot with none keeps the single
-   * loop. Index-aligned with schedule_.
+   * dispatched by the loop that counts them. A slot with none keeps the
+   * plain loop. Index-aligned with schedule_.
    */
   std::vector<std::uint8_t> slotHasSequenced_{};
 
-  /// End of a chain through slotDispatch_.
-  static constexpr std::uint32_t NO_SLOT_DISPATCH = 0xFFFFFFFFU;
-
   /**
-   * @brief A sequenced entry a pool accepted on the tick being dispatched.
-   *
-   * AHEAD is how many accepted entries of its group it follows, as far
-   * as that is known when it is taken: exact while the group's entries
-   * come in ascending phase order. NEXT chains the accepted entries of
-   * one group, newest first, as indices into slotDispatch_, for the
-   * group whose entries do not.
-   */
-  struct SlotDispatch {
-    TaskEntry* entry{nullptr};
-    TaskCtx* ctx{nullptr};
-    std::uint32_t next{NO_SLOT_DISPATCH};
-    std::uint32_t ahead{0};
-  };
-
-  /**
-   * @brief The sequenced entries accepted on the tick being dispatched, in slot order.
+   * @brief Entries of out-of-order groups met on the tick being
+   *        dispatched, kept until the slot has been walked.
    *
    * Tick thread only. Its capacity follows the largest slot, set where
    * entries are placed, so a dispatch allocates nothing.
    */
-  std::vector<SlotDispatch> slotDispatch_{};
+  std::vector<TaskEntry*> heldBack_{};
 
   /**
-   * @brief One sequence group: its entries, and what the dispatch of the
-   *        current tick has found of it.
+   * @brief One sequence group: its entries, how they sit on the slots,
+   *        and what the dispatch of the current tick has counted of it.
    *
-   * The fields after ENTRIES belong to the tick thread and to the tick
-   * whose number STAMP holds; a group met for the first time on a tick
-   * has them set afresh.
+   * ENTRIES and OUT_OF_ORDER are set with the schedule. The fields after
+   * them belong to the tick thread and to the tick whose number STAMP
+   * holds; a group met for the first time on a tick has them set afresh.
    */
   struct SeqGroupState {
-    std::vector<std::size_t> entries;     ///< The group's entries, by index into entries_.
-    std::uint64_t stamp{0};               ///< Sequenced dispatch the fields below are of.
-    std::uint32_t head{NO_SLOT_DISPATCH}; ///< Newest accepted entry in slotDispatch_.
-    std::uint32_t together{0};            ///< Entries of the group accepted so far.
-    std::uint32_t aheadOfPhase{0};        ///< Accepted entries below the phase last accepted.
-    int lastPhase{0};                     ///< Phase of the entry last accepted.
-    bool busy{false};                     ///< A task of an earlier tick was still running.
-    bool unordered{false};                ///< An entry came after one of a higher phase.
+    std::vector<std::size_t> entries; ///< The group's entries, by index into entries_.
+    bool outOfOrder{false};           ///< Some slot holds a later phase ahead of an earlier one.
+    bool busy{false};                 ///< A task of an earlier tick was still running.
+    std::uint64_t stamp{0};           ///< Sequenced dispatch the fields below are of.
+    std::uint32_t together{0};        ///< Entries of the group accepted so far.
+    std::uint32_t aheadOfPhase{0};    ///< Accepted entries below the phase being handed over.
+    int phase{0};                     ///< The phase being handed over.
   };
 
   /// The sequence groups, by TaskEntry::seqGroup.
@@ -693,7 +671,8 @@ protected:
 
   /**
    * @brief Recompute slotHasSequenced_, each entry's group index and
-   *        seqGroups_ from the entries' sequencing.
+   *        seqGroups_, with each group's order on the slots, from the
+   *        entries' sequencing.
    */
   void markSequencedSlots() noexcept;
 

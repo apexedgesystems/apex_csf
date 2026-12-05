@@ -197,11 +197,11 @@ Status SchedulerBase::addTask(SchedulableTask& task, const TaskConfig& config) n
     vec.insert(IT, ENTRY_IDX);
   }
 
-  // The dispatch scratch holds one slot's entries: keep it as large as
-  // the largest slot, here, so a dispatch never grows it.
+  // The dispatch scratch holds at most one slot's entries: keep it as
+  // large as the largest slot, here, so a dispatch never grows it.
   for (const auto& slotEntries : schedule_) {
-    if (slotEntries.size() > slotDispatch_.capacity()) {
-      slotDispatch_.reserve(slotEntries.capacity());
+    if (slotEntries.size() > heldBack_.capacity()) {
+      heldBack_.reserve(slotEntries.capacity());
     }
   }
 
@@ -281,13 +281,29 @@ void SchedulerBase::markSequencedSlots() noexcept {
     seqGroups_[group].entries.push_back(i);
   }
 
+  // A group whose entries sit on every slot in ascending phase order is
+  // handed to its pools as the slot is walked: each entry's earlier
+  // phases have been handed over before it. One slot that holds a later
+  // phase ahead of an earlier one marks the group for the whole schedule.
+  // Tasks paced over several seconds leave a subset of a slot's entries
+  // due on a cycle, and a subset keeps the slot's order.
+  std::vector<int> phaseOnSlot(seqGroups_.size(), 0);
+  std::vector<std::uint8_t> seenOnSlot(seqGroups_.size(), 0U);
   for (std::size_t slot = 0; slot < schedule_.size() && slot < slotHasSequenced_.size(); ++slot) {
     std::uint8_t any = 0U;
+    std::fill(seenOnSlot.begin(), seenOnSlot.end(), static_cast<std::uint8_t>(0U));
     for (const std::size_t IDX : schedule_[slot]) {
-      if (entries_[IDX].isSequenced()) {
-        any = 1U;
-        break;
+      const TaskEntry& entry = entries_[IDX];
+      if (!entry.isSequenced()) {
+        continue;
       }
+      any = 1U;
+      const std::size_t GROUP = entry.seqGroup;
+      if (seenOnSlot[GROUP] != 0U && entry.seqPhase < phaseOnSlot[GROUP]) {
+        seqGroups_[GROUP].outOfOrder = true;
+      }
+      seenOnSlot[GROUP] = 1U;
+      phaseOnSlot[GROUP] = entry.seqPhase;
     }
     slotHasSequenced_[slot] = any;
   }

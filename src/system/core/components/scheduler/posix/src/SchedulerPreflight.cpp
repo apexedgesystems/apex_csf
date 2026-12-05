@@ -197,9 +197,9 @@ TablePreflight analyzeTaskTable(const std::vector<TaskEntry>& entries,
         }
       }
 
-      // Chain order: the list order is the pool-queue order, and a later
-      // phase queued ahead of an earlier one it waits for occupies a
-      // worker the earlier one may need. Chain shape: every task of a
+      // Chain order: a later phase listed ahead of an earlier one of
+      // its group, which the table's priorities and its phases then
+      // disagree about. Chain shape: every task of a
       // group above the lowest phase due can park, against the workers
       // of the group's pool.
       for (const std::size_t IDX : due) {

@@ -17,9 +17,11 @@
  *  - Chain dispatch order: within a sequence group, the EFFECTIVE
  *    dispatch order (per-tick schedule order = priority-sorted, ties
  *    in insertion order) must be ascending in phase. A later phase
- *    dispatched ahead of an earlier one can park every worker with
- *    the earlier phase still queued behind them -- a hard deadlock on
- *    pools with fewer workers than waiting phases.
+ *    listed ahead of an earlier one is a table whose priorities
+ *    contradict its phases: whatever runs a slot in list order runs
+ *    the group out of order, and the multi-threaded scheduler hands
+ *    such a group to its pools in phase order, after the slot's other
+ *    tasks instead of where its priorities put it.
  *  - Chain shape: phases-vs-workers depth on the worst instant (parking
  *    pressure). Groups whose tasks differ in rate or offset are counted
  *    for information; each tick orders the tasks that run on it.

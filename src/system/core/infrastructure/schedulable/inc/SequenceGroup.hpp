@@ -34,12 +34,13 @@
  * the scheduler against it.
  *
  * Frame contract: the tasks of a group dispatched on one tick are meant
- * to complete before the group is next due. The counter rests at 1
- * between ticks and wraps there on the last completion of a tick's
- * tasks. The multi-threaded scheduler holds a group to that: while any
- * of its tasks is still running from an earlier tick, none of its tasks
- * is dispatched, and those due are skipped and counted. A group that
- * overruns its frame loses runs; it is not left mid-count.
+ * to complete before the group is next due. The multi-threaded scheduler
+ * sets the counter to 1 when it dispatches a group and each of the
+ * tick's tasks advances it once on completing, so between ticks it holds
+ * one more than the number of tasks the last tick ran. While any of a
+ * group's tasks is still running from an earlier tick, none of its
+ * tasks is dispatched, and those due are skipped and counted. A group
+ * that overruns its frame loses runs; it is not left mid-count.
  *
  * Example:
  * @code

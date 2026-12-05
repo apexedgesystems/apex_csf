@@ -293,10 +293,10 @@ protected:
    * One body, four instantiations. The gated ones consult a multi-second
    * task's cadence per visit; the others, used for every slot that holds
    * no such task, test nothing per visit. The sequenced ones, used for a
-   * slot that holds a sequenced task, hand a sequenced entry to its pool
-   * with its wait unset, keep the ones accepted, and place them through
-   * placeSequencedSlot() once the slot has been walked; an unsequenced
-   * entry is enqueued as in the others.
+   * slot that holds a sequenced task, hand a sequenced entry over through
+   * handOverSequenced(), where it is met when its group sits on the slots
+   * in ascending phase order and after the walk, in phase order, when it
+   * does not; an unsequenced entry is enqueued as in the others.
    */
   template <bool kGated, bool kSequenced>
   void dispatchSlot(const std::vector<std::size_t>& entryIndices, std::uint64_t cycle,
@@ -304,17 +304,17 @@ protected:
                     int logLevel) noexcept;
 
   /**
-   * @brief Give each sequenced entry accepted on this tick its place.
+   * @brief Hand one sequenced entry to its pool with its wait set.
    *
-   * An entry in slotDispatch_ waits for the accepted entries of its group
-   * whose phase is lower than its own, and a task alone in its group
-   * waits for nothing. An entry its pool refused is a counted drop and is
-   * not there: no task waits for it and the group's counter wraps without
-   * it. An entry of a group in ascending phase order on the slot has
-   * its count already; one of a group that is not costs a walk of its
-   * group.
+   * The entry waits for the entries of its group, accepted by their pools
+   * on this tick, whose phase is lower than its own; a task alone in its
+   * group waits for nothing. An entry its pool refuses is a counted drop:
+   * no task waits for it. The count is exact because a group's entries
+   * reach this call in ascending phase order, so every earlier phase has
+   * been accepted or refused before a later one is handed over, and no
+   * worker has to wait to learn its place.
    */
-  void placeSequencedSlot() noexcept;
+  void handOverSequenced(TaskEntry& entry, std::uint16_t tick, std::uint64_t dispatchNs) noexcept;
 
   /**
    * @brief Initialize the scheduler. Called by base init().
@@ -323,21 +323,16 @@ protected:
 
   /**
    * @brief Hand one entry to its pool.
-   * @tparam kUnplaced Whether the entry is sequenced. Such a dispatch
-   *         goes out with its wait unset and returns its context, null
-   *         when the pool refused it, for placeSequencedSlot() to
-   *         place. Any other returns nothing and stores no more than an
-   *         unsequenced dispatch needs.
+   * @param seqWait For a sequenced entry, the counter value its dispatch
+   *        waits for; unused otherwise.
+   * @tparam kSequenced Whether the entry is sequenced. An unsequenced
+   *         dispatch stores no wait.
+   * @return Whether the pool accepted the dispatch. A refusal is counted
+   *         and logged here and leaves the entry idle.
    */
-  template <bool kUnplaced>
-  std::conditional_t<kUnplaced, TaskCtx*, void> enqueueTask(TaskEntry* entry, std::uint16_t tick,
-                                                            std::uint64_t dispatchNs) noexcept;
-
-  /**
-   * @brief Wait, on a worker, for the tick thread to place a sequenced dispatch.
-   * @return The counter value to wait for, or 0 when the scheduler is stopping.
-   */
-  [[nodiscard]] static int awaitPlacement(const TaskCtx& ctx) noexcept;
+  template <bool kSequenced>
+  bool enqueueTask(TaskEntry* entry, std::uint16_t tick, std::uint64_t dispatchNs,
+                   int seqWait = 0) noexcept;
 
   static std::uint8_t taskTrampoline(void* raw) noexcept;
 
