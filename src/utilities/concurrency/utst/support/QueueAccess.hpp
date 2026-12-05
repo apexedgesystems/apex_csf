@@ -39,8 +39,8 @@ struct LockFreeQueueTestAccess {
   template <class T, class U>
   static void store(LockFreeQueue<T>& queue, const Claim& claimed, U&& value) {
     using Cell = typename LockFreeQueue<T>::Cell;
-    queue.store(*static_cast<Cell*>(claimed.cell), claimed.pos, std::forward<U>(value),
-                std::memory_order_seq_cst);
+    queue.template store<std::memory_order_seq_cst>(*static_cast<Cell*>(claimed.cell), claimed.pos,
+                                                    std::forward<U>(value));
   }
 };
 

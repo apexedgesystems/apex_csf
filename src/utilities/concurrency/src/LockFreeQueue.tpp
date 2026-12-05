@@ -62,14 +62,14 @@ typename LockFreeQueue<T>::Cell* LockFreeQueue<T>::claim(std::size_t& pos) noexc
 }
 
 template <class T>
-template <class U>
-bool LockFreeQueue<T>::push(U&& value, std::memory_order publish) noexcept {
+template <std::memory_order Publish, class U>
+bool LockFreeQueue<T>::push(U&& value) noexcept {
   std::size_t pos = 0;
   Cell* const CELL = claim(pos);
   if (CELL == nullptr) {
     return false;
   }
-  store(*CELL, pos, std::forward<U>(value), publish);
+  store<Publish>(*CELL, pos, std::forward<U>(value));
   return true;
 }
 

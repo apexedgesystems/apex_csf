@@ -155,6 +155,9 @@ any such change is called out explicitly in its entry.
   producers: an enqueue is the queue push plus a wake only for an idle
   worker. The pool must outlive every `tryEnqueue()` call. Breaking for
   binaries: rebuild consumers of `utilities_concurrency`.
+- `LockFreeQueue::tryPush()` publishes with a release store in every build;
+  where the compiler did not inline the push it was built with the ordered
+  push's full-barrier store.
 - Real-time labels of the concurrency library corrected in the headers and
   the README: `Semaphore::release()`, `SpinLock::lock()` and `tryLock()` are
   RT-DEPENDS; `Latch::countDown()` and `Barrier::arriveAndDrop()` NOT RT-safe.

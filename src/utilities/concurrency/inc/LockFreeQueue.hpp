@@ -100,7 +100,9 @@ public:
    *       which runs inside the call, and on a lock-free
    *       std::atomic<std::size_t>.
    */
-  [[nodiscard]] bool tryPush(const T& value) noexcept { return push(value); }
+  [[nodiscard]] bool tryPush(const T& value) noexcept {
+    return push<std::memory_order_release>(value);
+  }
 
   /**
    * @brief Try to push a moved value.
@@ -108,7 +110,9 @@ public:
    * @return True if pushed. False as for tryPush(const T&); value is then not moved from.
    * @note RT-DEPENDS: as tryPush(const T&), with T's move assignment.
    */
-  [[nodiscard]] bool tryPush(T&& value) noexcept { return push(std::move(value)); }
+  [[nodiscard]] bool tryPush(T&& value) noexcept {
+    return push<std::memory_order_release>(std::move(value));
+  }
 
   /**
    * @brief tryPush(T&&) with a sequentially consistent publication.
@@ -123,7 +127,7 @@ public:
    *       release store is not one.
    */
   [[nodiscard]] bool tryPushOrdered(T&& value) noexcept {
-    return push(std::move(value), std::memory_order_seq_cst);
+    return push<std::memory_order_seq_cst>(std::move(value));
   }
 
   /**
@@ -248,19 +252,19 @@ private:
   };
 
   /// The one push: claims a cell, then stores `value` into it as the value category it arrived
-  /// with and releases the cell with `publish`.
-  template <class U>
-  [[nodiscard]] bool push(U&& value,
-                          std::memory_order publish = std::memory_order_release) noexcept;
+  /// with and releases the cell with a store of order `Publish`. The order is a template
+  /// argument so that each caller's store is built for its own order whether or not the push
+  /// is inlined: an order that arrives as a function argument is built as the strongest one.
+  template <std::memory_order Publish, class U> [[nodiscard]] bool push(U&& value) noexcept;
 
   /// First half of a push: claims the cell at the producer cursor. Returns the cell and sets
   /// `pos` to its position, or returns nullptr when the ring is full or closed.
   [[nodiscard]] Cell* claim(std::size_t& pos) noexcept;
 
   /// Second half of a push: stores the element and releases the cell to the consumers.
-  template <class U> void store(Cell& cell, std::size_t pos, U&& value, std::memory_order publish) {
+  template <std::memory_order Publish, class U> void store(Cell& cell, std::size_t pos, U&& value) {
     cell.data = std::forward<U>(value);
-    cell.sequence.store(pos + 1, publish);
+    cell.sequence.store(pos + 1, Publish);
   }
 
   /// How far close() moves the producer cursor: a multiple of every capacity, so the cursor
