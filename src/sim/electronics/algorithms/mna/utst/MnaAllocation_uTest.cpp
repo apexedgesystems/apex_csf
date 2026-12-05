@@ -5,6 +5,12 @@
  *
  * The global operator new of this binary counts while a test has it armed.
  * These tests are a binary of their own for that reason.
+ *
+ * Notes:
+ *  - The thread sanitizer supplies the global allocation functions of every
+ *    binary it instruments, and a second definition does not link. In that
+ *    build the replacement is absent, allocationCountAvailable() is false
+ *    and every case skips.
  */
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
@@ -21,6 +27,7 @@ using sim::electronics::algorithms::mna::MnaSolveWorkspace;
 using sim::electronics::algorithms::mna::MnaSystem;
 using sim::electronics::algorithms::mna::MnaSystemSparse;
 using sim::electronics::testing::AllocationCount;
+using sim::electronics::testing::allocationCountAvailable;
 
 namespace {
 
@@ -48,6 +55,9 @@ constexpr std::size_t NETS = 40;
  *       allocate nothing, the first time as the second.
  */
 TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
   MnaSystemSparse mna(NETS);
   stampLadder(mna, NETS, 10.0);
   ASSERT_TRUE(mna.factorize());
@@ -78,6 +88,9 @@ TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve
  *       prepared workspace allocate nothing, the first time as the second.
  */
 TEST(MnaAllocationTest, DenseSolveIntoPreparedWorkspaceAllocatesNothing) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
   MnaSystem mna(NETS);
   MnaSolveWorkspace workspace;
   workspace.prepare(NETS + 1);

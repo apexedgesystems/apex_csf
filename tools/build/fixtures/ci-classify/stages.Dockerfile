@@ -39,3 +39,6 @@ RUN --network=none \
 FROM toolchain AS tier
 COPY --from=bakes /opt/baked /opt/baked
 COPY --from=ghcr.io/example/image:1 /opt/other /opt/other
+# The tools that read every Dockerfile in the tree hold this one to the rules
+# for an image, among them a user other than root.
+USER 65534:65534
