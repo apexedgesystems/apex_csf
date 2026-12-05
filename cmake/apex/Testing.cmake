@@ -27,7 +27,7 @@ include_guard(GLOBAL)
 # ------------------------------------------------------------------------------
 # _apex_test_executable(TARGET <t> OUTDIR <subdir> SOURCES <src...>
 #                       [INC <dir>] [CUDA <cu...>] [LINK <libs...>]
-#                       [EXTRA_LINK <libs...>] [PCH])
+#                       [EXTRA_LINK <libs...>] [DEFINITIONS <defs...>] [PCH])
 #
 # Shared core for every test type: create a GTest/GMock-linked executable,
 # attach CUDA sources, and route the binary to bin/<OUTDIR>/. What each test
@@ -35,7 +35,9 @@ include_guard(GLOBAL)
 # the public wrapper below -- that is what makes the types distinct.
 # ------------------------------------------------------------------------------
 function (_apex_test_executable)
-  cmake_parse_arguments(TE "PCH" "TARGET;INC;OUTDIR" "SOURCES;CUDA;LINK;EXTRA_LINK" ${ARGN})
+  cmake_parse_arguments(
+    TE "PCH" "TARGET;INC;OUTDIR" "SOURCES;CUDA;LINK;EXTRA_LINK;DEFINITIONS" ${ARGN}
+  )
 
   add_executable(${TE_TARGET})
   target_sources(${TE_TARGET} PRIVATE ${TE_SOURCES})
@@ -46,6 +48,10 @@ function (_apex_test_executable)
 
   if (TE_INC)
     target_include_directories(${TE_TARGET} PRIVATE "${TE_INC}")
+  endif ()
+
+  if (TE_DEFINITIONS)
+    target_compile_definitions(${TE_TARGET} PRIVATE ${TE_DEFINITIONS})
   endif ()
 
   if (TE_CUDA
@@ -89,6 +95,7 @@ endfunction ()
 #   SOURCES         <src...>         required
 #   CUDA            <cu...>          optional
 #   LINK            <libs...>        optional
+#   DEFINITIONS     <defs...>        optional (private compile definitions of the test)
 #   COVERAGE_FOR    <lib_target>     optional (overrides auto-detection)
 #   INC             <dir>            optional
 #   LABELS          <labels...>      optional
@@ -110,7 +117,7 @@ function (apex_add_gtest)
   cmake_parse_arguments(
     GT "TIMING_ALL;NO_COVERAGE;NO_PCH"
     "TARGET;INC;WORKING_DIR;RESOURCE_LOCK;COVERAGE_FOR;REQUIRES_THREADS"
-    "SOURCES;CUDA;LINK;LABELS;TIMING_TESTS;TIMING_PATTERNS" ${ARGN}
+    "SOURCES;CUDA;LINK;DEFINITIONS;LABELS;TIMING_TESTS;TIMING_PATTERNS" ${ARGN}
   )
   apex_require(GT_TARGET GT_SOURCES)
 
@@ -130,6 +137,8 @@ function (apex_add_gtest)
     ${GT_CUDA}
     LINK
     ${GT_LINK}
+    DEFINITIONS
+    ${GT_DEFINITIONS}
     INC
     "${GT_INC}"
     ${_pch}

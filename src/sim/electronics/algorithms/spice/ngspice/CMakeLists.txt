@@ -30,7 +30,7 @@ if (NGSPICE_LIB)
 else ()
   set(NGSPICE_DEPS "")
   set(NGSPICE_HAS 0)
-  message(STATUS "libngspice not found - wrapper will use fixture-based verification only")
+  message(STATUS "libngspice not found - the wrapper reports it as unavailable")
 endif ()
 
 apex_add_library(
