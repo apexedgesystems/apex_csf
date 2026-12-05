@@ -38,49 +38,20 @@ static_assert(DelegateU8{}() == 0);
 static_assert(DelegateU8{&answer, nullptr});
 static_assert(DelegateU8{&answer, nullptr}() == 42);
 
-/* ----------------------------- Default Construction ----------------------------- */
-
-/** @test Default DelegateU8 converts to false */
-TEST(DelegateU8DefaultTest, DefaultIsFalse) {
-  const DelegateU8 DEFAULT{};
-  EXPECT_FALSE(static_cast<bool>(DEFAULT));
-}
-
-/** @test Default DelegateU8 invocation returns 0 */
-TEST(DelegateU8DefaultTest, DefaultInvocationReturnsZero) {
-  const DelegateU8 DEFAULT{};
-  EXPECT_EQ(DEFAULT(), 0);
-}
-
-/* ----------------------------- Construction Tests ----------------------------- */
+/* ----------------------------- Invocation Tests ----------------------------- */
 
 class DelegateU8Test : public ::testing::Test {
 protected:
-  static std::uint8_t simpleFunction(void*) noexcept { return 42; }
-
   static std::uint8_t contextFunction(void* ctx) noexcept {
     return *static_cast<std::uint8_t*>(ctx);
   }
 };
 
-/** @test DelegateU8 with function converts to true */
-TEST_F(DelegateU8Test, WithFunctionIsTrue) {
-  const DelegateU8 DELEGATE{simpleFunction, nullptr};
-  EXPECT_TRUE(static_cast<bool>(DELEGATE));
-}
-
-/* ----------------------------- Invocation Tests ----------------------------- */
-
-/** @test DelegateU8 invokes function and returns result */
-TEST_F(DelegateU8Test, InvokeReturnsResult) {
-  const DelegateU8 DELEGATE{simpleFunction, nullptr};
-  EXPECT_EQ(DELEGATE(), 42);
-}
-
-/** @test DelegateU8 passes context to function */
+/** @test A DelegateU8 with a function converts to true and calls it with its context. */
 TEST_F(DelegateU8Test, PassesContextToFunction) {
   std::uint8_t value = 99;
   const DelegateU8 DELEGATE{contextFunction, &value};
+  EXPECT_TRUE(static_cast<bool>(DELEGATE));
   EXPECT_EQ(DELEGATE(), 99);
 }
 

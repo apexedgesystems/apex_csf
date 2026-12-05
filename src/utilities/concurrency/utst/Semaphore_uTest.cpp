@@ -219,6 +219,60 @@ TEST_F(SemaphoreTest, ReleaseOfSeveralWakesEveryBlockedAcquirer) {
   EXPECT_EQ(crew->sem.count(), 0U);
 }
 
+/** @test A release of fewer permits than there are blocked acquirers lets that many through and
+ * no more. Four threads acquire in a loop. Each of a hundred rounds finds all four asleep, releases
+ * two permits, and finds all four asleep again with exactly two more acquires made and the count
+ * at zero. An acquirer that takes a permit because it was woken, without finding one there,
+ * takes the count below zero in one of the rounds. */
+TEST_F(SemaphoreTest, ReleaseOfFewerPermitsThanWaitersLetsOnlyThatManyThrough) {
+  constexpr int ACQUIRERS = 4;
+  constexpr int ROUNDS = 100;
+  struct Looping : CrewState {
+    Semaphore sem{0};
+    std::atomic<int> acquired{0};
+    std::atomic<bool> stop{false};
+
+    /// Whether every acquirer is blocked inside acquire(); a watch interval stands in where the
+    /// host does not expose a thread's blocked system call.
+    [[nodiscard]] bool allAsleep() const {
+      const int ASLEEP = threadsAsleepIn(&sem, sizeof(sem));
+      if (ASLEEP < 0) {
+        std::this_thread::sleep_for(apex::concurrency::test::WATCH);
+        return true;
+      }
+      return ASLEEP == ACQUIRERS;
+    }
+  };
+  Crew<Looping> crew;
+  for (int i = 0; i < ACQUIRERS; ++i) {
+    crew.start([](Looping& state) {
+      for (;;) {
+        state.sem.acquire();
+        if (state.stop.load(std::memory_order_acquire) ||
+            state.abandoned.load(std::memory_order_acquire)) {
+          return;
+        }
+        state.acquired.fetch_add(1, std::memory_order_acq_rel);
+      }
+    });
+  }
+
+  for (int round = 1; round <= ROUNDS; ++round) {
+    ASSERT_TRUE(settles([&]() { return crew->allAsleep(); })) << "round " << round;
+    crew->sem.release(2);
+    ASSERT_TRUE(settles([&]() { return crew->acquired.load() >= 2 * round; }))
+        << "round " << round << ": " << crew->acquired.load() << " acquires made";
+    ASSERT_TRUE(settles([&]() { return crew->allAsleep(); })) << "round " << round;
+    ASSERT_EQ(crew->acquired.load(), 2 * round)
+        << "round " << round << ": more acquires were made than permits released";
+    ASSERT_EQ(crew->sem.count(), 0U) << "round " << round;
+  }
+
+  crew->stop.store(true, std::memory_order_release);
+  crew->sem.release(ACQUIRERS);
+  ASSERT_TRUE(crew.finish()) << "the acquirers did not leave";
+}
+
 /* ----------------------------- Concurrent Tests ----------------------------- */
 
 /** @test Every release is matched by one acquire under contention: four threads acquire a

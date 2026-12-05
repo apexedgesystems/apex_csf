@@ -213,6 +213,31 @@ TEST_F(LatchTest, ArriveAndWaitBlocksUntilTheLastArrival) {
   EXPECT_TRUE(crew->latch.tryWait());
 }
 
+/** @test arriveAndWait(n) takes n off the count, and no more than is there: an arrival of two on
+ * a latch of five leaves three and waits; an arrival of seven takes the rest and both return. */
+TEST_F(LatchTest, ArriveAndWaitTakesItsWholeCountOff) {
+  struct Arrivals : CrewState {
+    Latch latch{5};
+    std::atomic<int> returned{0};
+  };
+  Crew<Arrivals> crew;
+  crew.start([](Arrivals& state) {
+    state.latch.arriveAndWait(2);
+    state.returned.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(settles([&]() { return crew->latch.count() == 3U; }))
+      << "an arrival of two left " << crew->latch.count() << " of five";
+  EXPECT_FALSE(escapesWithin([&]() { return crew->returned.load() > 0; }))
+      << "the arrival returned with the count at three";
+
+  crew.start([](Arrivals& state) {
+    state.latch.arriveAndWait(7);
+    state.returned.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(crew.finish()) << crew->returned.load() << " of 2 arrivals returned";
+  EXPECT_EQ(crew->latch.count(), 0U);
+}
+
 /** @test arriveAndWait on a latch that is already triggered returns at once and leaves it
  * triggered. */
 TEST_F(LatchTest, ArriveAndWaitOnTriggeredLatchReturns) {
