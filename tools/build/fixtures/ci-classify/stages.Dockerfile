@@ -1,8 +1,6 @@
 # escape=\
 # Not an image anyone builds: the shapes of COPY that ci-classify.py has to
-# read, for the cases in cases.txt that name this file as the gate image. It
-# is named .txt so that the tools that lint and scan Dockerfiles do not take it
-# for an image.
+# read, for the cases in cases.txt that name this file as the gate image.
 FROM scratch AS toolchain
 COPY --chmod=0755 fixture/tool.sh /usr/local/bin/tool
 
@@ -23,6 +21,7 @@ COPY fixture/glob/*.lock fixture/glob/?/table.bin fixture/glob/dir-*/ /tmp/glob/
 copy fixture/lower.bin /tmp/lower/
 # An instruction deferred to the images built on this one.
 ONBUILD COPY fixture/onbuild.bin /tmp/onbuild/
+# hadolint ignore=DL3020
 ADD fixture/added.tar https://example.com/fixture/remote[1].tar /tmp/added/
 # A comment inside a continued instruction is not part of it.
 COPY fixture/continued.bin \
@@ -40,3 +39,6 @@ RUN --network=none \
 FROM toolchain AS tier
 COPY --from=bakes /opt/baked /opt/baked
 COPY --from=ghcr.io/example/image:1 /opt/other /opt/other
+# The tools that read every Dockerfile in the tree hold this one to the rules
+# for an image, among them a user other than root.
+USER 65534:65534

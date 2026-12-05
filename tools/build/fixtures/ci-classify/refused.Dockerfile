@@ -1,7 +1,6 @@
 # Not an image anyone builds: inputs written in forms ci-classify.py does not
 # read. cases.txt names this file under @refused, and every COPY, ADD and RUN
-# here must be refused. It is named .txt so that the tools that lint and scan
-# Dockerfiles do not take it for an image.
+# here must be refused.
 FROM scratch AS bakes
 ARG SOURCE=fixture/variable.bin
 COPY ${SOURCE} /tmp/
@@ -13,6 +12,7 @@ COPY fixture/class[ab].bin /tmp/
 COPY ["fixture/variable/${SOURCE}", "/tmp/"]
 COPY [1, "/tmp/"]
 COPY fixture/../../outside.bin /tmp/
+# hadolint ignore=DL3020
 ADD ${SOURCE} /tmp/
 ONBUILD COPY ${SOURCE} /tmp/
 RUN --mount=type=bind,target=/src true

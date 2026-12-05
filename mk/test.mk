@@ -421,9 +421,9 @@ check-ci-classify:
 	    exit 1; \
 	  fi
 	@scratch=$$(mktemp -d) && mkdir -p "$$scratch/docker/dev" && \
-	  cp "$(CI_CLASSIFY_FIXTURES)/whole_tree.Dockerfile.txt" "$$scratch/docker/dev/cuda.Dockerfile" || exit 1; \
+	  cp "$(CI_CLASSIFY_FIXTURES)/whole_tree.Dockerfile" "$$scratch/docker/dev/cuda.Dockerfile" || exit 1; \
 	  fail=0; \
-	  for refused in "refused.Dockerfile.txt=7: COPY source " "escape_directive.Dockerfile.txt=1: the escape directive "; do \
+	  for refused in "refused.Dockerfile=6: COPY source " "escape_directive.Dockerfile.txt=1: the escape directive "; do \
 	    cp "$(CI_CLASSIFY_FIXTURES)/$${refused%%=*}" "$$scratch/docker/base.Dockerfile" || exit 1; \
 	    for mode in "" "--dockerfiles" "--check /dev/null"; do \
 	      out=$$(cd "$$scratch" && echo README.md | python3 "$(abspath $(CI_CLASSIFY))" $$mode 2>&1); rc=$$?; \
