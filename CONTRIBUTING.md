@@ -28,9 +28,15 @@ standard exists, the project's own rule is stated in full.
 | Ask a question              | [SUPPORT.md](SUPPORT.md) and the question form                                            |
 | Report a vulnerability      | [SECURITY.md](SECURITY.md) -- privately, never through a public issue                     |
 | Change the code or the docs | A pull request against `main`, as described below                                         |
+| Report unacceptable conduct | The contact in the [Code of Conduct](CODE_OF_CONDUCT.md) -- privately                     |
 
 For anything larger than a fix, open an issue first so the approach is
 agreed before the work is done.
+
+Everyone taking part in the project, in issues, pull requests and reviews,
+is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md). It is the
+[Contributor Covenant 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)
+without changes.
 
 ---
 

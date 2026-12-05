@@ -524,12 +524,13 @@ See [tools/docs/rust_tools.md](tools/docs/rust_tools.md),
 
 ### Project
 
-| Document                           | Purpose                                               |
-| ---------------------------------- | ----------------------------------------------------- |
-| [CHANGELOG.md](CHANGELOG.md)       | Release history and unreleased changes                |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, quality gates, project conventions |
-| [SUPPORT.md](SUPPORT.md)           | Where to ask a question or report a problem           |
-| [SECURITY.md](SECURITY.md)         | Vulnerability reporting and supported versions        |
+| Document                                 | Purpose                                               |
+| ---------------------------------------- | ----------------------------------------------------- |
+| [CHANGELOG.md](CHANGELOG.md)             | Release history and unreleased changes                |
+| [CONTRIBUTING.md](CONTRIBUTING.md)       | Development setup, quality gates, project conventions |
+| [SUPPORT.md](SUPPORT.md)                 | Where to ask a question or report a problem           |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Expected conduct and how to report a concern          |
+| [SECURITY.md](SECURITY.md)               | Vulnerability reporting and supported versions        |
 
 ### Release Assets
 
