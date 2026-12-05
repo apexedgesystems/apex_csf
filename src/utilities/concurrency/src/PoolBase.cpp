@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdio>
 #include <thread>
+#include <utility>
 
 namespace apex {
 namespace concurrency {
@@ -71,17 +72,20 @@ void PoolBase::joinWorkers() noexcept {
   running_.store(0, std::memory_order_release);
 }
 
-std::queue<TaskError> PoolBase::collectErrors() {
+TaskErrors PoolBase::collectErrors() {
   const std::lock_guard<std::mutex> LOCK(errorMutex_);
-  std::queue<TaskError> out = std::move(errorQueue_);
-  errorQueue_ = {};
   hasErrors_.value.store(false, std::memory_order_release);
-  return out;
+  return std::exchange(errors_, {});
 }
 
 void PoolBase::recordFailure(const char* label, std::uint8_t code) {
   const std::lock_guard<std::mutex> LOCK(errorMutex_);
-  errorQueue_.push(TaskError{label, code});
+  if (errors_.count < TaskErrors::CAPACITY) {
+    errors_.errors[errors_.count] = TaskError{label, code};
+    ++errors_.count;
+  } else {
+    ++errors_.dropped;
+  }
   hasErrors_.value.store(true, std::memory_order_release);
 }
 

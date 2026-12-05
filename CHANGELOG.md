@@ -169,6 +169,8 @@ any such change is called out explicitly in its entry.
   up, `MessageBuffer::decRef()` is removed (release the reference instead),
   and a `MessageBuffer` is one 64-byte unit. Rebuild consumers of
   `system_core_interface`.
+- Breaking: the thread pools' `collectErrors()` returns `TaskErrors` (the
+  first sixteen failures and a count of the rest) and allocates nothing.
 
 ### Removed
 

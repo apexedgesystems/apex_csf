@@ -13,11 +13,11 @@
 #include "src/utilities/concurrency/inc/Delegate.hpp"
 #include "src/utilities/concurrency/inc/ThreadConfig.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <queue>
 #include <thread>
 #include <vector>
 
@@ -45,6 +45,24 @@ enum class PoolStatus : std::uint8_t {
 struct TaskError {
   const char* label;      ///< Non-owning pointer to task label (stable storage).
   std::uint8_t errorCode; ///< The task's non-zero return code.
+};
+
+/* ----------------------------- TaskErrors ----------------------------- */
+
+/**
+ * @struct TaskErrors
+ * @brief The failures a pool recorded between two collections: the first
+ *        CAPACITY with their label and code, and a count of the rest.
+ *
+ * The record is a fixed part of the pool, so a task that fails allocates
+ * nothing and a pool whose errors nobody collects does not grow.
+ */
+struct TaskErrors {
+  static constexpr std::size_t CAPACITY = 16; ///< Failures kept with their label and code.
+
+  std::array<TaskError, CAPACITY> errors{}; ///< The first `count` failures, in the order recorded.
+  std::size_t count{0};                     ///< Entries of `errors` that hold a failure.
+  std::size_t dropped{0};                   ///< Failures after those: counted, not kept.
 };
 
 /* ----------------------------- PoolConfig ----------------------------- */
@@ -179,11 +197,12 @@ public:
   }
 
   /**
-   * @brief Drain and return any task errors captured by workers.
-   * @return Queue of errors (moved out, internal queue cleared).
-   * @note NOT RT-safe: Acquires mutex, moves queue.
+   * @brief Take the task failures recorded since the last collection.
+   * @return The record, which the pool starts again empty.
+   * @note NOT RT-safe: takes the error mutex, which a worker holds while it
+   *       records a failure. Allocates nothing.
    */
-  [[nodiscard]] std::queue<TaskError> collectErrors();
+  [[nodiscard]] TaskErrors collectErrors();
 
 protected:
   /// @param numThreads Workers spawnWorkers() will start; each gets a tally.
@@ -229,8 +248,7 @@ protected:
    *        succeeds.
    * @param tally The calling worker's own tally.
    * @note RT-safe when the task is and returns zero: two loads and two
-   *       stores around the call. Recording a failure takes the error mutex
-   *       and may allocate.
+   *       stores around the call. Recording a failure takes the error mutex.
    */
   void runTask(WorkerTally& tally, const char* label, TaskFn task) {
     tally.started.store(tally.started.load(std::memory_order_relaxed) + 1,
@@ -253,8 +271,8 @@ private:
   std::vector<WorkerTally> tallies_; ///< One per worker, sized once at construction.
 
   // Error path (rare, mutex-protected)
-  std::queue<TaskError> errorQueue_;                   ///< Collected errors.
-  std::mutex errorMutex_;                              ///< Protects errorQueue_.
+  TaskErrors errors_;                                  ///< Failures since the last collection.
+  std::mutex errorMutex_;                              ///< Protects errors_.
   cache::AlignCl<std::atomic<bool>> hasErrors_{false}; ///< Lock-free error flag.
 };
 

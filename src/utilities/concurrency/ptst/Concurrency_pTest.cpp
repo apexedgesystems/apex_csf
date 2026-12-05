@@ -1438,15 +1438,16 @@ PERF_TEST(ThreadPoolLockFree, TaskRoundTrip) {
  * @brief Drain of tasks that all fail: the worker's cost of recording an error.
  *
  * The same rounds as DrainOneWorker with a task that returns a failure code, so the difference
- * between the two figures is the error path: the error mutex and the push onto the error queue.
- * Every failure is collected afterwards and counted.
+ * between the two figures is the error path: the error mutex and the entry in the pool's record.
+ * Every failure is collected afterwards and counted, the ones past the record's capacity too.
  */
 PERF_TEST(ThreadPoolLockFree, DrainFailingTasks) {
   UB_PERF_GUARD(perf);
   ThreadPoolLockFree pool(1, drainTasks(perf, 1));
   measureDrain(perf, pool, 1, DelegateU8{&failAlways, nullptr});
 
-  EXPECT_EQ(pool.collectErrors().size(),
+  const apex::concurrency::TaskErrors ERRORS = pool.collectErrors();
+  EXPECT_EQ(ERRORS.count + ERRORS.dropped,
             drainRounds(perf) * static_cast<std::size_t>(perf.cycles()));
 }
 

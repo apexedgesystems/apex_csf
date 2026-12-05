@@ -34,7 +34,7 @@
 
 using apex::concurrency::PoolConfig;
 using apex::concurrency::PoolStatus;
-using apex::concurrency::TaskError;
+using apex::concurrency::TaskErrors;
 using apex::concurrency::ThreadPool;
 using apex::concurrency::ThreadPoolLockFree;
 using apex::concurrency::test::countRun;
@@ -392,15 +392,100 @@ TYPED_TEST(PoolContract, CollectsEveryFailedTasksLabelAndCodeInOrder) {
   ASSERT_EQ(pool.tryEnqueue("second-failure", {&failWithCode, &largest}), PoolStatus::SUCCESS);
   pool.shutdown();
 
-  auto errors = pool.collectErrors();
-  ASSERT_EQ(errors.size(), 2U);
-  EXPECT_STREQ(errors.front().label, "first-failure");
-  EXPECT_EQ(errors.front().errorCode, 1);
-  EXPECT_STREQ(errors.back().label, "second-failure");
-  EXPECT_EQ(errors.back().errorCode, 255);
+  const TaskErrors ERRORS = pool.collectErrors();
+  ASSERT_EQ(ERRORS.count, 2U);
+  EXPECT_EQ(ERRORS.dropped, 0U);
+  EXPECT_STREQ(ERRORS.errors[0].label, "first-failure");
+  EXPECT_EQ(ERRORS.errors[0].errorCode, 1);
+  EXPECT_STREQ(ERRORS.errors[1].label, "second-failure");
+  EXPECT_EQ(ERRORS.errors[1].errorCode, 255);
 }
 
-/** @test hasErrors() follows the error queue: false on a new pool, true once a task has failed,
+/** @test A pool keeps the first TaskErrors::CAPACITY failures between two collections, in the
+ * order they failed, and counts the ones after them. A collection takes all of it: the next
+ * failure is the first of the next collection, with none counted as dropped. */
+TYPED_TEST(PoolContract, KeepsTheFirstFailuresAndCountsTheRest) {
+  constexpr std::size_t EXTRA = 5;
+  std::array<std::uint8_t, TaskErrors::CAPACITY + EXTRA> codes{};
+  for (std::size_t i = 0; i < codes.size(); ++i) {
+    codes[i] = static_cast<std::uint8_t>(i + 1);
+  }
+  std::uint8_t later = 200;
+  // One worker runs the tasks in order, so the counting task has run once every failure queued
+  // ahead of it is recorded.
+  std::atomic<std::uint32_t> reached{0};
+  TypeParam pool(1);
+  for (std::uint8_t& code : codes) {
+    ASSERT_EQ(pool.tryEnqueue("fail", {&failWithCode, &code}), PoolStatus::SUCCESS);
+  }
+  ASSERT_EQ(pool.tryEnqueue("reached", {&countRun, &reached}), PoolStatus::SUCCESS);
+  ASSERT_TRUE(settles([&]() { return reached.load() == 1; })) << "the tasks did not run";
+
+  const TaskErrors FIRST = pool.collectErrors();
+  ASSERT_EQ(FIRST.count, TaskErrors::CAPACITY);
+  EXPECT_EQ(FIRST.dropped, EXTRA);
+  for (std::size_t i = 0; i < FIRST.count; ++i) {
+    EXPECT_EQ(FIRST.errors[i].errorCode, codes[i]) << "entry " << i;
+    EXPECT_STREQ(FIRST.errors[i].label, "fail") << "entry " << i;
+  }
+
+  ASSERT_EQ(pool.tryEnqueue("later", {&failWithCode, &later}), PoolStatus::SUCCESS);
+  ASSERT_EQ(pool.tryEnqueue("reached", {&countRun, &reached}), PoolStatus::SUCCESS);
+  ASSERT_TRUE(settles([&]() { return reached.load() == 2; })) << "the later task did not run";
+
+  const TaskErrors SECOND = pool.collectErrors();
+  ASSERT_EQ(SECOND.count, 1U);
+  EXPECT_EQ(SECOND.dropped, 0U);
+  EXPECT_STREQ(SECOND.errors[0].label, "later");
+  EXPECT_EQ(SECOND.errors[0].errorCode, 200);
+}
+
+/** @test Recording a failure allocates nothing on the worker, however many fail, and neither
+ * does collecting them. The worker's own tasks start and stop the count of its allocations
+ * around forty failures; the collection is counted on this thread. Skipped where a sanitizer
+ * runtime owns the allocation functions. */
+TYPED_TEST(PoolContract, FailuresAndTheirCollectionAllocateNothing) {
+  using namespace apex::concurrency::test;
+  if (!threadStartFaultAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  struct WorkerCount {
+    std::size_t allocations{1};
+    std::atomic<bool> taken{false};
+
+    static std::uint8_t begin(void* /*ctx*/) noexcept {
+      countAllocations();
+      return 1;
+    }
+    static std::uint8_t end(void* ctx) noexcept {
+      auto* count = static_cast<WorkerCount*>(ctx);
+      count->allocations = disarmAllocationFailure();
+      count->taken.store(true, std::memory_order_release);
+      return 0;
+    }
+  };
+  constexpr std::size_t FAILURES = 40;
+  std::uint8_t code = 9;
+  WorkerCount worker;
+  TypeParam pool(1);
+  ASSERT_EQ(pool.tryEnqueue("begin", {&WorkerCount::begin, nullptr}), PoolStatus::SUCCESS);
+  for (std::size_t i = 0; i < FAILURES; ++i) {
+    ASSERT_EQ(pool.tryEnqueue("fail", {&failWithCode, &code}), PoolStatus::SUCCESS);
+  }
+  ASSERT_EQ(pool.tryEnqueue("end", {&WorkerCount::end, &worker}), PoolStatus::SUCCESS);
+  ASSERT_TRUE(settles([&]() { return worker.taken.load(std::memory_order_acquire); }))
+      << "the tasks did not run";
+
+  countAllocations();
+  const TaskErrors ERRORS = pool.collectErrors();
+  const std::size_t COLLECTING = disarmAllocationFailure();
+
+  EXPECT_EQ(worker.allocations, 0U) << "the worker allocated while it recorded failures";
+  EXPECT_EQ(COLLECTING, 0U) << "the collection allocated";
+  EXPECT_EQ(ERRORS.count + ERRORS.dropped, FAILURES + 1);
+}
+
+/** @test hasErrors() follows the record: false on a new pool, true once a task has failed,
  * false again after collectErrors() has taken the errors, which a second collection finds gone. */
 TYPED_TEST(PoolContract, HasErrorsFollowsFailuresAndCollection) {
   std::uint8_t code = 42;
@@ -411,9 +496,9 @@ TYPED_TEST(PoolContract, HasErrorsFollowsFailuresAndCollection) {
   pool.shutdown();
   EXPECT_TRUE(pool.hasErrors());
 
-  EXPECT_EQ(pool.collectErrors().size(), 1U);
+  EXPECT_EQ(pool.collectErrors().count, 1U);
   EXPECT_FALSE(pool.hasErrors());
-  EXPECT_TRUE(pool.collectErrors().empty());
+  EXPECT_EQ(pool.collectErrors().count, 0U);
 }
 
 /** @test A null delegate queued between two tasks is a no-op: both tasks run and no error is

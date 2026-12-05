@@ -225,6 +225,14 @@ struct TaskError {
   std::uint8_t errorCode; ///< The task's non-zero return code.
 };
 
+struct TaskErrors {
+  static constexpr std::size_t CAPACITY = 16;
+
+  std::array<TaskError, CAPACITY> errors{}; ///< The first `count` failures, in the order recorded.
+  std::size_t count{0};                     ///< Entries of `errors` that hold a failure.
+  std::size_t dropped{0};                   ///< Failures after those: counted, not kept.
+};
+
 class ThreadPool : public PoolBase {
 public:
   using TaskFn = DelegateU8;
@@ -242,7 +250,7 @@ public:
   [[nodiscard]] std::size_t workerConfigFailures() const noexcept;
   [[nodiscard]] bool threadsRunning() const noexcept;
   [[nodiscard]] bool hasErrors() const noexcept;
-  [[nodiscard]] std::queue<TaskError> collectErrors();
+  [[nodiscard]] TaskErrors collectErrors();
 };
 ```
 
@@ -255,7 +263,11 @@ with the status dropped: use it where a refused task needs no handling.
 A task's `label` is kept as a pointer, in the queue and in any `TaskError`
 it produces: it must outlive both, as a string literal does. A task that
 returns non-zero is recorded for `collectErrors()`, which hands over the
-records made so far and leaves the pool's list empty.
+record made so far and starts the pool's record again. The record is a
+fixed part of the pool: it keeps the first sixteen failures since the last
+collection with their label and code and counts the ones after them, so a
+failing task allocates nothing and a pool nobody collects from does not
+grow.
 
 #### Start-up
 
@@ -299,7 +311,7 @@ pool stops; they turn false and 0 once the workers are joined.
 | `threadsRunning()`       | Yes     | Two atomic loads per worker    |
 | `hasErrors()`            | Yes     | Atomic load                    |
 | `shutdown()`             | No      | Joins threads                  |
-| `collectErrors()`        | No      | Mutex lock                     |
+| `collectErrors()`        | No      | Error mutex, no allocation     |
 
 ---
 
@@ -405,7 +417,7 @@ calls in progress at once.
 | `threadsRunning()`       | Yes     | Two atomic loads per worker                                                                       |
 | `hasErrors()`            | Yes     | Atomic load                                                                                       |
 | `shutdown()`             | No      | Joins threads; a worker sleeps between looks at a cell a producer has not stored                  |
-| `collectErrors()`        | No      | Mutex lock                                                                                        |
+| `collectErrors()`        | No      | Error mutex, no allocation                                                                        |
 
 #### ThreadPool vs ThreadPoolLockFree
 
@@ -868,12 +880,12 @@ These headers hold what the pools and the queues have in common. They are
 installed with the library and included by the headers above; a user of a
 pool or a queue does not include them directly.
 
-| Header            | Holds                                                                                                                                                                                                                                                                         |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `PoolConfig` (the workers' `ThreadConfig`) and `PoolBase`: worker start-up and joining, the error queue, queries; `WorkerTally` (one worker's started and finished counts) and `anyTaskInFlight()` (the sweep over them behind `threadsRunning()`) |
-| `RingIndex.hpp`   | `nextPowerOfTwo()`, `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)                                                                                                                             |
-| `Deadline.hpp`    | `deadlineAfter()`: the steady-clock instant a timed wait ends at, saturating where the timeout does not fit the clock                                                                                                                                                         |
-| `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it                                                                                                                                                          |
+| Header            | Holds                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `TaskErrors`, `PoolConfig` (the workers' `ThreadConfig`) and `PoolBase`: worker start-up and joining, the record of failed tasks, queries; `WorkerTally` (one worker's started and finished counts) and `anyTaskInFlight()` (the sweep over them behind `threadsRunning()`) |
+| `RingIndex.hpp`   | `nextPowerOfTwo()`, `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)                                                                                                                                                      |
+| `Deadline.hpp`    | `deadlineAfter()`: the steady-clock instant a timed wait ends at, saturating where the timeout does not fit the clock                                                                                                                                                                                  |
+| `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it                                                                                                                                                                                   |
 
 `threadsRunning()` sums every worker's finished count and then every
 started count, and reports a task in flight when the sums differ. A task
@@ -1134,11 +1146,13 @@ void reportErrors() {
   pool.enqueueTask("sensor-read", DelegateU8{failWithSeven, nullptr});
   pool.shutdown(); // every task has run, so every failure is recorded
 
-  auto errors = pool.collectErrors();
-  while (!errors.empty()) {
-    const TaskError& ERR = errors.front();
+  const TaskErrors ERRORS = pool.collectErrors();
+  for (std::size_t i = 0; i < ERRORS.count; ++i) {
+    const TaskError& ERR = ERRORS.errors[i];
     fmt::print("Task '{}' failed with code {}\n", ERR.label, ERR.errorCode);
-    errors.pop();
+  }
+  if (ERRORS.dropped != 0) {
+    fmt::print("{} more tasks failed\n", ERRORS.dropped);
   }
 }
 ```
@@ -1215,8 +1229,8 @@ share. A caller pays it once per look, not per task.
 | `RingBuffer<T>`      | 48 bytes, 16-byte aligned, and one `T` per slot                                                     |
 | `SPSCQueue<T>`       | Three cache lines (192 bytes) and one `T` per slot                                                  |
 | `LockFreeQueue<T>`   | Three cache lines and one 64-byte cell per slot (for `T` up to 56 bytes aligned to 8 or less)       |
-| `ThreadPool`         | 448 bytes, 72 bytes and a thread stack per worker, and its `std::queue` as it grows                 |
-| `ThreadPoolLockFree` | 512 bytes, 72 bytes and a thread stack per worker, and 64 bytes per slot of its ring                |
+| `ThreadPool`         | 640 bytes, 72 bytes and a thread stack per worker, and its `std::queue` as it grows                 |
+| `ThreadPoolLockFree` | 704 bytes, 72 bytes and a thread stack per worker, and 64 bytes per slot of its ring                |
 | `SpinLock`           | 1 byte                                                                                              |
 | `Semaphore`          | 8 bytes                                                                                             |
 | `Latch`, `Barrier`   | 96 and 112 bytes on x86-64, 104 and 120 on aarch64 (a mutex, a condition variable and their counts) |
@@ -1290,7 +1304,7 @@ running CPU.
 - **ThreadPool construction/destruction/shutdown** - Thread creation/joining
 - **ThreadPool::enqueueTask/tryEnqueue** - Mutex lock, std::queue allocation
 - **ThreadPoolLockFree construction/destruction/shutdown** - Thread creation and joining, queue allocation
-- **ThreadPool / ThreadPoolLockFree::collectErrors** - Mutex lock
+- **ThreadPool / ThreadPoolLockFree::collectErrors** - Error mutex (a worker holds it while it records a failure); no allocation
 - **RingBuffer/LockFreeQueue/SPSCQueue construction/destruction** - Buffer allocation
 - **Semaphore::acquire/tryAcquireFor** - May block
 - **Latch::countDown/wait/waitFor/arriveAndWait** - Mutex lock; the waits block, and the last count-down wakes the waiters
@@ -1343,7 +1357,7 @@ docker compose run --rm -T dev-cuda ./build/hosted-x86_64-release/bin/ptests/Con
 
 | Module               | Test File                      | Tests | Coverage                                            |
 | -------------------- | ------------------------------ | ----- | --------------------------------------------------- |
-| Both pools           | `PoolContract_uTest.cpp`       | 40    | Lifecycle, task execution, errors, worker identity  |
+| Both pools           | `PoolContract_uTest.cpp`       | 44    | Lifecycle, task execution, errors, worker identity  |
 | PoolBase             | `PoolBase_uTest.cpp`           | 4     | In-flight sweep, one tally per worker, error record |
 | ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | 11    | Capacity, producers, close, wake and shutdown       |
 | ThreadConfig         | `ThreadConfig_uTest.cpp`       | 5     | Affinity, name, refused settings, timer slack       |
@@ -1360,7 +1374,7 @@ docker compose run --rm -T dev-cuda ./build/hosted-x86_64-release/bin/ptests/Con
 | DelegateU8, Delegate | `Delegate_uTest.cpp`           | 6     | Construction, invocation, null and void forms       |
 | AlignCl              | `Cache_uTest.cpp`              | 1     | Alignment verification                              |
 
-The 186 cases include each `PoolContract` case once per pool. Seven of them
+The 190 cases include each `PoolContract` case once per pool. Nine of them
 interpose `pthread_create` or the allocation functions, which a sanitizer
 runtime owns, and are skipped under the sanitizer presets.
 
