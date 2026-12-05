@@ -5,6 +5,7 @@
 
 #include "src/sim/electronics/algorithms/spice/ngspice/inc/NgspiceWrapper.hpp"
 
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -76,6 +77,15 @@ static int ngspiceSendInitData(pvecinfoall /*data*/, int /*id*/, void* /*userDat
 
 static int ngspiceBGThreadRunning(NG_BOOL /*running*/, int /*id*/, void* /*userData*/) { return 0; }
 
+/// Initialize libngspice the first time a wrapper is made. It is one simulator for the
+/// process, and initializing it again leaves what the time before allocated unfreed.
+static void initializeOnce() noexcept {
+  static const int initialized =
+      ngSpice_Init(ngspiceSendChar, ngspiceSendStat, ngspiceControlledExit, ngspiceSendData,
+                   ngspiceSendInitData, ngspiceBGThreadRunning, nullptr);
+  (void)initialized;
+}
+
 /* ----------------------------- ngspice Result Extraction ----------------------------- */
 
 static void extractNodeVoltages(std::unordered_map<std::string, double>& nodeVoltages) {
@@ -116,8 +126,7 @@ NgspiceWrapper::NgspiceWrapper() noexcept {
   initialized_ = false;
 
 #if APEX_HAS_LIBNGSPICE
-  ngSpice_Init(ngspiceSendChar, ngspiceSendStat, ngspiceControlledExit, ngspiceSendData,
-               ngspiceSendInitData, ngspiceBGThreadRunning, nullptr);
+  initializeOnce();
 #endif
 }
 
@@ -209,10 +218,10 @@ NgspiceStatus NgspiceWrapper::runTransient(double tstop, double tstep) noexcept 
 
 #if APEX_HAS_LIBNGSPICE
   // Build tran command: "tran <tstep> <tstop>"
-  char cmd[128];
-  std::snprintf(cmd, sizeof(cmd), "tran %e %e", tstep, tstop);
+  std::array<char, 128> cmd{};
+  std::snprintf(cmd.data(), cmd.size(), "tran %e %e", tstep, tstop);
 
-  int result = ngSpice_Command(cmd);
+  int result = ngSpice_Command(cmd.data());
   if (result != 0) {
     return NgspiceStatus::ERROR_SIMULATION_FAILED;
   }

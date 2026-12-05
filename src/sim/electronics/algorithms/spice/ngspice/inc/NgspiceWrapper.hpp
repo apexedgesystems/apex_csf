@@ -40,7 +40,8 @@ struct NgspiceWrapper {
   /* ----------------------------- Construction ----------------------------- */
 
   /**
-   * Initialize ngspice library and register callbacks.
+   * Initialize libngspice and register callbacks, the first time a wrapper is
+   * made in the process; later wrappers find it initialized.
    *
    * @note NOT RT-safe.
    */
