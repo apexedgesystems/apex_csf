@@ -117,17 +117,24 @@ changes, and every one is marked in the changelog.
 `Unreleased` section at the top, releases newest first with ISO 8601
 dates, and entries grouped under `Added`, `Changed`, `Deprecated`,
 `Removed`, `Fixed` and `Security`. That standard does not say how an entry
-is written, so the project adds these rules:
+is written, so the project adds these rules. Their aim is a changelog that
+is comprehensive and concise: every change a user would notice is there,
+in one sentence.
 
-1. **What earns an entry.** A change that someone building on, building,
-   or deploying Apex CSF would notice. Refactors, test-only changes and CI
-   housekeeping with no visible effect need none.
+1. **What earns an entry.** Every change that someone building on,
+   building, or deploying Apex CSF would notice. Refactors, test-only
+   changes and CI housekeeping with no visible effect need none. A
+   correction to something added since the last release has no entry of
+   its own: add its pull request to the entry for the feature.
 2. **One sentence.** State the result for the reader, leading with the
-   API, component or tool affected. Add a second sentence only for
-   something the reader must do or a compatibility limit they need to
-   know.
+   API, component or tool affected, under the name the tree has now. Add
+   a second sentence only for something the reader must do or a
+   compatibility limit they need to know.
 3. **The pull request.** End with the pull request in parentheses, as a
-   link. An entry that covers several pull requests lists each.
+   link. An entry that covers several pull requests lists each. Automated
+   dependency updates share one entry per release that links to their
+   list; an update that clears a published advisory has its own entry
+   under `Security`.
 4. **Breaking changes.** Begin the entry with `**Breaking:**`, say what to
    do about it, and place it at the top of its section.
 5. **Where it goes.** At the top of its section, below any breaking
