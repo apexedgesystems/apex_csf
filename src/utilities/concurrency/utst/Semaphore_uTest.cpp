@@ -70,17 +70,20 @@ TEST_F(SemaphoreTest, AcquireReleaseBalance) {
 
 /* ----------------------------- Timeout Tests ----------------------------- */
 
-/** @test tryAcquireFor succeeds immediately when count > 0 */
-TEST_F(SemaphoreTest, TryAcquireForSucceedsImmediately) {
-  Semaphore sem(1);
-
-  const auto START = std::chrono::steady_clock::now();
-  const bool RESULT = sem.tryAcquireFor(std::chrono::seconds(10));
-  const auto ELAPSED = std::chrono::steady_clock::now() - START;
-
-  EXPECT_TRUE(RESULT);
-  EXPECT_LT(ELAPSED, std::chrono::milliseconds(100));
-  EXPECT_EQ(sem.count(), 0U);
+/** @test tryAcquireFor() with a permit there takes it and returns true without waiting out its
+ * timeout: the timeout is a minute and the case's bound is seconds. */
+TEST_F(SemaphoreTest, TryAcquireForTakesAPermitThatIsThere) {
+  struct Ready : CrewState {
+    Semaphore sem{1};
+    std::atomic<bool> result{false};
+  };
+  Crew<Ready> crew;
+  crew.start([](Ready& state) {
+    state.result.store(state.sem.tryAcquireFor(std::chrono::minutes(1)), std::memory_order_release);
+  });
+  ASSERT_TRUE(crew.finish()) << "tryAcquireFor() waited with a permit available";
+  EXPECT_TRUE(crew->result.load());
+  EXPECT_EQ(crew->sem.count(), 0U);
 }
 
 /** @test tryAcquireFor times out when count == 0 */
@@ -121,23 +124,31 @@ TEST_F(SemaphoreTest, TryAcquireForWithATimeoutBeyondTheClockWaitsForThePermit) 
   EXPECT_EQ(crew->acquired.load(), 3);
 }
 
-/** @test tryAcquireFor succeeds when released during wait */
-TEST_F(SemaphoreTest, TryAcquireForSucceedsOnRelease) {
-  Semaphore sem(0);
-
-  std::thread releaser([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    sem.release();
+/** @test tryAcquireFor() blocks while there is no permit and returns true as soon as one is
+ * released, long before its timeout: the timeout is a minute and the case's bound is seconds,
+ * so an acquire that only looks again at its deadline fails the case. */
+TEST_F(SemaphoreTest, TryAcquireForReturnsTrueWhenReleasedBeforeItsTimeout) {
+  struct Waiting : CrewState {
+    Semaphore sem{0};
+    std::atomic<bool> waiting{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> result{false};
+  };
+  Crew<Waiting> crew;
+  crew.start([](Waiting& state) {
+    state.waiting.store(true, std::memory_order_release);
+    state.result.store(state.sem.tryAcquireFor(std::chrono::minutes(1)), std::memory_order_release);
+    state.done.store(true, std::memory_order_release);
   });
 
-  const auto START = std::chrono::steady_clock::now();
-  const bool RESULT = sem.tryAcquireFor(std::chrono::seconds(1));
-  const auto ELAPSED = std::chrono::steady_clock::now() - START;
+  ASSERT_TRUE(settles([&]() { return crew->waiting.load(); }));
+  EXPECT_FALSE(apex::concurrency::test::escapesWithin([&]() { return crew->done.load(); }))
+      << "tryAcquireFor() returned with no permit";
 
-  releaser.join();
-
-  EXPECT_TRUE(RESULT);
-  EXPECT_LT(ELAPSED, std::chrono::milliseconds(500));
+  crew->sem.release();
+  ASSERT_TRUE(crew.finish()) << "tryAcquireFor() did not return when a permit was released";
+  EXPECT_TRUE(crew->result.load());
+  EXPECT_EQ(crew->sem.count(), 0U);
 }
 
 /* ----------------------------- Blocking Tests ----------------------------- */
