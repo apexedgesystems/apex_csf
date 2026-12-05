@@ -13,7 +13,6 @@ set(UNIT_TEST_SOURCES
     RungeKutta4_uTest.cpp
     BackwardEuler_uTest.cpp
     TrapezoidalRule_uTest.cpp
-    BDF2_uTest.cpp
     AdamsBashforth_uTest.cpp
     AdamsMoulton_uTest.cpp
     SDIRK2_uTest.cpp
@@ -25,6 +24,7 @@ set(UNIT_TEST_SOURCES
     BDF_uTest.cpp
     Rosenbrock_uTest.cpp
     RungeKuttaNystrom_uTest.cpp
+    StepSize_uTest.cpp
 )
 
 # ------------------------------------------------------------------------------

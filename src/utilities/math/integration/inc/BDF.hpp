@@ -2,17 +2,20 @@
 #define APEX_MATH_INTEGRATION_BDF_HPP
 /**
  * @file BDF.hpp
- * @brief Backward Differentiation Formulas (BDF1-BDF6) for stiff systems.
+ * @brief Backward differentiation formulas of order 1 and 2 for stiff systems.
  *
- * Multi-step implicit methods with increasing order and stability.
- * Industry standard for stiff ODEs in chemical, thermal, and control systems.
+ * Implicit multistep methods: the formula of order q is the one of its shape
+ * that is exact for polynomials of degree q. Both are A-stable and damp a
+ * stiff component completely as the step grows.
  *
- * Stability: BDF1-2 are A-stable, BDF3-6 are stiffly stable.
+ * The integrator takes one first-order step (backward Euler), which needs
+ * no history, and the two-step formula from then on: second order overall.
  * @note RT-safe with RT-safe callbacks.
  */
 
 #include "src/utilities/math/integration/inc/Integration.hpp"
 #include "src/utilities/math/integration/inc/IntegrationOptions.hpp"
+#include "src/utilities/math/integration/inc/StepSize.hpp"
 
 #include <array>
 #include <cstddef>
@@ -26,24 +29,39 @@ namespace integration {
 /* ---------------------------------- BDF ----------------------------------- */
 
 /**
- * @brief Variable-order BDF integrator (order 1-6).
+ * @brief BDF integrator of order 1 or 2.
  *
- * Uses backward difference formulas with Newton iteration for implicit solve.
- * Stores history of past states for multi-step methods.
- *
- * BDF formulas:
+ * Backward differentiation formulas with a Newton iteration for the implicit
+ * solve:
  *   BDF1: y_{n+1} - y_n = dt * f(y_{n+1})
  *   BDF2: 3/2*y_{n+1} - 2*y_n + 1/2*y_{n-1} = dt * f(y_{n+1})
- *   BDF3-6: Higher-order analogs
+ *
+ * With MaxOrder 2 the first step is BDF1 and every later step BDF2. With
+ * MaxOrder 1 every step is BDF1.
+ *
+ * The formula of order k has the Newton matrix alpha_k*I - dt*df/dx, where
+ * alpha_k is the coefficient of y_{n+1} (1, then 3/2). That matrix is what
+ * opts.computeJacobian must return, for the order the step about to be
+ * taken uses: read alpha_k from leadingCoefficient() before each step. The
+ * order changes after the first step, so a matrix built once is wrong for
+ * the steps after it.
+ *
+ * The step size must be the same on every step. y_n is the state passed to
+ * step(). After a jump in the state or a change of step size, call reset()
+ * or initialize() so the next step is a first-order step again.
  *
  * @tparam State State type.
- * @tparam MaxOrder Maximum order (1-6, default 6).
+ * @tparam MaxOrder Maximum order (1 or 2, default 2).
  * @tparam Options Options type (ImplicitOptions or ImplicitOptionsRT).
  *
  * Example:
  * @code
- *   BDF<double, 4> integrator;  // Up to BDF4
- *   // ... configure options with Jacobian, linear solver, convergence test
+ *   BDF<double> integrator;
+ *   ImplicitOptions<double> opts;
+ *   opts.computeJacobian = [&](const double& x, double t) {
+ *     return integrator.leadingCoefficient() - dt * dfdx(x, t);
+ *   };
+ *   // ... linear solver, convergence test
  *   integrator.initialize(f, y0, t0);
  *
  *   for (int i = 0; i < 100; ++i) {
@@ -53,9 +71,9 @@ namespace integration {
  *
  * @note RT-safe with RT-safe callbacks.
  */
-template <typename State, std::size_t MaxOrder = 6, typename Options = ImplicitOptions<State>>
+template <typename State, std::size_t MaxOrder = 2, typename Options = ImplicitOptions<State>>
 class BDF {
-  static_assert(MaxOrder >= 1 && MaxOrder <= 6, "BDF order must be 1-6");
+  static_assert(MaxOrder >= 1 && MaxOrder <= 2, "BDF order must be 1 or 2");
 
 public:
   using Func = std::function<State(const State&, double)>;
@@ -67,8 +85,16 @@ public:
     std::size_t steps{0};
   };
 
-  /** @brief Current order being used. */
+  /** @brief Order of the formula the next step uses. */
   std::size_t currentOrder() const noexcept { return order_; }
+
+  /**
+   * @brief Coefficient alpha_k of y_{n+1} in the formula the next step uses.
+   *
+   * The Newton matrix of that step is leadingCoefficient()*I - dt*df/dx.
+   * @note RT-safe: O(1).
+   */
+  double leadingCoefficient() const noexcept { return ALPHA[order_]; }
 
   /**
    * @brief Initialize the integrator.
@@ -96,7 +122,7 @@ public:
    * @return Status code.
    */
   uint8_t step(State& state, double dt, const Options& opts) noexcept {
-    if (dt <= 0.0) {
+    if (!isValidStep(dt)) {
       return static_cast<uint8_t>(Status::ERROR_INVALID_STEP);
     }
 
@@ -155,17 +181,12 @@ public:
 private:
   // BDF coefficients for each order
   // alpha[k] * y_{n+1} + sum(beta[k][i] * y_{n-i}) = dt * f(y_{n+1})
-  static constexpr std::array<double, 7> ALPHA = {
-      0.0, 1.0, 3.0 / 2.0, 11.0 / 6.0, 25.0 / 12.0, 137.0 / 60.0, 147.0 / 60.0};
+  static constexpr std::array<double, 3> ALPHA = {0.0, 1.0, 3.0 / 2.0};
 
-  static constexpr std::array<std::array<double, 6>, 7> BETA = {{
-      {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}},                 // unused
-      {{1.0, 0.0, 0.0, 0.0, 0.0, 0.0}},                 // BDF1
-      {{2.0, -0.5, 0.0, 0.0, 0.0, 0.0}},                // BDF2
-      {{3.0, -1.5, 1.0 / 3.0, 0.0, 0.0, 0.0}},          // BDF3
-      {{4.0, -3.0, 4.0 / 3.0, -0.25, 0.0, 0.0}},        // BDF4
-      {{5.0, -5.0, 10.0 / 3.0, -1.25, 0.2, 0.0}},       // BDF5
-      {{6.0, -7.5, 20.0 / 3.0, -3.75, 1.2, -1.0 / 6.0}} // BDF6
+  static constexpr std::array<std::array<double, 2>, 3> BETA = {{
+      {{0.0, 0.0}}, // unused
+      {{1.0, 0.0}}, // BDF1
+      {{2.0, -0.5}} // BDF2
   }};
 
   // Compute RHS = sum(beta_i * x_{n-i})
@@ -195,24 +216,6 @@ private:
   std::size_t historyCount_{0};
   std::array<State, MaxOrder> history_{};
 };
-
-/* ------------------------------ Type Aliases ------------------------------ */
-
-/** @brief BDF with maximum order 3 (most commonly used for moderate stiffness). */
-template <typename State, typename Options = ImplicitOptions<State>>
-using BDF3 = BDF<State, 3, Options>;
-
-/** @brief BDF with maximum order 4. */
-template <typename State, typename Options = ImplicitOptions<State>>
-using BDF4 = BDF<State, 4, Options>;
-
-/** @brief BDF with maximum order 5. */
-template <typename State, typename Options = ImplicitOptions<State>>
-using BDF5 = BDF<State, 5, Options>;
-
-/** @brief BDF with maximum order 6 (maximum stability). */
-template <typename State, typename Options = ImplicitOptions<State>>
-using BDF6 = BDF<State, 6, Options>;
 
 } // namespace integration
 } // namespace math

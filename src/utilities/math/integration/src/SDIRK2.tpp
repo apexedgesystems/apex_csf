@@ -38,6 +38,7 @@ uint8_t SDIRK2<State, Options>::stepImpl(State& state, double t, double dt,
 
   // Stage 1: solve Y1 = state + dt * a11 * f(Y1, t + c1*dt)
   State Y1 = state;
+  bool solved = false;
   for (std::size_t iter = 0; iter < opts.maxIterations; ++iter) {
     State f1 = f_(Y1, t + c1 * dt);
     ++this->stats_.functionEvals;
@@ -52,12 +53,17 @@ uint8_t SDIRK2<State, Options>::stepImpl(State& state, double t, double dt,
 
     Y1 += delta1;
     if (opts.converged(delta1, R1)) {
+      solved = true;
       break;
     }
+  }
+  if (!solved) {
+    return static_cast<uint8_t>(Status::ERROR_CONVERGENCE);
   }
 
   // Stage 2: solve Y2 = state + dt*(a21*f1 + a22*f(Y2, t+dt))
   State Y2 = state;
+  solved = false;
   for (std::size_t iter = 0; iter < opts.maxIterations; ++iter) {
     State f1 = f_(Y1, t + c1 * dt);
     State f2 = f_(Y2, t + c2 * dt);
@@ -73,8 +79,12 @@ uint8_t SDIRK2<State, Options>::stepImpl(State& state, double t, double dt,
 
     Y2 += delta2;
     if (opts.converged(delta2, R2)) {
+      solved = true;
       break;
     }
+  }
+  if (!solved) {
+    return static_cast<uint8_t>(Status::ERROR_CONVERGENCE);
   }
 
   // Combine stages: x_{n+1} = state + dt*(b1*f1 + b2*f2)
