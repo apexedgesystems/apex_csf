@@ -977,6 +977,50 @@ TEST_F(ReloadLibraryTest, RenamedReplacementIsReportedWithItsOwnLog) {
 }
 
 /**
+ * @test A second replacement is the library the bank holds when its reload
+ *       is sent: after one swap, a library with another component name
+ *       banked under the same file name is the one loaded, initialized
+ *       and run, while the plugin it replaces is still loaded.
+ */
+TEST_F(ReloadRouteTest, ASecondReplacementIsTheLibraryTheBankHoldsThen) {
+  constexpr std::size_t FIRST_PLUGIN_NO = 2;
+  constexpr std::size_t SECOND_PLUGIN_NO = 3;
+  std::uint8_t status = 0xFF;
+
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_Reload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t FIRST = sendReload();
+  ASSERT_NE(FIRST, 0u);
+  ASSERT_TRUE(ground_.reply(FIRST, POLL_LIMIT, status)) << "no reply to the first reload";
+  ASSERT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+  ASSERT_TRUE(waitFor([&]() { return probe_.finished[FIRST_PLUGIN_NO].load() > 0U; }));
+
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_RenamedReload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t SECOND = sendReload();
+  ASSERT_NE(SECOND, 0u);
+  ASSERT_TRUE(ground_.reply(SECOND, POLL_LIMIT, status)) << "no reply to the second reload";
+  ASSERT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+
+  // The renamed build selects a log file of its own; the first replacement's does not.
+  const auto NEW_LOG_FILE = modelLog(RenamedReloadTarget::COMPONENT_NAME);
+  const std::string SWAP_LOG = slurp(swapLog());
+  EXPECT_NE(SWAP_LOG.find("RELOAD_LIBRARY_LOG_ATTACHED: uid=0x00FB00 log=" + NEW_LOG_FILE.string()),
+            std::string::npos)
+      << "the second reload did not load the library banked for it:\n"
+      << SWAP_LOG;
+  EXPECT_TRUE(waitForLine(NEW_LOG_FILE, ReloadTarget::startupLine(LOADED)))
+      << "the second replacement wrote no start-up line to " << NEW_LOG_FILE;
+
+  // It runs, and the plugin it replaced is destroyed.
+  EXPECT_TRUE(waitFor([&]() { return probe_.finished[SECOND_PLUGIN_NO].load() > 1U; }))
+      << "the second replacement's task is not dispatched";
+  EXPECT_TRUE(waitFor([&]() { return probe_.destroyed[FIRST_PLUGIN_NO].load(); }))
+      << "the replaced plugin was never destroyed";
+  EXPECT_EQ(inspectedInstance(), SECOND_PLUGIN_NO);
+}
+
+/**
  * @test A reload sent over the command route while a run of the old
  *       instance's task is in flight waits for that run: nothing is
  *       swapped and nothing destroyed until it returns, then the

@@ -4,7 +4,7 @@
 # Tests Status enum, SystemComponentBase lifecycle (init/reset/idempotent)
 # and component log, the schedulable base's task tables across reset, the
 # hardware model's transport link, the registry's instance limit,
-# PluginLoader's refusals and error text,
+# PluginLoader's refusals, error text and repeated loads from one path,
 # ParamBank<T> A/B parameter staging (load/apply/rollback),
 # PackedTprm archive extraction and entry lookup, data primitives
 # (DataCategory, ModelData, DataTarget), and byte-level conformance against
@@ -44,6 +44,17 @@ foreach (_plugin NoCreate NoDestroy OtherAbi)
   )
 endforeach ()
 
+# Two complete plugins from one source; each names its component after itself.
+foreach (_name NamedFirst NamedSecond)
+  apex_add_test_plugin(
+    TARGET SystemComponentTestPlugin_${_name} SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/PluginNamed.cpp"
+  )
+  target_compile_definitions(
+    SystemComponentTestPlugin_${_name} PRIVATE APEX_TEST_PLUGIN_COMPONENT_NAME="${_name}"
+  )
+endforeach ()
+
 # ------------------------------------------------------------------------------
 # Test Target
 # ------------------------------------------------------------------------------
@@ -67,6 +78,8 @@ apex_add_gtest(
   SystemComponentTestPlugin_NoCreate
   SystemComponentTestPlugin_NoDestroy
   SystemComponentTestPlugin_OtherAbi
+  SystemComponentTestPlugin_NamedFirst
+  SystemComponentTestPlugin_NamedSecond
   LABELS
   system
   system_component

@@ -197,6 +197,12 @@ published and unlocked; the old one stays locked.
   `getAllData()`, `getDataForComponent()`) gives the old instance and
   its blocks. Data consumers resolve per use: a block pointer kept
   across the publication names the replaced instance.
+- **Which library.** Each reload loads the file that is in the inactive
+  bank when the command runs. The file name stays the same from one
+  reload of a component to the next, and the plugin a reload replaces is
+  still loaded while the next one is prepared; the loader opens each
+  file under a spelling of its path that no earlier load used, so a
+  second reload runs the library uploaded for it.
 - **Compatibility.** The replacement must provide every registered data
   block (same category, name and size) and every scheduled task,
   sequenced in a group at the same phase, with the tasks of one sequence

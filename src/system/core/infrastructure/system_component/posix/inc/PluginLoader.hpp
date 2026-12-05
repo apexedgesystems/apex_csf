@@ -42,8 +42,16 @@ public:
 
   /**
    * @brief Load a component plugin from a shared library.
-   * @param soPath Path to the .so file.
+   * @param soPath Path to the .so file; a file name alone is the file of
+   *               that name in the working directory.
    * @return 0 on success, nonzero error code on failure.
+   *
+   * The library loaded is the file at soPath when the call is made, also
+   * when a library opened earlier from the same path is still loaded: the
+   * file is opened under a spelling of the path that no other load of the
+   * process has used (separators repeated between directory and file name),
+   * and that spelling is what the linker's messages and a debugger show.
+   * Two paths to one unchanged file still share one mapped library.
    *
    * Error codes:
    *   17 — dlopen failed

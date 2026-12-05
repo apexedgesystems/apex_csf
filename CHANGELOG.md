@@ -272,6 +272,10 @@ any such change is called out explicitly in its entry.
 - `make release APP=ApexHilDemo` builds its STM32 firmware for the board
   its manifest names, in that board's own build directory.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- A second `RELOAD_LIBRARY` of a component in one process runs the library
+  uploaded for it; it reported success and kept running the first
+  replacement's code.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - Concurrency primitives: pool start-up, shutdown and signal handling,
   Barrier and Latch semantics, LockFreeQueue cell alignment and
   SpinLock::isLocked; the UBSan-only check joins the nightly. Breaking:

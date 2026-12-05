@@ -8,10 +8,45 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
+#include <cstdint>
+#include <string>
 #include <utility>
 
 namespace system_core {
 namespace system_component {
+
+/* ----------------------------- File Helpers ----------------------------- */
+
+namespace {
+
+/// Loads begun in this process; each load takes the next number.
+std::atomic<std::uint64_t> loadCount{0};
+
+/**
+ * @brief Spell SO_PATH for the dynamic linker in a way no other load of
+ *        this process has: the directory, a run of separators that writes
+ *        NUMBER in binary, and the file name.
+ *
+ * The linker knows a loaded library by the text it was opened under and
+ * answers a second request for the same text with the library it already
+ * has, whatever the file holds by then. "/" and "/./" between a directory
+ * and a file name both leave the path naming the same file, so one stands
+ * for a zero bit and the other for a one bit, lowest bit first, and a
+ * closing "/" follows. Load 0 is the plain path; the text grows by at
+ * most three characters for each doubling of NUMBER.
+ */
+std::string spellingForLoad(const std::filesystem::path& soPath, std::uint64_t number) {
+  std::string text = soPath.has_parent_path() ? soPath.parent_path().string() : std::string(".");
+  for (; number != 0U; number >>= 1U) {
+    text += ((number & 1U) != 0U) ? "/./" : "/";
+  }
+  text += '/';
+  text += soPath.filename().string();
+  return text;
+}
+
+} // namespace
 
 /* ----------------------------- PluginLoader Methods ----------------------------- */
 
@@ -54,8 +89,12 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // Unload any existing plugin first.
   unload();
 
-  // dlopen with RTLD_NOW to resolve all symbols immediately.
-  handle_ = ::dlopen(soPath.c_str(), RTLD_NOW);
+  // Open the file under a spelling of its own, so that the library mapped
+  // is the file now at the path and not one opened from that path before.
+  // RTLD_NOW resolves all symbols immediately.
+  const std::string SPELLING =
+      spellingForLoad(soPath, loadCount.fetch_add(1, std::memory_order_relaxed));
+  handle_ = ::dlopen(SPELLING.c_str(), RTLD_NOW);
   if (handle_ == nullptr) {
     setError(::dlerror());
     return 17; // DLOPEN_FAILED

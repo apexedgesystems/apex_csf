@@ -423,8 +423,9 @@ protected:
 - All tests are platform-agnostic (no hardware dependencies)
 - Tests verify lifecycle transitions, status codes, A/B staging, rollback
 - Tests verify the component log, the registry's instance limit, the task
-  tables across reset, the transport link and the plugin loader's refusals;
-  the loader tests open two small libraries built beside them
+  tables across reset, the transport link, the plugin loader's refusals
+  and its loads that follow one another from one path; the loader tests
+  open small libraries built beside them
 - Tests verify IComponent interface contract across implementations
 - Tests verify PackedTprm archive extraction and entry lookup
 - Tests verify McuComponentBase lifecycle and registration
