@@ -323,16 +323,18 @@ protected:
 
   /**
    * @brief Hand one entry to its pool.
-   * @param seqWait For a sequenced entry, the counter value its dispatch
-   *        waits for; unused otherwise.
-   * @tparam kSequenced Whether the entry is sequenced. An unsequenced
-   *         dispatch stores no wait.
-   * @return Whether the pool accepted the dispatch. A refusal is counted
-   *         and logged here and leaves the entry idle.
+   * @tparam kSequenced Whether the entry is sequenced. A sequenced
+   *         dispatch stores its wait, one more than its group's accepted
+   *         entries of earlier phases, before the pool can run it; an
+   *         unsequenced dispatch stores none.
+   * @return For a sequenced entry, whether the pool accepted the
+   *         dispatch; nothing for an unsequenced one, whose caller has no
+   *         use for it. A refusal is counted and logged here and leaves
+   *         the entry idle.
    */
   template <bool kSequenced>
-  bool enqueueTask(TaskEntry* entry, std::uint16_t tick, std::uint64_t dispatchNs,
-                   int seqWait = 0) noexcept;
+  std::conditional_t<kSequenced, bool, void> enqueueTask(TaskEntry* entry, std::uint16_t tick,
+                                                         std::uint64_t dispatchNs) noexcept;
 
   static std::uint8_t taskTrampoline(void* raw) noexcept;
 

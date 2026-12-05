@@ -482,7 +482,7 @@ void SchedulerMultiThread::dispatchSlot(const std::vector<std::size_t>& entryInd
         continue;
       }
     }
-    static_cast<void>(enqueueTask<false>(&entry, tick, dispatchNs));
+    enqueueTask<false>(&entry, tick, dispatchNs);
   }
   if constexpr (kSequenced) {
     if (!heldBack_.empty()) {
@@ -514,13 +514,14 @@ void SchedulerMultiThread::handOverSequenced(TaskEntry& entry, std::uint16_t tic
   // phases are not on this tick, were skipped, or were refused by their
   // pool waits for none of them. Entries of one group come here in
   // ascending phase order, so when a phase begins every entry accepted
-  // so far is ahead of it.
+  // so far is ahead of it. The hand-over reads AHEAD from the group's
+  // state, which is why it is settled before the call.
   SeqGroupState& group = seqGroups_[entry.seqGroup];
   if (entry.seqPhase > group.phase) {
     group.aheadOfPhase = group.together;
     group.phase = entry.seqPhase;
   }
-  if (enqueueTask<true>(&entry, tick, dispatchNs, static_cast<int>(group.aheadOfPhase) + 1)) {
+  if (enqueueTask<true>(&entry, tick, dispatchNs)) {
     ++group.together;
   }
 }
@@ -675,9 +676,12 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
 }
 
 template <bool kSequenced>
-bool SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
-                                       std::uint64_t dispatchNs,
-                                       [[maybe_unused]] int seqWait) noexcept {
+std::conditional_t<kSequenced, bool, void>
+SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
+                                  std::uint64_t dispatchNs) noexcept {
+  // Only the sequenced hand-over counts the entries its pool took, so only
+  // that instantiation returns a result.
+  using Taken = std::conditional_t<kSequenced, bool, void>;
   // First drop and every interval-th after: surfaces sustained exhaustion
   // without logging at tick rate from the dispatch path. Power of two so the
   // modulo compiles to a mask; the totalDispatchDrops_ counter stays exact.
@@ -706,7 +710,7 @@ bool SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
                             "(total drops: {})",
                             task->getLabel(), tick, totalDispatchDrops_));
     }
-    return false;
+    return static_cast<Taken>(false);
   }
 
   // Mark task as dispatched (for deadline tracking)
@@ -716,7 +720,7 @@ bool SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
   ctx->poolId = poolId;
   ctx->entry = entry; // Store entry for sequencing in trampoline
   if constexpr (kSequenced) {
-    ctx->seqWait = seqWait;
+    ctx->seqWait = static_cast<int>(seqGroups_[entry->seqGroup].aheadOfPhase) + 1;
   }
   const auto STATUS = pools_[poolId]->tryEnqueue(task->getLabel().data(), {&taskTrampoline, ctx});
   if (STATUS != apex::concurrency::PoolStatus::SUCCESS) {
@@ -736,9 +740,9 @@ bool SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
                             "(status {}, total drops: {})",
                             task->getLabel(), tick, static_cast<int>(STATUS), totalDispatchDrops_));
     }
-    return false;
+    return static_cast<Taken>(false);
   }
-  return true;
+  return static_cast<Taken>(true);
 }
 
 } // namespace scheduler
