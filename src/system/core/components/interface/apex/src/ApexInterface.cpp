@@ -603,7 +603,10 @@ void ApexInterface::drainTelemetryOutboxes() noexcept {
       if (ST == aproto::Status::SUCCESS && bytesWritten > 0) {
         enqueueTxMessage(SERVER_ID,
                          apex::compat::rospan<std::uint8_t>{responseBuf_.data(), bytesWritten});
-        stats_.telemetryFrames.fetch_add(1U, std::memory_order_relaxed);
+        // One thread drains the outboxes, so this counter has one writer: a load and a store,
+        // where an atomic add would be a read-modify-write that no reader needs.
+        stats_.telemetryFrames.store(stats_.telemetryFrames.load(std::memory_order_relaxed) + 1U,
+                                     std::memory_order_relaxed);
       }
 
       // Release buffer back to pool.
