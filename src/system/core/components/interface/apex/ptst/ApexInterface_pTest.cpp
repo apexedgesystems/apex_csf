@@ -59,7 +59,6 @@ using system_core::interface::QueueManager;
 
 using apex::concurrency::perf::ContendedResult;
 using apex::concurrency::perf::measureContended;
-using apex::concurrency::perf::timedCalls;
 
 /* ----------------------------- Helpers ----------------------------- */
 
@@ -94,17 +93,16 @@ PERF_TEST(BufferPoolPerf, AcquireReleaseCycle) {
 
   BufferPool pool(128, 4096);
 
-  std::size_t returned = 0;
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(64);
-    returned += pool.release(buf) ? 1U : 0U;
+    lost += pool.release(buf) ? 0U : 1U;
   };
 
   perf.warmup(fn);
-  returned = 0;
   perf.throughputLoop(fn, "BufferPool_AcquireRelease");
 
-  EXPECT_EQ(returned, timedCalls(perf)) << "an acquire gave no buffer";
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
   EXPECT_EQ(pool.available(), pool.size());
 }
 
@@ -143,7 +141,7 @@ PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   BufferPool pool(BATCH_SIZE, 512);
   std::array<MessageBuffer*, BATCH_SIZE> acquired{};
 
-  std::size_t returned = 0;
+  std::size_t lost = 0;
   auto fn = [&]() {
     // Acquire all buffers.
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
@@ -152,16 +150,15 @@ PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
     // Release all buffers.
     std::size_t batch = 0;
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
-      batch += pool.release(acquired[i]) ? 1U : 0U;
+      batch += pool.release(acquired[i]) ? 0U : 1U;
     }
-    returned += batch;
+    lost += batch;
   };
 
   perf.warmup(fn);
-  returned = 0;
   perf.throughputLoop(fn, "BufferPool_Batch32_AcquireRelease");
 
-  EXPECT_EQ(returned, timedCalls(perf) * BATCH_SIZE) << "an acquire gave no buffer";
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
   EXPECT_EQ(pool.available(), pool.size());
 }
 
@@ -228,20 +225,19 @@ PERF_TEST(QueuePerf, SPSCPushPop) {
   apex::concurrency::SPSCQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
-  std::size_t returned = 0;
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
     const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
     const bool POPPED = queue.tryPop(out);
-    returned += static_cast<std::size_t>(PUSHED & POPPED & pool.release(out));
+    lost += static_cast<std::size_t>(!(PUSHED & POPPED & pool.release(out)));
   };
 
   perf.warmup(fn);
-  returned = 0;
   perf.throughputLoop(fn, "SPSCQueue_PushPop_Pointer");
 
-  EXPECT_EQ(returned, timedCalls(perf)) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(lost, 0U) << "a buffer did not make the trip through the queue";
   EXPECT_EQ(pool.available(), pool.size());
 }
 
@@ -252,20 +248,19 @@ PERF_TEST(QueuePerf, MPMCPushPop) {
   apex::concurrency::LockFreeQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
-  std::size_t returned = 0;
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
     const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
     const bool POPPED = queue.tryPop(out);
-    returned += static_cast<std::size_t>(PUSHED & POPPED & pool.release(out));
+    lost += static_cast<std::size_t>(!(PUSHED & POPPED & pool.release(out)));
   };
 
   perf.warmup(fn);
-  returned = 0;
   perf.throughputLoop(fn, "MPMCQueue_PushPop_Pointer");
 
-  EXPECT_EQ(returned, timedCalls(perf)) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(lost, 0U) << "a buffer did not make the trip through the queue";
   EXPECT_EQ(pool.available(), pool.size());
 }
 

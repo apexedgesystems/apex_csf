@@ -20,7 +20,9 @@ namespace apex {
 namespace concurrency {
 namespace perf {
 
-/// Calls a throughput loop makes to its operation: `cycles()` in each of `repeats()` repeats.
+/// Timed calls a throughput loop makes to its operation: `cycles()` in each of `repeats()`
+/// repeats. The harness makes more, untimed, when it sizes the window itself, so a count the
+/// operation keeps is at least this and a case checks for failed calls, not for a total.
 inline std::size_t timedCalls(const vernier::bench::PerfCase& perf) {
   return static_cast<std::size_t>(perf.cycles()) * static_cast<std::size_t>(perf.repeats());
 }

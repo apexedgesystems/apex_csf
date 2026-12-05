@@ -513,10 +513,10 @@ template <class Pool> void measureInFlightQueryBusy(ub::PerfCase& perf, Pool& po
 
   EXPECT_TRUE(queued) << "the pool refused the recirculating tasks";
   EXPECT_EQ(LOST, 0U) << "a task chain ended during the measurement";
-  const std::size_t QUERIES = timedCalls(perf);
-  std::printf("\n%s (%d task chains on %d workers): %.1f ns per query, %zu of %zu saw a task "
-              "in flight, %zu re-enqueues refused as full and retried\n",
-              perf.testName().c_str(), workers, workers, nsPerOp(RESULT), busy, QUERIES, RETRIED);
+  std::printf("\n%s (%d task chains on %d workers): %.1f ns per query, %zu queries saw a task "
+              "in flight (%zu were timed), %zu re-enqueues refused as full and retried\n",
+              perf.testName().c_str(), workers, workers, nsPerOp(RESULT), busy, timedCalls(perf),
+              RETRIED);
 }
 
 /// When a wake-latency sample's task started, written by the worker.
@@ -586,8 +586,8 @@ template <class Pool> void measureWakeLatency(ub::PerfCase& perf, Pool& pool) {
 /**
  * @brief A push and a pop of one int on one thread, for any of the three queues.
  *
- * The queue's cost with no other thread on its lines. Every timed call must complete its pair:
- * the count is checked against the calls timed.
+ * The queue's cost with no other thread on its lines. Every call must complete its pair: the
+ * calls that did not are counted, and none is expected.
  */
 template <class Queue>
 void measurePushPopPairs(ub::PerfCase& perf, Queue& queue, const char* name) {
@@ -600,18 +600,18 @@ void measurePushPopPairs(ub::PerfCase& perf, Queue& queue, const char* name) {
   });
 
   [[maybe_unused]] volatile int sink = 0;
-  std::size_t pairs = 0;
+  std::size_t refused = 0;
   auto result = perf.throughputLoop(
       [&] {
         const bool PUSHED = queue.tryPush(42);
         int out = 0;
         const bool POPPED = queue.tryPop(out);
-        pairs += static_cast<std::size_t>(PUSHED & POPPED);
+        refused += static_cast<std::size_t>(!(PUSHED & POPPED));
         sink = out;
       },
       "push_pop");
 
-  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
+  EXPECT_EQ(refused, 0U) << "a push or a pop was refused";
   std::printf("\n%s single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n", name,
               result.callsPerSecond, nsPerOp(result));
 }
@@ -830,8 +830,8 @@ PERF_TEST(RingBuffer, SingleThreadThroughput) {
  * @brief Uncontended SpinLock throughput.
  *
  * Measures lock/unlock cycle without contention. lock() returns only with the lock held, so
- * the case has no refusal to count: it checks that every call ran its critical section and
- * left the lock free. That the lock excludes is the contended case's check.
+ * the case has no refusal to count: it checks that the timed calls ran their critical section
+ * and left the lock free. That the lock excludes is the contended case's check.
  */
 PERF_TEST(SpinLock, Uncontended) {
   UB_PERF_GUARD(perf);
@@ -854,7 +854,7 @@ PERF_TEST(SpinLock, Uncontended) {
       },
       "lock_unlock");
 
-  EXPECT_EQ(sink, timedCalls(perf));
+  EXPECT_GE(sink, timedCalls(perf));
   EXPECT_FALSE(lock.isLocked());
   std::printf("\nSpinLock uncontended: %.0f lock+unlock pairs/s (%.1f ns per pair)\n",
               result.callsPerSecond, nsPerOp(result));
