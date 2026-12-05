@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -190,6 +191,29 @@ TEST(NgspiceWrapperDefaultTest, LoadsNothingWithoutTheLibrary) {
   EXPECT_EQ(wrapper.loadNetlistFromString(DIVIDER), NgspiceStatus::ERROR_LIBNGSPICE_NOT_AVAILABLE);
   EXPECT_EQ(wrapper.loadNetlist("/nonexistent/path/circuit.sp"),
             NgspiceStatus::ERROR_LIBNGSPICE_NOT_AVAILABLE);
+  EXPECT_EQ(wrapper.getVersion(), "libngspice not available");
+}
+
+/**
+ * @test Returns the version the linked library reports: "ngspice-" and a number, the one in
+ *       the library's package file where the build found that file
+ */
+TEST_F(NgspiceWrapperTest, VersionIsTheLinkedLibrarys) {
+  NgspiceWrapper wrapper;
+  const std::string version = wrapper.getVersion();
+  const std::string prefix = "ngspice-";
+  ASSERT_GT(version.size(), prefix.size());
+  EXPECT_EQ(version.substr(0, prefix.size()), prefix);
+  for (std::size_t i = prefix.size(); i < version.size(); ++i) {
+    EXPECT_NE(std::isdigit(static_cast<unsigned char>(version[i])), 0) << version;
+  }
+#ifdef APEX_NGSPICE_PACKAGE_VERSION
+  EXPECT_EQ(version, prefix + APEX_NGSPICE_PACKAGE_VERSION);
+#endif
+  // Asking does not disturb a circuit or what was heard of it.
+  solveDivider(wrapper);
+  EXPECT_EQ(wrapper.getVersion(), version);
+  EXPECT_EQ(wrapper.runDcOperatingPoint(), NgspiceStatus::OK);
 }
 
 /* ----------------------------- Netlist Loading ----------------------------- */
@@ -594,6 +618,7 @@ TEST_F(NgspiceWrapperTest, NetlistThatEndsTheLibrarysUse) {
     wrong +=
         static_cast<int>(wrapper.runDcOperatingPoint() != NgspiceStatus::ERROR_NOT_INITIALIZED);
     wrapper.clear();
+    wrong += static_cast<int>(wrapper.getVersion().rfind("ngspice-", 0) != 0);
     {
       NgspiceWrapper another;
       wrong += static_cast<int>(another.loadNetlistFromString(DIVIDER) !=

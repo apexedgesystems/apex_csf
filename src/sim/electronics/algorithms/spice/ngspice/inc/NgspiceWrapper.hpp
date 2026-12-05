@@ -197,11 +197,12 @@ struct NgspiceWrapper {
   [[nodiscard]] static bool isLibngspiceAvailable() noexcept;
 
   /**
-   * Get ngspice version string.
+   * Get the version of the linked libngspice, as the library reports it.
    *
    * @note NOT RT-safe.
    *
-   * @return Version string (e.g., "ngspice-42")
+   * @return Version string (e.g., "ngspice-42"); "libngspice not available"
+   *         in a build without the library
    */
   [[nodiscard]] std::string getVersion() const noexcept;
 

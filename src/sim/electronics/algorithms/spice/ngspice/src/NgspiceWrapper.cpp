@@ -74,6 +74,7 @@ struct Heard {
   /// point (a capacitor fed by a current source is returned partly charged), and ngspice
   /// calls it a success.
   bool transientOp = false;
+  std::string version;             ///< "ngspice-<n>": the line its short version command prints.
   std::vector<std::string> output; ///< The lines of its output stream.
 };
 
@@ -90,7 +91,7 @@ const NgspiceWrapper* holder = nullptr;
 /// and it does so by itself on an error it does not recover from (an undefined parameter is
 /// one). It expects to be unloaded then, which a linked library cannot be, and refuses or
 /// crashes on another netlist: the wrapper gives it none. The commands the wrapper still
-/// sends it (dropping a circuit and its plots) it takes.
+/// sends it (dropping a circuit and its plots, asking its version) it takes.
 std::atomic<bool> libraryExited{false};
 
 void forgetWhatWasHeard() noexcept {
@@ -113,6 +114,7 @@ int ngspiceSendChar(char* output, int /*id*/, void* /*userData*/) {
   }
   constexpr std::string_view ERROR_STREAM = "stderr ";
   constexpr std::string_view OUTPUT_STREAM = "stdout ";
+  constexpr std::string_view BANNER = "stdout ** ";
   const std::string_view LINE(output);
   const std::lock_guard<std::mutex> LOCK(heardMutex);
   if (LINE.starts_with(ERROR_STREAM)) {
@@ -122,6 +124,8 @@ int ngspiceSendChar(char* output, int /*id*/, void* /*userData*/) {
     heard.aborted = heard.aborted || TEXT.find("simulation(s) aborted") != std::string_view::npos;
     heard.transientOp =
         heard.transientOp || TEXT.find("Transient op started") != std::string_view::npos;
+  } else if (LINE.starts_with(BANNER) && LINE.substr(BANNER.size()).starts_with("ngspice-")) {
+    heard.version = std::string(LINE.substr(BANNER.size()));
   } else if (LINE.starts_with(OUTPUT_STREAM)) {
     heard.output.emplace_back(LINE.substr(OUTPUT_STREAM.size()));
   }
@@ -457,7 +461,8 @@ bool NgspiceWrapper::isLibngspiceAvailable() noexcept {
 
 std::string NgspiceWrapper::getVersion() const noexcept {
 #if APEX_HAS_LIBNGSPICE
-  return "ngspice-36 (libngspice)";
+  command("version -s");
+  return whatWasHeard().version;
 #else
   return "libngspice not available";
 #endif
