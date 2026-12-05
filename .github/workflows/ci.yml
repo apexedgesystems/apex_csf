@@ -366,7 +366,8 @@ jobs:
   # ----------------------------------------------------------------------------
   report:
     name: Run report
-    needs: [changes, lint, build-test, rust, data-db, py, sanitize, static-analysis]
+    needs:
+      [changes, lint, build-test, rust, data-db, py, sanitize, static-analysis]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
