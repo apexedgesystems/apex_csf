@@ -79,6 +79,17 @@ const char* const CHARGING_RC =
     false;
 #endif
 
+#if APEX_HAS_LIBNGSPICE
+/// The resident memory of the process, from /proc/self/statm.
+long residentKiB() {
+  std::ifstream statm("/proc/self/statm");
+  long size = 0;
+  long resident = 0;
+  statm >> size >> resident;
+  return resident * (sysconf(_SC_PAGESIZE) / 1024);
+}
+#endif
+
 /// Fixture of the cases that call into libngspice.
 class NgspiceWrapperTest : public ::testing::Test {
 protected:
@@ -216,6 +227,30 @@ TEST_F(NgspiceWrapperTest, VersionIsTheLinkedLibrarys) {
   EXPECT_EQ(wrapper.runDcOperatingPoint(), NgspiceStatus::OK);
 }
 
+/**
+ * @test Keeps nothing from one version query to the next: two thousand queries give the
+ *       same answer and grow the process by less than 1 MiB
+ *
+ * libngspice keeps about 0.2 KiB of its own for each command it is given. A wrapper that
+ * kept what the library printed for each query kept five times that, and took longer for
+ * each query than for the one before.
+ */
+TEST_F(NgspiceWrapperTest, VersionQueriesDoNotAccumulate) {
+#if APEX_HAS_LIBNGSPICE
+  if (KEEPS_FREED_MEMORY) {
+    GTEST_SKIP() << "a sanitizer keeps freed memory, which the measure would count";
+  }
+  NgspiceWrapper wrapper;
+  const std::string version = wrapper.getVersion();
+  const long before = residentKiB();
+  ASSERT_GT(before, 0);
+  for (int i = 0; i < 2000; ++i) {
+    ASSERT_EQ(wrapper.getVersion(), version) << "query " << i;
+  }
+  EXPECT_LT(residentKiB() - before, 1024L);
+#endif
+}
+
 /* ----------------------------- Netlist Loading ----------------------------- */
 
 /** @test Fails to load a file that cannot be read, and drops the circuit loaded before it */
@@ -278,10 +313,10 @@ TEST_F(NgspiceWrapperTest, NetlistWithoutElementsIsNotLoaded) {
 /**
  * @test Refuses a netlist libngspice reports an error for: no .end, an element it cannot
  *       parse, a model it does not have, a line that is no netlist line, a file it cannot
- *       include, a command on a device that is not there
+ *       include, a command on a device that is not there, a command it does not have
  *
- * After the last of these the circuit is loaded with its elements, and the command that
- * was to change it has not run.
+ * After the last two of these the circuit is loaded with its elements, and the command
+ * that was to change it has not run.
  */
 TEST_F(NgspiceWrapperTest, UnreadableNetlistIsNotLoaded) {
   for (const char* netlist :
@@ -291,7 +326,9 @@ TEST_F(NgspiceWrapperTest, UnreadableNetlistIsNotLoaded) {
         "no netlist line\nthis is not a netlist line at all\nV1 a 0 1\nR1 a 0 1k\n.end\n",
         "missing include\n.include /nonexistent/path/parts.sp\nV1 a 0 1\nR1 a 0 1k\n.end\n",
         "command on a missing device\nV1 a 0 1\nR1 a mid 1k\nR2 mid 0 1k\n.control\n"
-        "alter r9 = 2k\n.endc\n.end\n"}) {
+        "alter r9 = 2k\n.endc\n.end\n",
+        "command ngspice does not have\nV1 a 0 1\nR1 a mid 1k\nR2 mid 0 1k\n.control\n"
+        "nosuchcommand 1 2\n.endc\n.end\n"}) {
     SCOPED_TRACE(netlist);
     expectRefused(netlist);
   }
@@ -420,6 +457,37 @@ TEST_F(NgspiceWrapperTest, OnlyTheWrapperThatLoadedLastHasACircuit) {
   solveDivider(first);
 }
 
+/**
+ * @test An analysis refused because another wrapper has the circuit leaves the results of
+ *       the analysis before it unreadable, as any failed analysis does, whichever of the
+ *       two analyses is asked for
+ *
+ * Until it asks for an analysis the wrapper that lost its circuit still reads what it
+ * solved.
+ */
+TEST_F(NgspiceWrapperTest, RefusedAnalysisDropsTheResultsBeforeIt) {
+  for (const bool transient : {false, true}) {
+    SCOPED_TRACE(transient);
+    NgspiceWrapper first;
+    ASSERT_EQ(first.loadNetlistFromString(CHARGING_RC), NgspiceStatus::OK);
+    ASSERT_EQ(first.runTransient(1.0e-6, 1.0e-8), NgspiceStatus::OK);
+    std::vector<double> times;
+    std::vector<double> volts;
+    double out = 0.0;
+
+    NgspiceWrapper second;
+    ASSERT_EQ(second.loadNetlistFromString(OTHER_DIVIDER), NgspiceStatus::OK);
+    EXPECT_EQ(first.getNodeWaveform("out", times, volts), NgspiceStatus::OK);
+    EXPECT_EQ(first.getNodeVoltage("out", out), NgspiceStatus::OK);
+
+    EXPECT_EQ(transient ? first.runTransient(1.0e-6, 1.0e-8) : first.runDcOperatingPoint(),
+              NgspiceStatus::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(first.getNodeWaveform("out", times, volts), NgspiceStatus::ERROR_NODE_NOT_FOUND);
+    EXPECT_EQ(first.getNodeVoltage("out", out), NgspiceStatus::ERROR_NODE_NOT_FOUND);
+    EXPECT_TRUE(first.getAllNodeVoltages().empty());
+  }
+}
+
 /* ----------------------------- Simulation ----------------------------- */
 
 /**
@@ -463,6 +531,33 @@ TEST_F(NgspiceWrapperTest, AbandonedOperatingPointIsReported) {
   EXPECT_TRUE(wrapper.getAllNodeVoltages().empty());
 
   solveDivider(wrapper);
+}
+
+/**
+ * @test An operating point ngspice abandons with its transient fallback switched off is
+ *       reported as failed too, and leaves no voltage to read
+ *
+ * With the fallback on, the source loop is also caught by it. A control section can switch
+ * it off, for the process: the case runs in a child process, which ends with status 0 if
+ * every status in it was the expected one.
+ */
+TEST_F(NgspiceWrapperTest, AbandonedOperatingPointWithoutTheFallbackIsReported) {
+  const auto loadAndSolve = [] {
+    int wrong = 0;
+    NgspiceWrapper wrapper;
+    double mid = 0.0;
+    wrong +=
+        static_cast<int>(wrapper.loadNetlistFromString(
+                             "source loop\nV1 mid 0 10\nV2 mid 0 5\nR1 mid 0 1k\n"
+                             ".control\noptran 1 1 1 0 0 0\n.endc\n.end\n") != NgspiceStatus::OK);
+    wrong +=
+        static_cast<int>(wrapper.runDcOperatingPoint() != NgspiceStatus::ERROR_SIMULATION_FAILED);
+    wrong +=
+        static_cast<int>(wrapper.getNodeVoltage("mid", mid) != NgspiceStatus::ERROR_NODE_NOT_FOUND);
+    wrong += static_cast<int>(!wrapper.getAllNodeVoltages().empty());
+    return wrong;
+  };
+  EXPECT_EXIT(std::_Exit(loadAndSolve()), ::testing::ExitedWithCode(0), "");
 }
 
 /**
@@ -572,6 +667,53 @@ TEST_F(NgspiceWrapperTest, AbandonedTransientIsReported) {
 }
 
 /**
+ * @test A transient that a breakpoint of the netlist's control section pauses before its
+ *       stop time is reported as failed and leaves no part of the waveform to read, and
+ *       the next circuit runs to its end
+ */
+TEST_F(NgspiceWrapperTest, PausedTransientIsReported) {
+  NgspiceWrapper wrapper;
+  solveDivider(wrapper);
+  ASSERT_EQ(wrapper.loadNetlistFromString("paused\nV1 top 0 10\nR1 top mid 1k\nR2 mid 0 1k\n"
+                                          ".control\nstop when time = 2e-7\n.endc\n.end\n"),
+            NgspiceStatus::OK);
+  EXPECT_EQ(wrapper.runTransient(1.0e-6, 1.0e-8), NgspiceStatus::ERROR_SIMULATION_FAILED);
+  std::vector<double> times;
+  std::vector<double> volts;
+  double mid = 0.0;
+  EXPECT_EQ(wrapper.getNodeWaveform("mid", times, volts), NgspiceStatus::ERROR_NODE_NOT_FOUND);
+  EXPECT_EQ(wrapper.getNodeVoltage("mid", mid), NgspiceStatus::ERROR_NODE_NOT_FOUND);
+  EXPECT_TRUE(wrapper.getAllNodeVoltages().empty());
+
+  ASSERT_EQ(wrapper.loadNetlistFromString(DIVIDER), NgspiceStatus::OK);
+  ASSERT_EQ(wrapper.runTransient(1.0e-6, 1.0e-8), NgspiceStatus::OK);
+  ASSERT_EQ(wrapper.getNodeWaveform("mid", times, volts), NgspiceStatus::OK);
+  ASSERT_FALSE(times.empty());
+  EXPECT_NEAR(times.back(), 1.0e-6, 1.0e-18);
+}
+
+/**
+ * @test A transient ends at the stop time it was asked for to the last digits, for times
+ *       that six digits do not hold, with a value of every vector at every time
+ */
+TEST_F(NgspiceWrapperTest, TransientEndsAtTheStopTimeAskedFor) {
+  NgspiceWrapper wrapper;
+  ASSERT_EQ(wrapper.loadNetlistFromString(CHARGING_RC), NgspiceStatus::OK);
+  for (const double stop : {1.2345678901234567e-6, 3.3333333333333335e-7, 1.0e-6 / 3.0}) {
+    SCOPED_TRACE(stop);
+    ASSERT_EQ(wrapper.runTransient(stop, 1.0e-8), NgspiceStatus::OK);
+    std::vector<double> times;
+    std::vector<double> volts;
+    ASSERT_EQ(wrapper.getNodeWaveform("out", times, volts), NgspiceStatus::OK);
+    ASSERT_FALSE(times.empty());
+    EXPECT_NEAR(times.back(), stop, 1.0e-12 * stop);
+    EXPECT_EQ(volts.size(), times.size());
+    ASSERT_EQ(wrapper.getNodeWaveform("in", times, volts), NgspiceStatus::OK);
+    EXPECT_EQ(volts.size(), times.size());
+  }
+}
+
+/**
  * @test A transient asked for with a stop time or a step that is zero, negative or not a
  * number is reported as failed, and the circuit solves after it.
  */
@@ -665,13 +807,6 @@ TEST_F(NgspiceWrapperTest, WrappersAndLoadsDoNotAccumulate) {
   if (KEEPS_FREED_MEMORY) {
     GTEST_SKIP() << "a sanitizer keeps freed memory, which the measure would count";
   }
-  const auto residentKiB = [] {
-    std::ifstream statm("/proc/self/statm");
-    long size = 0;
-    long resident = 0;
-    statm >> size >> resident;
-    return resident * (sysconf(_SC_PAGESIZE) / 1024);
-  };
   {
     NgspiceWrapper first;
     solveDivider(first);

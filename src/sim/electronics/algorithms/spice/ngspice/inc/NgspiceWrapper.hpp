@@ -9,11 +9,16 @@
  * (MosfetLevel1, DiodeShockley, etc.) against industry-standard SPICE.
  *
  * A reference that answers for something other than what it was asked is
- * worse than none, so every entry point reports what libngspice made of the
- * request: a netlist it could not read, or read only in part, is not loaded;
- * an analysis it did not solve is a failure and leaves nothing to read.
- * libngspice itself returns success in all of those cases; the wrapper reads
- * its messages.
+ * worse than none, so every entry point reports what libngspice said of the
+ * request: a netlist it reports an error for, or says it left part of out,
+ * is not loaded; an analysis it did not run to its end and solve is a
+ * failure and leaves nothing to read. libngspice itself returns success in
+ * all of those cases; the wrapper reads its messages.
+ *
+ * That is as far as the wrapper sees. What libngspice leaves out of a
+ * netlist without saying so (an option it does not know is one) is not
+ * detected, and OK does not mean that every feature a netlist asks for was
+ * applied.
  *
  * libngspice is one simulator for the process and holds one circuit. The
  * wrapper that loaded a netlist last has the circuit; an analysis on any other
@@ -94,14 +99,16 @@ struct NgspiceWrapper {
    * @note NOT RT-safe.
    *
    * @param netlistContent SPICE netlist as string
-   * @return OK when libngspice read every line of the netlist.
+   * @return OK when libngspice took the netlist, reported no error and no
+   *         omission reading it, and holds a circuit with an element. What it
+   *         leaves out without a message is not detected.
    *         ERROR_NETLIST_LOAD_FAILED, with no circuit loaded, when libngspice
    *         reported an error reading the netlist (an element it cannot parse,
    *         a model it does not have, a file it cannot include, a missing
-   *         .end, a command of its control section that fails), when it said
-   *         it ignored something of the netlist and went on, and when the
-   *         circuit it read holds no element: none after the title, in an
-   *         included file or in a subcircuit that is used.
+   *         .end, a command of its control section that fails or that it does
+   *         not have), when it said it ignored something of the netlist and
+   *         went on, and when the circuit it read holds no element: none after
+   *         the title, in an included file or in a subcircuit that is used.
    *         ERROR_LIBNGSPICE_NOT_AVAILABLE in a build without the library, and
    *         in a process where libngspice has exited: a netlist's commands can
    *         tell it to quit, and it exits on an error it does not recover from
@@ -121,7 +128,7 @@ struct NgspiceWrapper {
    *         ERROR_NOT_INITIALIZED when this wrapper has no circuit loaded.
    *         ERROR_SIMULATION_FAILED when it abandoned the analysis, and when it fell back
    *         on running a transient and taking where that ended, which need not be an
-   *         operating point. The results of the analysis before are dropped either way.
+   *         operating point. The results of the analysis before are dropped in every case.
    */
   [[nodiscard]] NgspiceStatus runDcOperatingPoint() noexcept;
 
@@ -133,10 +140,13 @@ struct NgspiceWrapper {
    * @param tstop Stop time in seconds, greater than zero
    * @param tstep Time step in seconds, greater than zero
    * @return OK when ngspice reached the stop time from an operating point it found by
-   *         iteration. ERROR_NOT_INITIALIZED when this wrapper has no circuit loaded.
+   *         iteration: the waveform's last time is @p tstop, and every vector has a value
+   *         at every time. ERROR_NOT_INITIALIZED when this wrapper has no circuit loaded.
    *         ERROR_SIMULATION_FAILED when it abandoned the analysis (a time it refuses, a
-   *         step that became too small) or started from its transient fallback. The
-   *         results of the analysis before are dropped either way.
+   *         step that became too small), was paused before the stop time (a breakpoint of
+   *         the netlist's control section) or started from its transient fallback; no
+   *         part of the waveform is kept. The results of the analysis before are dropped
+   *         in every case.
    */
   [[nodiscard]] NgspiceStatus runTransient(double tstop, double tstep) noexcept;
 

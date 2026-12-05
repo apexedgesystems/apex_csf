@@ -8,12 +8,14 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if APEX_HAS_LIBNGSPICE
@@ -66,9 +68,14 @@ bool readFileToString(const std::string& path, std::string& content) {
 /// a netlist it took and for a command it ran, whatever became of either, so its messages
 /// are the only report.
 struct Heard {
-  bool error = false;   ///< A line of its error stream that begins "Error".
+  /// A line of its error stream that begins "Error", or that says a command of the
+  /// netlist's control section is not one it has or has implemented.
+  bool error = false;
   bool ignored = false; ///< "ignored": it left something of the netlist out and went on.
   bool aborted = false; ///< "simulation(s) aborted": the analysis was abandoned.
+  /// "simulation interrupted" or "simulation not started": the analysis was paused before
+  /// its end, as a breakpoint of the netlist's control section does, or never ran.
+  bool stopped = false;
   /// "Transient op started": no iteration found the operating point, and it went on to run a
   /// transient for a fixed time and take where that ended. That need not be an operating
   /// point (a capacitor fed by a current source is returned partly charged), and ngspice
@@ -81,7 +88,36 @@ struct Heard {
 // libngspice 42 hands each line to the callback on the calling thread, before the call
 // returns. The lock is for a library built to send its lines from a thread of its own.
 std::mutex heardMutex;
-Heard heard;
+
+/// Where what libngspice says is written: the record of the call in progress, or nowhere.
+Heard* listener = nullptr;
+
+/// Listens to libngspice for one call into it. What the library says while no call is
+/// listening is dropped, so nothing it says is kept from one call to the next.
+class Listening {
+public:
+  Listening() noexcept {
+    const std::lock_guard<std::mutex> LOCK(heardMutex);
+    listener = &heard_;
+  }
+  ~Listening() {
+    const std::lock_guard<std::mutex> LOCK(heardMutex);
+    listener = nullptr;
+  }
+  Listening(const Listening&) = delete;
+  Listening& operator=(const Listening&) = delete;
+  Listening(Listening&&) = delete;
+  Listening& operator=(Listening&&) = delete;
+
+  /// Give what was heard so far.
+  [[nodiscard]] Heard heard() noexcept {
+    const std::lock_guard<std::mutex> LOCK(heardMutex);
+    return std::move(heard_);
+  }
+
+private:
+  Heard heard_;
+};
 
 /// The wrapper whose circuit libngspice holds, if any. libngspice is one simulator for the
 /// process and holds one circuit for all the wrappers in it.
@@ -94,16 +130,6 @@ const NgspiceWrapper* holder = nullptr;
 /// sends it (dropping a circuit and its plots, asking its version) it takes.
 std::atomic<bool> libraryExited{false};
 
-void forgetWhatWasHeard() noexcept {
-  const std::lock_guard<std::mutex> LOCK(heardMutex);
-  heard = Heard{};
-}
-
-Heard whatWasHeard() noexcept {
-  const std::lock_guard<std::mutex> LOCK(heardMutex);
-  return heard;
-}
-
 /* ----------------------------- ngspice Callbacks ----------------------------- */
 
 // Nothing ngspice prints is passed on. Each line arrives as "stdout <text>" or
@@ -115,15 +141,23 @@ int ngspiceSendChar(char* output, int /*id*/, void* /*userData*/) {
   constexpr std::string_view ERROR_STREAM = "stderr ";
   constexpr std::string_view OUTPUT_STREAM = "stdout ";
   constexpr std::string_view BANNER = "stdout ** ";
+  constexpr std::size_t NOWHERE = std::string_view::npos;
   const std::string_view LINE(output);
   const std::lock_guard<std::mutex> LOCK(heardMutex);
+  if (listener == nullptr) {
+    return 0;
+  }
+  Heard& heard = *listener;
   if (LINE.starts_with(ERROR_STREAM)) {
     const std::string_view TEXT = LINE.substr(ERROR_STREAM.size());
     heard.error = heard.error || TEXT.starts_with("Error");
-    heard.ignored = heard.ignored || TEXT.find("ignored") != std::string_view::npos;
-    heard.aborted = heard.aborted || TEXT.find("simulation(s) aborted") != std::string_view::npos;
-    heard.transientOp =
-        heard.transientOp || TEXT.find("Transient op started") != std::string_view::npos;
+    heard.error = heard.error || TEXT.find(": no such command available") != NOWHERE;
+    heard.error = heard.error || TEXT.find(": command is not implemented") != NOWHERE;
+    heard.ignored = heard.ignored || TEXT.find("ignored") != NOWHERE;
+    heard.aborted = heard.aborted || TEXT.find("simulation(s) aborted") != NOWHERE;
+    heard.stopped = heard.stopped || TEXT.find("simulation interrupted") != NOWHERE;
+    heard.stopped = heard.stopped || TEXT.find("simulation not started") != NOWHERE;
+    heard.transientOp = heard.transientOp || TEXT.find("Transient op started") != NOWHERE;
   } else if (LINE.starts_with(BANNER) && LINE.substr(BANNER.size()).starts_with("ngspice-")) {
     heard.version = std::string(LINE.substr(BANNER.size()));
   } else if (LINE.starts_with(OUTPUT_STREAM)) {
@@ -161,14 +195,30 @@ void initializeOnce() noexcept {
 
 int command(const char* text) noexcept { return ngSpice_Command(const_cast<char*>(text)); }
 
-/// Run an analysis and say whether ngspice found a solution for it. The plots of earlier
-/// analyses are dropped first, so the current plot afterwards is this analysis's.
+/// Give libngspice a netlist and return what it said of it.
+Heard heardOfNetlist(char** lines, int& result) noexcept {
+  Listening listening;
+  result = ngSpice_Circ(lines);
+  return listening.heard();
+}
+
+/// Run an analysis and say whether ngspice ran it to its end and found a solution for it. The
+/// plots of earlier analyses are dropped first, so the current plot afterwards is this
+/// analysis's.
 bool analysisSolved(const char* text) noexcept {
   command("destroy all");
-  forgetWhatWasHeard();
+  Listening listening;
   const int RESULT = command(text);
-  const Heard SAID = whatWasHeard();
-  return RESULT == 0 && !SAID.aborted && !SAID.transientOp;
+  const Heard SAID = listening.heard();
+  return RESULT == 0 && !SAID.aborted && !SAID.stopped && !SAID.transientOp;
+}
+
+/// Whether a transient's time points run to the stop time that was asked for. The command
+/// carries the time in 17 digits, and ngspice ends within a few units in the last place of
+/// it; a run that ended early ended at least a step short of it.
+bool reachesStopTime(const std::vector<double>& times, double tstop) noexcept {
+  constexpr double CLOSENESS = 1.0e-12;
+  return !times.empty() && std::abs(times.back() - tstop) <= CLOSENESS * tstop;
 }
 
 /// Whether the circuit libngspice holds has an element. It takes a netlist with none and
@@ -181,9 +231,9 @@ bool analysisSolved(const char* text) noexcept {
 /// without the blanks before it. After the title an element line begins with a letter; the
 /// lines of a control section are commands.
 bool heldCircuitHasAnElement() noexcept {
-  forgetWhatWasHeard();
+  Listening listening;
   command("listing");
-  const std::vector<std::string> LISTING = whatWasHeard().output;
+  const std::vector<std::string> LISTING = listening.heard().output;
 
   constexpr std::string_view SEPARATOR = " : ";
   bool inControl = false;
@@ -312,11 +362,10 @@ NgspiceStatus NgspiceWrapper::loadNetlistFromString(const std::string& netlistCo
   }
   circArray.push_back(nullptr);
 
-  forgetWhatWasHeard();
-  const int RESULT = ngSpice_Circ(circArray.data());
-  const Heard SAID = whatWasHeard();
+  int result = 0;
+  const Heard SAID = heardOfNetlist(circArray.data(), result);
   holder = this;
-  if (RESULT != 0 || SAID.error || SAID.ignored || !heldCircuitHasAnElement()) {
+  if (result != 0 || SAID.error || SAID.ignored || !heldCircuitHasAnElement()) {
     // What ngspice kept of a netlist it could not read, or read in part, is not the circuit
     // that was written, and a circuit without an element cannot be analysed.
     dropHeldCircuit();
@@ -338,13 +387,14 @@ NgspiceStatus NgspiceWrapper::runDcOperatingPoint() noexcept {
   }
 
 #if APEX_HAS_LIBNGSPICE
+  // Whatever becomes of this analysis, the results of the one before are gone.
+  nodeVoltages_.clear();
+  nodeWaveforms_.clear();
+  timePoints_.clear();
   if (holder != this) {
     return NgspiceStatus::ERROR_NOT_INITIALIZED;
   }
 
-  nodeVoltages_.clear();
-  nodeWaveforms_.clear();
-  timePoints_.clear();
   if (!analysisSolved("op")) {
     return NgspiceStatus::ERROR_SIMULATION_FAILED;
   }
@@ -362,17 +412,18 @@ NgspiceStatus NgspiceWrapper::runTransient(double tstop, double tstep) noexcept 
   }
 
 #if APEX_HAS_LIBNGSPICE
+  // Whatever becomes of this analysis, the results of the one before are gone.
+  nodeVoltages_.clear();
+  nodeWaveforms_.clear();
+  timePoints_.clear();
   if (holder != this) {
     return NgspiceStatus::ERROR_NOT_INITIALIZED;
   }
 
-  // Build tran command: "tran <tstep> <tstop>"
+  // "tran <tstep> <tstop>", each with the digits that give the double back.
   std::array<char, 128> cmd{};
-  std::snprintf(cmd.data(), cmd.size(), "tran %e %e", tstep, tstop);
+  std::snprintf(cmd.data(), cmd.size(), "tran %.17g %.17g", tstep, tstop);
 
-  nodeVoltages_.clear();
-  nodeWaveforms_.clear();
-  timePoints_.clear();
   if (!analysisSolved(cmd.data())) {
     return NgspiceStatus::ERROR_SIMULATION_FAILED;
   }
@@ -406,6 +457,18 @@ NgspiceStatus NgspiceWrapper::runTransient(double tstop, double tstep) noexcept 
 
     std::string shortName = allVecs[i];
     nodeWaveforms_[shortName].assign(info->v_realdata, info->v_realdata + info->v_length);
+  }
+
+  // A transient that solved has its time points to the stop time, and a value of every
+  // vector at each of them. One that does not is not passed on in part.
+  bool whole = reachesStopTime(timePoints_, tstop);
+  for (const auto& [name, values] : nodeWaveforms_) {
+    whole = whole && values.size() == timePoints_.size();
+  }
+  if (!whole) {
+    nodeWaveforms_.clear();
+    timePoints_.clear();
+    return NgspiceStatus::ERROR_SIMULATION_FAILED;
   }
 
   // The node voltages after a transient are those of its last time point.
@@ -461,8 +524,9 @@ bool NgspiceWrapper::isLibngspiceAvailable() noexcept {
 
 std::string NgspiceWrapper::getVersion() const noexcept {
 #if APEX_HAS_LIBNGSPICE
+  Listening listening;
   command("version -s");
-  return whatWasHeard().version;
+  return listening.heard().version;
 #else
   return "libngspice not available";
 #endif
