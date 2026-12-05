@@ -212,16 +212,18 @@ published and unlocked; the old one stays locked.
   between cycles, or while paused.
 - **Refusal.** If the tasks do not settle within the wait, the reply is
   `NOT_QUIESCENT`. A task that overruns every frame keeps a reload out
-  until it returns. After any refusal the new instance is destroyed and
-  the old one is unlocked and unchanged. That holds after the hook too:
+  until it returns. After any refusal the new instance is destroyed, the
+  old one is unlocked, and the scheduler and the registry name it as
+  before. That holds after the hook too:
   if the tasks do not settle within the wait then, or the new instance
   no longer offers a registered data block or a scheduled task once it
   has been told the bus is ready, the reply is `NOT_QUIESCENT`,
   `REGISTRY_FAILED` or `TASK_MISMATCH` (`reason=at_publish_...` in the
-  swap log) and nothing was bound; the new instance's hook has run by
-  then. A component found unlocked at the hold, because an unlock or a
-  parameter reload reached it while the new instance was being loaded
-  and initialized, is refused with `NOT_SWAPPABLE`
+  swap log) and nothing was bound. The new instance's hook has run by
+  then, and what it did outside the instance is not undone: commands it
+  posted stay queued. A component found unlocked at the hold, because an
+  unlock or a parameter reload reached it while the new instance was
+  being loaded and initialized, is refused with `NOT_SWAPPABLE`
   (`reason=unlocked_in_preparation`).
 - **Bus.** A schedulable replacement is attached to the internal bus
   after it initializes and is told the bus is ready (`onBusReady()`) on
@@ -237,13 +239,18 @@ published and unlocked; the old one stays locked.
   TaskExecution also runs no action phase and delivers no queued command
   over that span: one could unlock the component, whose old instance's
   tasks would then run beside the hook, or be meant for the new
-  instance. The cycles go on meanwhile and their tasks run; actions and
-  queued commands are taken up in the cycle that publishes the swap, by
-  the new instance, or after a refusal by the old one. A hook that takes
-  long holds every action and every queued command that long, not only
-  those for the component; the wait for the tasks to settle after it
-  adds at most the reload's wait. A hook that looks its own component up
-  in the registry finds the instance it replaces.
+  instance. The cycles go on meanwhile and their tasks run. Once the
+  swap is published or refused both resume, each where TaskExecution
+  next comes to it: the action phase after a cycle's tasks, queued
+  commands at a cycle's command drain, which comes before that cycle's
+  tasks and so can fall in the cycle after the one that published. They
+  reach the new instance, or after a refusal the old one, where the
+  system runs on; one that is shutting down promises no further
+  delivery. A hook that takes long holds every action and every queued
+  command that long, not only those for the component; a publication
+  still waiting for the tasks to settle when the reload's wait runs out
+  is refused. A hook that looks its own component up in the registry
+  finds the instance it replaces.
 - **Hardware models.** A reload whose old or new instance is a hardware
   model is refused with `NOT_SWAPPABLE` (`reason=hw_model_transport` in
   the swap log), for a registered hardware model before a library is
@@ -260,8 +267,9 @@ published and unlocked; the old one stays locked.
 - **Cost when no reload is in hand.** TaskExecution loads one flag on
   each wake (an exchange follows only when it is set) and one after each
   cycle whose tasks finished; its tick and pause wait predicates load
-  the first flag when evaluated. ExternalIO checks an empty list and
-  loads one word per loop.
+  the first flag when evaluated. It loads the hold's flag before each
+  cycle's command drain and before each action phase. ExternalIO checks
+  an empty list and loads one word per loop.
 
 The swap log times the steps apart: `RELOAD_LIBRARY_HELD` carries the
 wait for the hold (`wait_us`), `RELOAD_LIBRARY_PUBLISHED` the wait for

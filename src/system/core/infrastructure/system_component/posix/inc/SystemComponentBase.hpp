@@ -315,8 +315,12 @@ public:
    * component cannot reach a block the hook is writing and a hook that
    * looks its own component up finds the instance it replaces; and the
    * task thread runs no action and delivers no queued command. Commands
-   * the hook posts are delivered in the cycle that publishes the
-   * replacement. The tasks of other components keep running: what the
+   * the hook posts stay queued until the task thread delivers commands
+   * again, at a cycle's command drain after the replacement is
+   * published or refused. A refusal after the hook undoes nothing the
+   * hook did outside its instance: if the system runs on, its commands
+   * are delivered all the same, those for the component to the instance
+   * that stays. The tasks of other components keep running: what the
    * hook reads or writes of another component, through the registry or
    * otherwise, and what it shares with them by any other route than the
    * registry, is the component's to make safe.
