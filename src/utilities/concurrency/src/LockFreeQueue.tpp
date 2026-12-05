@@ -9,6 +9,7 @@
  * (requires power-of-two capacity).
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <new>
 #include <utility>
@@ -29,6 +30,13 @@ LockFreeQueue<T>::LockFreeQueue(std::size_t capacity, std::size_t firstIndex)
               }),
       head_(firstIndex), tail_(firstIndex) {
   static_assert(std::is_default_constructible_v<T>, "T must be default-constructible");
+  static_assert(sizeof(Cell) % cache::CACHE_LINE_SIZE == 0 &&
+                    alignof(Cell) % cache::CACHE_LINE_SIZE == 0,
+                "a cell is a whole number of cache lines");
+  static_assert(offsetof(LockFreeQueue, head_) % cache::CACHE_LINE_SIZE == 0 &&
+                    offsetof(LockFreeQueue, tail_) % cache::CACHE_LINE_SIZE == 0 &&
+                    offsetof(LockFreeQueue, tail_) > offsetof(LockFreeQueue, head_),
+                "each cursor starts a cache line of its own");
 }
 
 template <class T>

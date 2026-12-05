@@ -8,6 +8,7 @@
  * its last observation no longer shows any.
  */
 
+#include <cstddef>
 #include <utility>
 
 namespace apex {
@@ -20,6 +21,15 @@ SPSCQueue<T>::SPSCQueue(std::size_t capacity, std::size_t firstIndex)
     : mask_(ringSlots(capacity) - 1), buffer_(mask_ + 1), head_(firstIndex), tailSeen_(firstIndex),
       tail_(firstIndex), headSeen_(firstIndex) {
   static_assert(std::is_default_constructible_v<T>, "T must be default-constructible");
+  static_assert(offsetof(SPSCQueue, head_) % cache::CACHE_LINE_SIZE == 0 &&
+                    offsetof(SPSCQueue, tail_) % cache::CACHE_LINE_SIZE == 0 &&
+                    offsetof(SPSCQueue, tail_) > offsetof(SPSCQueue, head_),
+                "each side's index starts a cache line of its own");
+  static_assert(
+      offsetof(SPSCQueue, tailSeen_) + sizeof(tailSeen_) <= offsetof(SPSCQueue, tail_) &&
+          offsetof(SPSCQueue, tailSeen_) - offsetof(SPSCQueue, head_) < cache::CACHE_LINE_SIZE &&
+          offsetof(SPSCQueue, headSeen_) - offsetof(SPSCQueue, tail_) < cache::CACHE_LINE_SIZE,
+      "each side's view of the other index is on its own line");
 }
 
 template <class T> template <class U> bool SPSCQueue<T>::push(U&& value) noexcept {

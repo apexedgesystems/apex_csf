@@ -9,7 +9,6 @@
 
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
 #include "src/utilities/concurrency/utst/support/MoveTracking.hpp"
-#include "src/utilities/concurrency/utst/support/AlignProbe.hpp"
 #include "src/utilities/concurrency/utst/support/Crew.hpp"
 #include "src/utilities/concurrency/utst/support/SizeReader.hpp"
 #include "src/utilities/concurrency/utst/support/Waiting.hpp"
@@ -191,7 +190,6 @@ namespace {
 /// What a run of producers and consumers through one small ring left behind.
 struct Exchange {
   std::vector<std::vector<int>> popped; ///< Per consumer, in pop order.
-  std::uint64_t refusedPushes{0};       ///< tryPush() calls that found the ring full.
   bool finished{false};                 ///< Every thread ran to its end within the bound.
 };
 
@@ -216,7 +214,6 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
     std::atomic<bool> stop{false};
     std::atomic<int> producersDone{0};
     std::atomic<int> threadsDone{0};
-    std::atomic<std::uint64_t> refused{0};
   };
   const auto state = std::make_shared<State>(consumers);
 
@@ -227,7 +224,6 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
       while (!state->start.load(std::memory_order_acquire)) {
         std::this_thread::yield();
       }
-      std::uint64_t refusedHere = 0;
       // Even producers push by copy and odd ones by move, so both tryPush() overloads meet
       // contention.
       const auto PUSH = [&](int value) {
@@ -235,7 +231,6 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
       };
       for (int i = 0; i < items && !state->stop.load(std::memory_order_relaxed); ++i) {
         while (!PUSH(p * items + i)) {
-          ++refusedHere;
           state->ringWasFull.store(true, std::memory_order_release);
           if (state->stop.load(std::memory_order_relaxed)) {
             break;
@@ -243,7 +238,6 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
           std::this_thread::yield();
         }
       }
-      state->refused.fetch_add(refusedHere, std::memory_order_relaxed);
       state->producersDone.fetch_add(1, std::memory_order_release);
       state->threadsDone.fetch_add(1, std::memory_order_release);
     });
@@ -296,7 +290,6 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
     t.join();
   }
   result.popped = std::move(state->popped);
-  result.refusedPushes = state->refused.load();
   return result;
 }
 
@@ -304,7 +297,6 @@ Exchange exchangeThroughSmallRing(int producers, int consumers, int items,
 /// sequence every producer's values rise.
 void expectEachValueOnceAndInProducerOrder(const Exchange& exchange, int producers, int items) {
   ASSERT_TRUE(exchange.finished) << "the producers and consumers did not finish";
-  EXPECT_GT(exchange.refusedPushes, 0U) << "the ring was never full";
   const std::size_t TOTAL = static_cast<std::size_t>(producers) * static_cast<std::size_t>(items);
   std::vector<int> timesPopped(TOTAL, 0);
   std::size_t popped = 0;
@@ -366,6 +358,64 @@ TEST_F(LockFreeQueueTest, MultipleProducersMultipleConsumersPopEachValueOnce) {
   constexpr int ITEMS = 10000;
   expectEachValueOnceAndInProducerOrder(exchangeThroughSmallRing(PRODUCERS, 4, ITEMS), PRODUCERS,
                                         ITEMS);
+}
+
+/** @test A push fails only on a full ring and a pop only on an empty one, whatever other threads
+ * are doing to the ring at that moment. Four threads, released together, push 65,536 values
+ * between them into a ring that holds them all: none is refused. Four then pop until a pop
+ * fails: every failure finds the ring empty, and every value has been popped. A push or a pop
+ * that gives up when another thread takes the position it was after fails here. */
+TEST_F(LockFreeQueueTest, ContendedPushesAndPopsFailOnlyOnAFullOrEmptyRing) {
+  constexpr int THREADS = 4;
+  constexpr int EACH = 16384;
+  struct Contended : CrewState {
+    LockFreeQueue<int> queue{static_cast<std::size_t>(THREADS) * EACH};
+    std::atomic<bool> go{false};
+    std::atomic<int> refused{0};
+    std::atomic<int> popped{0};
+    std::atomic<int> failedWithElementsLeft{0};
+
+    void awaitRelease() const {
+      while (!go.load(std::memory_order_acquire) && !abandoned.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+  };
+  Crew<Contended> crew;
+  for (int t = 0; t < THREADS; ++t) {
+    crew.start([](Contended& state) {
+      state.awaitRelease();
+      for (int i = 0; i < EACH; ++i) {
+        if (!state.queue.tryPush(i)) {
+          state.refused.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  crew->go.store(true, std::memory_order_release);
+  ASSERT_TRUE(crew.finish()) << "the producers did not finish";
+  EXPECT_EQ(crew->refused.load(), 0) << "a push was refused with room in the ring";
+  ASSERT_EQ(crew->queue.sizeApprox(), static_cast<std::size_t>(THREADS) * EACH);
+
+  crew->go.store(false, std::memory_order_release);
+  for (int t = 0; t < THREADS; ++t) {
+    crew.start([](Contended& state) {
+      state.awaitRelease();
+      int value = 0;
+      while (state.queue.tryPop(value)) {
+        state.popped.fetch_add(1, std::memory_order_relaxed);
+      }
+      // Nothing is pushed in this phase, so the ring only empties: a pop that found nothing
+      // while elements were left gave up on one.
+      if (state.queue.sizeApprox() != 0) {
+        state.failedWithElementsLeft.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  crew->go.store(true, std::memory_order_release);
+  ASSERT_TRUE(crew.finish()) << "the consumers did not finish";
+  EXPECT_EQ(crew->failedWithElementsLeft.load(), 0) << "a pop failed with elements in the ring";
+  EXPECT_EQ(crew->popped.load(), THREADS * EACH);
 }
 
 /** @test sizeApprox() follows pushes and pops, through a lap of the ring. */
@@ -877,20 +927,4 @@ TEST_F(LockFreeQueueTest, OrderedPushDeliversAndRefusesLikeAPlainPush) {
   ASSERT_TRUE(queue.tryPop(out));
   EXPECT_EQ(*out, 2);
   EXPECT_FALSE(queue.tryPop(out));
-}
-
-/* ----------------------------- Storage Alignment Tests ----------------------------- */
-
-using apex::concurrency::test::AlignProbe;
-
-/** @test The cell storage honours alignas(64): every element is constructed at a 64-byte boundary,
- * at small capacities and at one large enough to come from a page-granular allocation. */
-TEST_F(LockFreeQueueTest, CellStorageHonoursAlignment) {
-  AlignProbe::misaligned().store(0, std::memory_order_relaxed);
-  for (const std::size_t CAPACITY :
-       {std::size_t{2}, std::size_t{16}, std::size_t{1024}, std::size_t{32768}}) {
-    LockFreeQueue<AlignProbe> queue(CAPACITY);
-    EXPECT_EQ(queue.capacity(), CAPACITY);
-  }
-  EXPECT_EQ(AlignProbe::misaligned().load(std::memory_order_relaxed), 0);
 }

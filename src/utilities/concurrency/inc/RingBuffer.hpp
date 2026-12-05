@@ -11,7 +11,8 @@
  *  - API compatible with SPSCQueue and LockFreeQueue.
  *
  * Requirements:
- *  - Capacity >= 2 (rounded up to power-of-two internally).
+ *  - Capacity >= 2. The buffer holds one less than a power of two: the smallest such count
+ *    that is at least the request.
  *  - T must be default-constructible and move-assignable: every slot holds a T from
  *    construction, and a push assigns into it.
  *  - NOT thread-safe: Use SPSCQueue or LockFreeQueue for multi-threaded access.
@@ -52,7 +53,8 @@ template <class T> class alignas(2 * sizeof(std::size_t)) RingBuffer {
 public:
   /**
    * @brief Construct a buffer with fixed capacity.
-   * @param capacity Minimum buffer size (rounded up to power-of-two, minimum 2).
+   * @param capacity Fewest elements the buffer must hold (at least 2). It holds one less than
+   *        a power of two.
    * @throws std::bad_array_new_length when the ring cannot be sized for `capacity`,
    *         std::bad_alloc when its allocation fails, and whatever T's default constructor
    *         throws; nothing is left allocated.
@@ -133,8 +135,11 @@ public:
   [[nodiscard]] std::size_t capacity() const noexcept { return mask_; }
 
   /**
-   * @brief Clear all elements from buffer.
-   * @note RT-safe: O(1) (just resets pointers).
+   * @brief Empty the buffer.
+   *
+   * The elements it held are not destroyed or reset: each stays in its slot
+   * until a later push assigns over it or the buffer is destroyed.
+   * @note RT-safe: O(1), resets the two indices.
    */
   void clear() noexcept {
     head_ = 0;

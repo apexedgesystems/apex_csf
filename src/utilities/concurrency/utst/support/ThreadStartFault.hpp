@@ -6,8 +6,9 @@
  *        pthread_create, so a chosen creation fails with EAGAIN while the
  *        earlier ones start for real and are tallied, including whether each
  *        ran to its end. It also replaces the plain operator new, so a chosen
- *        allocation of one thread throws std::bad_alloc. Nothing in the
- *        library knows about either.
+ *        allocation of one thread throws std::bad_alloc, and the aligned
+ *        array forms, so a case can tell that every aligned block it was
+ *        given came back. Nothing in the library knows about any of it.
  *
  * The interposition is a definition of pthread_create in the executable,
  * which the dynamic linker binds ahead of libc's for every shared object in
@@ -60,6 +61,10 @@ void countAllocations() noexcept;
 /// Allocations go through uncounted again.
 /// @return The calling thread's allocations since it armed or began counting.
 std::size_t disarmAllocationFailure() noexcept;
+
+/// Blocks from the aligned array operator new that have not been released, over the whole
+/// process. Zero where the seam is absent.
+[[nodiscard]] long alignedArraysLive() noexcept;
 
 } // namespace test
 } // namespace concurrency

@@ -102,7 +102,7 @@ public:
   /**
    * @brief Check if queue is empty (consumer only, approximate).
    * @return True if queue appears empty.
-   * @note RT-safe: Single atomic load.
+   * @note RT-safe: Two atomic loads.
    */
   [[nodiscard]] bool empty() const noexcept;
 

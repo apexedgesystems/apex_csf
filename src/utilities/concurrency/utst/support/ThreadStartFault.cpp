@@ -89,6 +89,12 @@ AllocationFault& allocationFault() noexcept {
   return fault;
 }
 
+/// Aligned array blocks handed out and not yet released.
+std::atomic<long>& alignedArrays() noexcept {
+  static std::atomic<long> live{0};
+  return live;
+}
+
 } // namespace detail
 
 void armAllocationFailure(std::size_t nth) noexcept { detail::allocationFault() = {nth, 0, true}; }
@@ -100,6 +106,8 @@ std::size_t disarmAllocationFailure() noexcept {
   detail::allocationFault() = {};
   return MADE;
 }
+
+long alignedArraysLive() noexcept { return detail::alignedArrays().load(); }
 
 } // namespace test
 } // namespace concurrency
@@ -158,7 +166,7 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 
 // The plain operator new, with the calling thread's seam in front of malloc.
 // The array form and the nothrow forms reach it through the library's
-// defaults; the aligned forms are not replaced.
+// defaults; of the aligned forms only the array ones below are replaced.
 void* operator new(std::size_t size) {
   apex::concurrency::test::detail::AllocationFault& fault =
       apex::concurrency::test::detail::allocationFault();
@@ -173,5 +181,29 @@ void* operator new(std::size_t size) {
 
 void operator delete(void* block) noexcept { std::free(block); }
 void operator delete(void* block, std::size_t /*size*/) noexcept { std::free(block); }
+
+// The aligned array forms, counted out and back in.
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+  void* block = nullptr;
+  const std::size_t ALIGNMENT = static_cast<std::size_t>(alignment) < sizeof(void*)
+                                    ? sizeof(void*)
+                                    : static_cast<std::size_t>(alignment);
+  if (posix_memalign(&block, ALIGNMENT, size != 0 ? size : 1) != 0) {
+    throw std::bad_alloc();
+  }
+  apex::concurrency::test::detail::alignedArrays().fetch_add(1);
+  return block;
+}
+
+void operator delete[](void* block, std::align_val_t /*alignment*/) noexcept {
+  if (block != nullptr) {
+    apex::concurrency::test::detail::alignedArrays().fetch_sub(1);
+    std::free(block);
+  }
+}
+
+void operator delete[](void* block, std::size_t /*size*/, std::align_val_t alignment) noexcept {
+  operator delete[](block, alignment);
+}
 
 #endif // APEX_THREAD_START_FAULT

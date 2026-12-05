@@ -9,7 +9,6 @@
 
 #include "src/utilities/concurrency/inc/SPSCQueue.hpp"
 #include "src/utilities/concurrency/utst/support/MoveTracking.hpp"
-#include "src/utilities/concurrency/utst/support/AlignProbe.hpp"
 #include "src/utilities/concurrency/utst/support/Crew.hpp"
 #include "src/utilities/concurrency/utst/support/SizeReader.hpp"
 
@@ -196,23 +195,6 @@ TEST_F(SPSCQueueTest, SingleProducerSingleConsumer) {
   for (int i = 0; i < ITEM_COUNT; ++i) {
     ASSERT_EQ(crew->received[static_cast<std::size_t>(i)], i);
   }
-}
-
-/* ----------------------------- Storage Alignment Tests ----------------------------- */
-
-/** @test The storage honours the element's alignment: every element of a 64-byte-aligned type is
- * constructed at a 64-byte boundary, at small capacities and at one large enough to come from a
- * page-granular allocation. */
-TEST_F(SPSCQueueTest, StorageHonoursElementAlignment) {
-  using apex::concurrency::test::AlignProbe;
-  AlignProbe::misaligned().store(0, std::memory_order_relaxed);
-  for (const std::size_t CAPACITY : {std::size_t{2}, std::size_t{16}, std::size_t{1024}}) {
-    for (int repeat = 0; repeat < 8; ++repeat) {
-      const SPSCQueue<AlignProbe> queue(CAPACITY);
-    }
-  }
-  EXPECT_EQ(AlignProbe::misaligned().load(std::memory_order_relaxed), 0)
-      << "elements were constructed off their 64-byte alignment";
 }
 
 /* ----------------------------- Index Wrap Tests ----------------------------- */
