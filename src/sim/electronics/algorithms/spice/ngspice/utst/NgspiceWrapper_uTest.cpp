@@ -218,9 +218,10 @@ TEST_F(NgspiceWrapperTest, VersionIsTheLinkedLibrarys) {
   for (std::size_t i = prefix.size(); i < version.size(); ++i) {
     EXPECT_NE(std::isdigit(static_cast<unsigned char>(version[i])), 0) << version;
   }
-#ifdef APEX_NGSPICE_PACKAGE_VERSION
-  EXPECT_EQ(version, prefix + APEX_NGSPICE_PACKAGE_VERSION);
-#endif
+  const std::string packageVersion = APEX_NGSPICE_PACKAGE_VERSION;
+  if (!packageVersion.empty()) {
+    EXPECT_EQ(version, prefix + packageVersion);
+  }
   // Asking does not disturb a circuit or what was heard of it.
   solveDivider(wrapper);
   EXPECT_EQ(wrapper.getVersion(), version);
