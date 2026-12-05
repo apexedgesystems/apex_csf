@@ -1163,7 +1163,6 @@ describe that host and build. No figure here is a budget.
 | `SpinLock` lock and unlock              | 10.9 ns | 92M/s  | 0.1% |
 | `Semaphore` tryAcquire and release      | 23 ns   | 43M/s  | 0.4% |
 | `Latch::tryWait()` on a triggered latch | 8.6 ns  | 117M/s | 0.1% |
-| `Barrier::generation()`                 | 2.3 ns  | 433M/s | 0.1% |
 
 `Latch::tryWait()` on a triggered latch takes the mutex; on a latch that is
 still counting it is one atomic load.
@@ -1208,10 +1207,6 @@ does either.
 The query reads two counts per worker, so its cost grows with the worker
 count; that is the price of each task no longer writing a line all workers
 share. A caller pays it once per look, not per task.
-
-The benchmark also has an enqueue case with live workers
-(`EnqueueToLiveWorkers`). Its figure follows the relative speed of the
-producer and the workers, not the cost of an enqueue, and has no row here.
 
 ### Footprint
 

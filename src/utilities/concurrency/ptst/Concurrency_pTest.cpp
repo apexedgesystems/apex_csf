@@ -11,12 +11,11 @@
  *  - Semaphore tryAcquire/release (uncontended, and contended with fewer
  *    permits than threads)
  *  - Latch round of four threads and tryWait on a triggered latch
- *  - Barrier phase of four threads and generation query
+ *  - Barrier phase of four threads
  *  - ThreadPool / ThreadPoolLockFree enqueue cost with busy workers, time
  *    from an enqueue to the task starting on a sleeping worker, drain time
- *    per queued task (one and four workers), the cost of an enqueue the full
- *    ring refuses, and an enqueue diagnostic with live workers whose regime
- *    is not fixed
+ *    per queued task (one and four workers), and the cost of an enqueue the
+ *    full ring refuses
  *  - ThreadPoolLockFree threadsRunning() with parked workers and with task
  *    chains running
  *  - Both pools' cost of a task's whole trip through a queue that stays in
@@ -29,6 +28,11 @@
  * lines come from the measured call rate. The contention cases run
  * `--threads N` threads, four when the flag is not given; their threads start
  * before the measurement, and their figure is one thread's time per operation.
+ *
+ * Every case checks that the operations it timed did what its name says: a
+ * push was accepted, a refusal refused, a queued task ran. A case that
+ * cannot fail that way (a blocking call that returns only when it is done)
+ * says so in its comment.
  *
  * Usage:
  *   ./Concurrency_PTEST --csv results.csv
@@ -95,6 +99,11 @@ double nsPerOp(const ub::PerfResult& result, double opsPerCall = 1.0) {
   return (OPS_PER_SECOND > 0.0) ? 1e9 / OPS_PER_SECOND : 0.0;
 }
 
+/// Calls a throughput loop makes to its operation: `cycles()` in each of `repeats()` repeats.
+std::size_t timedCalls(const ub::PerfCase& perf) {
+  return static_cast<std::size_t>(perf.cycles()) * static_cast<std::size_t>(perf.repeats());
+}
+
 /// Waits for `ready()` without sleeping on it. The core is offered between
 /// looks, so the wait also ends when threads outnumber cores.
 template <class Ready> void spinUntil(Ready ready) {
@@ -111,6 +120,14 @@ struct ContendedRounds {
   apex::concurrency::cache::AlignCl<std::atomic<std::uint64_t>> opened{0}; ///< Rounds opened.
   apex::concurrency::cache::AlignCl<std::atomic<int>> reported{0};  ///< Threads done this round.
   apex::concurrency::cache::AlignCl<std::atomic<bool>> stop{false}; ///< Ends the crew.
+  apex::concurrency::cache::AlignCl<std::atomic<std::uint64_t>> succeeded{0}; ///< Operations.
+};
+
+/// A contended case's timing with what its operations did.
+struct ContendedResult {
+  ub::PerfResult perf;
+  std::uint64_t attempted{0}; ///< Operations run, the warmup round included.
+  std::uint64_t succeeded{0}; ///< Those of them that returned true.
 };
 
 /**
@@ -124,8 +141,11 @@ struct ContendedRounds {
  * The harness divides a round's time by `cycles()`: the result is the time one thread takes for
  * one operation of its own while the others run theirs, and `threads()` operations complete in
  * that time across the crew.
+ *
+ * `op` returns whether it did what the case times. A thread counts its own successes in a local
+ * and adds them to the shared total once a round, after its last operation.
  */
-template <class Op> ub::PerfResult measureContended(ub::PerfCase& perf, Op op, const char* label) {
+template <class Op> ContendedResult measureContended(ub::PerfCase& perf, Op op, const char* label) {
   const int THREADS = perf.threads();
   const int CYCLES = perf.cycles();
   ContendedRounds rounds;
@@ -144,9 +164,11 @@ template <class Op> ub::PerfResult measureContended(ub::PerfCase& perf, Op op, c
           return;
         }
         ++seen;
+        std::uint64_t succeeded = 0;
         for (int i = 0; i < CYCLES; ++i) {
-          op();
+          succeeded += op() ? 1U : 0U;
         }
+        rounds.succeeded.value.fetch_add(succeeded, std::memory_order_relaxed);
         rounds.reported.value.fetch_add(1, std::memory_order_release);
       }
     });
@@ -159,13 +181,17 @@ template <class Op> ub::PerfResult measureContended(ub::PerfCase& perf, Op op, c
   };
 
   ROUND(); // warmup
-  const ub::PerfResult RESULT = perf.measured(ROUND, label);
+  ContendedResult result;
+  result.perf = perf.measured(ROUND, label);
 
   rounds.stop.value.store(true, std::memory_order_release);
   for (std::thread& member : crew) {
     member.join();
   }
-  return RESULT;
+  result.attempted = static_cast<std::uint64_t>(THREADS) * static_cast<std::uint64_t>(CYCLES) *
+                     (static_cast<std::uint64_t>(perf.repeats()) + 1);
+  result.succeeded = rounds.succeeded.value.load(std::memory_order_acquire);
+  return result;
 }
 
 /* ----------------------------- Pool drain ----------------------------- */
@@ -324,16 +350,19 @@ void measureEnqueueFromProducers(ub::PerfCase& perf, Pool& pool, int workers) {
   spinUntil([&] { return gate.held.load(std::memory_order_acquire) == workers; });
 
   std::atomic<std::size_t> ran{0};
-  const ub::PerfResult RESULT = measureContended(
-      perf, [&] { (void)pool.tryEnqueue("task", DelegateU8{&countRun, &ran}); }, "enqueue");
+  const ContendedResult RESULT = measureContended(
+      perf,
+      [&] { return pool.tryEnqueue("task", DelegateU8{&countRun, &ran}) == PoolStatus::SUCCESS; },
+      "enqueue");
 
   openGate(gate);
   pool.shutdown();
 
+  EXPECT_EQ(RESULT.succeeded, RESULT.attempted) << "the pool refused an offered task";
   EXPECT_EQ(ran.load(std::memory_order_acquire), producerTasks(perf))
       << "an offered task did not run";
   std::printf("\n%s (%d producers, %d busy workers): %.1f ns per enqueue of one producer\n",
-              perf.testName().c_str(), perf.threads(), workers, nsPerOp(RESULT));
+              perf.testName().c_str(), perf.threads(), workers, nsPerOp(RESULT.perf));
 }
 
 /* ----------------------------- Pool enqueue ----------------------------- */
@@ -345,7 +374,9 @@ void measureEnqueueFromProducers(ub::PerfCase& perf, Pool& pool, int workers) {
  * `cycles()` enqueues and nothing beside them: no worker takes a task, goes
  * idle or uses a core while the producer runs. The queued tasks run when the gate
  * opens at the end. The lock-free pool's ring is sized for all of them, so
- * each cell is written once and not reused.
+ * each cell is written once and not reused. The mutex pool's queue grows
+ * through the measurement: with libstdc++ it allocates a block for every 21
+ * tasks, and that allocation's share is in its figure.
  */
 template <class Pool> void measureEnqueueToBusyPool(ub::PerfCase& perf, Pool& pool, int workers) {
   ASSERT_TRUE(pool.isValid());
@@ -380,67 +411,6 @@ template <class Pool> void measureEnqueueToBusyPool(ub::PerfCase& perf, Pool& po
   EXPECT_EQ(refused, 0U) << "the pool refused part of the workload";
   std::printf("\n%s (%d busy workers): %.0f enqueues/s (%.1f ns per enqueue)\n",
               perf.testName().c_str(), workers, RESULT.callsPerSecond, nsPerOp(RESULT));
-}
-
-/// The workers' count of finished tasks, on a cache line of its own. Next to
-/// a variable the producer writes, every task would move that line between
-/// the two threads and the case would time that exchange instead of the pool.
-struct alignas(apex::concurrency::cache::CACHE_LINE_SIZE) CompletionCount {
-  std::atomic<std::size_t> value{0};
-
-  static std::uint8_t add(void* context) noexcept {
-    static_cast<CompletionCount*>(context)->value.fetch_add(1, std::memory_order_relaxed);
-    return 0;
-  }
-};
-
-/**
- * @brief Producer cost of an enqueue attempt while the workers take the tasks (diagnostic).
- *
- * One producer submits tasks that only count themselves to live workers. The
- * regime this settles in is not fixed. Workers that keep up leave the queue
- * empty and look for work between tasks, on the memory the producer writes
- * next; workers that fall behind leave a backlog and stay off it; a bounded
- * ring that fills refuses attempts. The figure follows the relative speed of
- * the two sides, so a change to either moves it without the cost of an
- * enqueue having changed. Read it with its accepted share and as a
- * description of this one workload; judge a change by EnqueueToBusyPool,
- * WakeLatency and the drain cases, whose regimes are fixed.
- */
-template <class Pool>
-void measureEnqueueToLiveWorkers(ub::PerfCase& perf, Pool& pool, int workers) {
-  ASSERT_TRUE(pool.isValid());
-
-  CompletionCount completed;
-  const DelegateU8 TASK{&CompletionCount::add, &completed};
-  std::size_t accepted = 0;
-  const auto ATTEMPT = [&] {
-    if (pool.tryEnqueue("task", TASK) == PoolStatus::SUCCESS) {
-      ++accepted;
-    }
-  };
-  const auto WAIT_FOR_ACCEPTED = [&] {
-    spinUntil([&] { return completed.value.load(std::memory_order_acquire) == accepted; });
-  };
-
-  perf.warmup([&] {
-    for (int i = 0; i < perf.cycles() / 10; ++i) {
-      ATTEMPT();
-    }
-    WAIT_FOR_ACCEPTED();
-  });
-  const std::size_t WARMUP = accepted;
-
-  const ub::PerfResult RESULT = perf.throughputLoop(ATTEMPT, "enqueue");
-  WAIT_FOR_ACCEPTED();
-  pool.shutdown();
-
-  const std::size_t ATTEMPTS =
-      static_cast<std::size_t>(perf.cycles()) * static_cast<std::size_t>(perf.repeats());
-  std::printf("\n%s (%d live workers): %.1f ns per attempt, %zu of %zu attempts accepted, "
-              "%zu tasks completed\n",
-              perf.testName().c_str(), workers, nsPerOp(RESULT), accepted - WARMUP, ATTEMPTS,
-              completed.value.load(std::memory_order_acquire) - WARMUP);
 }
 
 /* ----------------------------- Pool round trip ----------------------------- */
@@ -635,8 +605,7 @@ template <class Pool> void measureInFlightQueryBusy(ub::PerfCase& perf, Pool& po
 
   EXPECT_TRUE(queued) << "the pool refused the recirculating tasks";
   EXPECT_EQ(LOST, 0U) << "a task chain ended during the measurement";
-  const std::size_t QUERIES =
-      static_cast<std::size_t>(perf.cycles()) * static_cast<std::size_t>(perf.repeats());
+  const std::size_t QUERIES = timedCalls(perf);
   std::printf("\n%s (%d task chains on %d workers): %.1f ns per query, %zu of %zu saw a task "
               "in flight, %zu re-enqueues refused as full and retried\n",
               perf.testName().c_str(), workers, workers, nsPerOp(RESULT), busy, QUERIES, RETRIED);
@@ -728,8 +697,7 @@ PERF_TEST(Harness, EmptyOperation) {
 /**
  * @brief Single-threaded LockFreeQueue throughput.
  *
- * Measures push/pop cycle performance without contention.
- * This establishes the baseline lock-free overhead.
+ * A push and a pop on one thread: the queue's cost with no other thread on its lines.
  */
 PERF_TEST(LockFreeQueue, SingleThreadThroughput) {
   UB_PERF_GUARD(perf);
@@ -745,15 +713,18 @@ PERF_TEST(LockFreeQueue, SingleThreadThroughput) {
   });
 
   volatile int sink = 0;
+  std::size_t pairs = 0;
   auto result = perf.throughputLoop(
       [&] {
-        (void)queue.tryPush(42);
+        const bool PUSHED = queue.tryPush(42);
         int out = 0;
-        (void)queue.tryPop(out);
+        const bool POPPED = queue.tryPop(out);
+        pairs += static_cast<std::size_t>(PUSHED & POPPED);
         sink = out;
       },
       "push_pop");
 
+  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
   std::printf("\nLockFreeQueue single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n",
               result.callsPerSecond, nsPerOp(result));
 }
@@ -764,25 +735,43 @@ PERF_TEST(LockFreeQueue, SingleThreadThroughput) {
  * Every thread pushes and pops on one queue. The threads share nothing else:
  * a counter of their own would put a second contended line beside the queue's
  * cursors and the case would time both.
+ *
+ * A thread that pushed pops until it gets an element, its own or another's: a pop can fail
+ * while the producer ahead of it is still storing, and an element left behind each time would
+ * fill the ring over a long run and turn the case into one that times refused pushes. A push is
+ * refused only at a cell a consumer still holds; the case prints how many were.
  */
 PERF_TEST(LockFreeQueue, MPMCContention) {
   UB_PERF_GUARD(perf);
 
   LockFreeQueue<int> queue(4096);
 
-  const ub::PerfResult RESULT = measureContended(
+  const ContendedResult RESULT = measureContended(
       perf,
       [&] {
-        if (queue.tryPush(42)) {
-          int out = 0;
-          (void)queue.tryPop(out);
+        if (!queue.tryPush(42)) {
+          return false;
         }
+        int out = 0;
+        std::size_t misses = 0;
+        while (!queue.tryPop(out)) {
+          if (++misses == RETRIES_BEFORE_YIELD) {
+            std::this_thread::yield();
+            misses = 0;
+          }
+        }
+        return true;
       },
       "mpmc");
 
   std::printf("\nLockFreeQueue MPMC (%d threads): %.1f ns per push+pop of one thread, "
               "%.0f pairs/s across the threads\n",
-              perf.threads(), nsPerOp(RESULT), RESULT.callsPerSecond * perf.threads());
+              perf.threads(), nsPerOp(RESULT.perf), RESULT.perf.callsPerSecond * perf.threads());
+  std::printf("%llu of %llu pushes accepted, each followed by a pop\n",
+              static_cast<unsigned long long>(RESULT.succeeded),
+              static_cast<unsigned long long>(RESULT.attempted));
+  EXPECT_GT(RESULT.succeeded, 0U);
+  EXPECT_EQ(queue.sizeApprox(), 0U) << "an element was pushed and never popped";
 }
 
 /**
@@ -851,15 +840,18 @@ PERF_TEST(SPSCQueue, SingleThreadThroughput) {
   });
 
   volatile int sink = 0;
+  std::size_t pairs = 0;
   auto result = perf.throughputLoop(
       [&] {
-        (void)queue.tryPush(42);
+        const bool PUSHED = queue.tryPush(42);
         int out = 0;
-        (void)queue.tryPop(out);
+        const bool POPPED = queue.tryPop(out);
+        pairs += static_cast<std::size_t>(PUSHED & POPPED);
         sink = out;
       },
       "push_pop");
 
+  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
   std::printf("\nSPSCQueue single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n",
               result.callsPerSecond, nsPerOp(result));
 }
@@ -926,8 +918,7 @@ PERF_TEST(SPSCQueue, ProducerConsumer) {
 /**
  * @brief Single-threaded RingBuffer throughput.
  *
- * Measures push/pop cycle without any synchronization overhead.
- * This is the fastest possible queue - zero atomics.
+ * A push and a pop on the queue that has no atomics.
  */
 PERF_TEST(RingBuffer, SingleThreadThroughput) {
   UB_PERF_GUARD(perf);
@@ -943,15 +934,18 @@ PERF_TEST(RingBuffer, SingleThreadThroughput) {
   });
 
   volatile int sink = 0;
+  std::size_t pairs = 0;
   auto result = perf.throughputLoop(
       [&] {
-        (void)buffer.tryPush(42);
+        const bool PUSHED = buffer.tryPush(42);
         int out = 0;
-        (void)buffer.tryPop(out);
+        const bool POPPED = buffer.tryPop(out);
+        pairs += static_cast<std::size_t>(PUSHED & POPPED);
         sink = out;
       },
       "push_pop");
 
+  EXPECT_EQ(pairs, timedCalls(perf)) << "a push or a pop was refused";
   std::printf("\nRingBuffer single-thread: %.0f push+pop pairs/s (%.1f ns per pair)\n",
               result.callsPerSecond, nsPerOp(result));
 }
@@ -961,7 +955,9 @@ PERF_TEST(RingBuffer, SingleThreadThroughput) {
 /**
  * @brief Uncontended SpinLock throughput.
  *
- * Measures lock/unlock cycle without contention.
+ * Measures lock/unlock cycle without contention. lock() returns only with the lock held, so
+ * the case has no refusal to count: it checks that every call ran its critical section and
+ * left the lock free. That the lock excludes is the contended case's check.
  */
 PERF_TEST(SpinLock, Uncontended) {
   UB_PERF_GUARD(perf);
@@ -975,7 +971,7 @@ PERF_TEST(SpinLock, Uncontended) {
     }
   });
 
-  volatile int sink = 0;
+  volatile std::size_t sink = 0;
   auto result = perf.throughputLoop(
       [&] {
         lock.lock();
@@ -984,6 +980,8 @@ PERF_TEST(SpinLock, Uncontended) {
       },
       "lock_unlock");
 
+  EXPECT_EQ(sink, timedCalls(perf));
+  EXPECT_FALSE(lock.isLocked());
   std::printf("\nSpinLock uncontended: %.0f lock+unlock pairs/s (%.1f ns per pair)\n",
               result.callsPerSecond, nsPerOp(result));
 }
@@ -1000,18 +998,20 @@ PERF_TEST(SpinLock, Contended) {
   SpinLock lock;
   long long counter = 0;
 
-  const ub::PerfResult RESULT = measureContended(
+  const ContendedResult RESULT = measureContended(
       perf,
       [&] {
         lock.lock();
         ++counter;
         lock.unlock();
+        return true;
       },
       "contended");
 
+  EXPECT_EQ(static_cast<std::uint64_t>(counter), RESULT.attempted) << "an increment was lost";
   std::printf("\nSpinLock contended (%d threads): %.1f ns per lock+unlock of one thread, "
               "%lld increments under the lock\n",
-              perf.threads(), nsPerOp(RESULT), counter);
+              perf.threads(), nsPerOp(RESULT.perf), counter);
 }
 
 /**
@@ -1025,17 +1025,19 @@ PERF_TEST(SpinLock, StdMutexReference) {
   std::mutex mutex;
   long long counter = 0;
 
-  const ub::PerfResult RESULT = measureContended(
+  const ContendedResult RESULT = measureContended(
       perf,
       [&] {
         const std::lock_guard<std::mutex> GUARD(mutex);
         ++counter;
+        return true;
       },
       "mutex");
 
+  EXPECT_EQ(static_cast<std::uint64_t>(counter), RESULT.attempted) << "an increment was lost";
   std::printf("\nstd::mutex contended (%d threads): %.1f ns per lock+unlock of one thread, "
               "%lld increments under the lock\n",
-              perf.threads(), nsPerOp(RESULT), counter);
+              perf.threads(), nsPerOp(RESULT.perf), counter);
 }
 
 /**
@@ -1070,27 +1072,32 @@ PERF_TEST(SpinLock, TryLockContended) {
   SpinLock lock;
   long long counter = 0;
 
-  const ub::PerfResult RESULT = measureContended(
+  const ContendedResult RESULT = measureContended(
       perf,
       [&] {
-        if (lock.tryLock()) {
-          ++counter;
-          lock.unlock();
+        if (!lock.tryLock()) {
+          return false;
         }
+        ++counter;
+        lock.unlock();
+        return true;
       },
       "try_lock");
 
+  EXPECT_GT(RESULT.succeeded, 0U);
+  EXPECT_EQ(static_cast<std::uint64_t>(counter), RESULT.succeeded)
+      << "the increments under the lock are not the tries that got it";
   std::printf("\nSpinLock tryLock contended (%d threads): %.1f ns per try of one thread, "
-              "%lld tries got the lock\n",
-              perf.threads(), nsPerOp(RESULT), counter);
+              "%llu of %llu tries got the lock\n",
+              perf.threads(), nsPerOp(RESULT.perf),
+              static_cast<unsigned long long>(RESULT.succeeded),
+              static_cast<unsigned long long>(RESULT.attempted));
 }
 
 /* ----------------------------- Semaphore Tests ----------------------------- */
 
 /**
- * @brief Uncontended Semaphore acquire/release throughput.
- *
- * Tests the atomic fast-path optimization.
+ * @brief Uncontended Semaphore tryAcquire and release: the path with no wait in it.
  */
 PERF_TEST(Semaphore, Uncontended) {
   UB_PERF_GUARD(perf);
@@ -1104,14 +1111,19 @@ PERF_TEST(Semaphore, Uncontended) {
     }
   });
 
-  volatile bool sink = false;
+  std::size_t refused = 0;
   auto result = perf.throughputLoop(
       [&] {
-        sink = sem.tryAcquire();
-        sem.release();
+        if (sem.tryAcquire()) {
+          sem.release();
+        } else {
+          ++refused;
+        }
       },
       "acquire_release");
 
+  EXPECT_EQ(refused, 0U);
+  EXPECT_EQ(sem.count(), 1000U);
   std::printf("\nSemaphore uncontended: %.0f acquire+release pairs/s (%.1f ns per pair)\n",
               result.callsPerSecond, nsPerOp(result));
 }
@@ -1129,17 +1141,23 @@ PERF_TEST(Semaphore, Contended) {
   const int PERMITS = std::max(1, perf.threads() / 2);
   Semaphore sem(static_cast<std::size_t>(PERMITS));
 
-  const ub::PerfResult RESULT = measureContended(
+  const ContendedResult RESULT = measureContended(
       perf,
       [&] {
-        if (sem.tryAcquire()) {
-          sem.release();
+        if (!sem.tryAcquire()) {
+          return false;
         }
+        sem.release();
+        return true;
       },
       "try_release");
 
-  std::printf("\nSemaphore contended (%d threads, %d permits): %.1f ns per try of one thread\n",
-              perf.threads(), PERMITS, nsPerOp(RESULT));
+  std::printf("\nSemaphore contended (%d threads, %d permits): %.1f ns per try of one thread, "
+              "%llu of %llu tries got a permit\n",
+              perf.threads(), PERMITS, nsPerOp(RESULT.perf),
+              static_cast<unsigned long long>(RESULT.succeeded),
+              static_cast<unsigned long long>(RESULT.attempted));
+  EXPECT_GT(RESULT.succeeded, 0U);
   EXPECT_EQ(sem.count(), static_cast<std::size_t>(PERMITS));
 }
 
@@ -1149,7 +1167,8 @@ PERF_TEST(Semaphore, Contended) {
  * The measuring thread releases one semaphore and blocks on the other; its partner does the
  * mirror image. A call is one round trip: two releases and two blocking acquires, each side
  * waiting until the other releases. This is the path with the wait and the wake in it, which the
- * try cases do not reach.
+ * try cases do not reach. acquire() returns only with a permit, so a trip that returned was
+ * handed over; both counts are zero again at the end.
  */
 PERF_TEST(Semaphore, HandOff) {
   UB_PERF_GUARD(perf);
@@ -1184,6 +1203,8 @@ PERF_TEST(Semaphore, HandOff) {
   toPartner.release();
   partner.join();
 
+  EXPECT_EQ(toPartner.count(), 0U);
+  EXPECT_EQ(toCaller.count(), 0U);
   std::printf("\nSemaphore hand-off: %.1f ns per round trip of two threads\n", nsPerOp(result));
 }
 
@@ -1195,9 +1216,12 @@ PERF_TEST(Semaphore, HandOff) {
  * Three helper threads live across the rounds and enter each round's latch
  * once it is published, so a round times the four arrivals and the wakes
  * and no thread creation. A latch is single use: every round has its own,
- * built before the measurement.
+ * built before the measurement. The figure is the time per round with the
+ * rounds back to back, not the delay from the last arrival to a waiter
+ * running. arriveAndWait() returns only once all four have arrived; every
+ * latch is checked to have triggered.
  */
-PERF_TEST(Latch, CountdownLatency) {
+PERF_TEST(Latch, Round) {
   UB_PERF_GUARD(perf);
 
   constexpr int PARTIES = 4;
@@ -1237,6 +1261,9 @@ PERF_TEST(Latch, CountdownLatency) {
     helper.join();
   }
 
+  EXPECT_EQ(next, ROUNDS);
+  EXPECT_TRUE(std::all_of(latches.begin(), latches.end(),
+                          [](const Latch& latch) { return latch.count() == 0; }));
   std::printf("\nLatch round (%d threads): %.0f rounds/s (%.1f us per round)\n", PARTIES,
               result.callsPerSecond, nsPerOp(result) / 1000.0);
 }
@@ -1258,9 +1285,10 @@ PERF_TEST(Latch, TryWaitThroughput) {
     }
   });
 
-  volatile bool sink = false;
-  auto result = perf.throughputLoop([&] { sink = latch.tryWait(); }, "tryWait");
+  std::size_t notReady = 0;
+  auto result = perf.throughputLoop([&] { notReady += latch.tryWait() ? 0U : 1U; }, "tryWait");
 
+  EXPECT_EQ(notReady, 0U);
   std::printf("\nLatch tryWait (triggered, mutex round trip): %.0f ops/s (%.1f ns/op)\n",
               result.callsPerSecond, nsPerOp(result));
 }
@@ -1287,7 +1315,8 @@ PERF_TEST(Latch, CountDown) {
  * Three helper threads arrive phase after phase; the measuring thread is the
  * fourth party, so one call is one phase. The helpers leave after the phase
  * whose number the measuring thread writes before it arrives for it, which
- * no helper can pass without that arrival.
+ * no helper can pass without that arrival. The barrier's generation at the
+ * end is the number of phases the measuring thread arrived for.
  */
 PERF_TEST(Barrier, PhaseThroughput) {
   UB_PERF_GUARD(perf);
@@ -1327,31 +1356,10 @@ PERF_TEST(Barrier, PhaseThroughput) {
   for (auto& helper : helpers) {
     helper.join();
   }
+  EXPECT_EQ(barrier.generation(), phases + 1);
 
   std::printf("\nBarrier phase (%d threads): %.0f phases/s (%.1f us per phase)\n", PARTIES,
               result.callsPerSecond, nsPerOp(result) / 1000.0);
-}
-
-/**
- * @brief Barrier generation query (lock-free fast-path).
- */
-PERF_TEST(Barrier, GenerationQuery) {
-  UB_PERF_GUARD(perf);
-
-  Barrier barrier(2);
-
-  perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      volatile std::size_t gen = barrier.generation();
-      (void)gen;
-    }
-  });
-
-  volatile std::size_t sink = 0;
-  auto result = perf.throughputLoop([&] { sink = barrier.generation(); }, "generation");
-
-  std::printf("\nBarrier generation() (lock-free): %.0f ops/s (%.1f ns/op)\n",
-              result.callsPerSecond, nsPerOp(result));
 }
 
 /* ----------------------------- ThreadPool Tests ----------------------------- */
@@ -1361,13 +1369,6 @@ PERF_TEST(ThreadPool, EnqueueToBusyPool) {
   UB_PERF_GUARD(perf);
   ThreadPool pool(4);
   measureEnqueueToBusyPool(perf, pool, 4);
-}
-
-/** @brief ThreadPool enqueue attempts while its four workers take the tasks (diagnostic). */
-PERF_TEST(ThreadPool, EnqueueToLiveWorkers) {
-  UB_PERF_GUARD(perf);
-  ThreadPool pool(4);
-  measureEnqueueToLiveWorkers(perf, pool, 4);
 }
 
 /** @brief ThreadPool time from an enqueue to the task starting on a sleeping worker. */
@@ -1412,14 +1413,6 @@ PERF_TEST(ThreadPoolLockFree, EnqueueToBusyPool) {
   UB_PERF_GUARD(perf);
   ThreadPoolLockFree pool(4, drainTasks(perf, 4));
   measureEnqueueToBusyPool(perf, pool, 4);
-}
-
-/** @brief ThreadPoolLockFree enqueue attempts while its four workers take the tasks (diagnostic).
- */
-PERF_TEST(ThreadPoolLockFree, EnqueueToLiveWorkers) {
-  UB_PERF_GUARD(perf);
-  ThreadPoolLockFree pool(4, 4096);
-  measureEnqueueToLiveWorkers(perf, pool, 4);
 }
 
 /** @brief ThreadPoolLockFree time from an enqueue to the task starting on a sleeping worker. */
