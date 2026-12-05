@@ -67,8 +67,9 @@ bool out = net.level(3); // false: a path to ground beats the load
 A transistor joins its two channel ends while its gate is high, or, for a
 P-channel transistor, while its gate is low. When a node changes, the
 transistors it gates open or close, and only the nodes they touch are
-looked at again, until nothing changes. The cost of a change is the number
-of nodes it reaches, not the size of the network.
+looked at again, until nothing changes. The work of a change follows what
+it reaches, not the size of the network: one evaluation for each node that
+is looked at, and each evaluation walks the group that node is joined to.
 
 ### How a level is decided
 
@@ -103,12 +104,25 @@ transistor strengths and ordered node sizes. Here:
   pull-down of like strength is decided low and is not flagged.
 - Charge sharing weighs capacitance: the group is high if the capacitance
   of its high nodes exceeds that of its low nodes, and low on a tie. In
-  the fuller model the largest node alone decides.
+  the fuller model node sizes are classes, and the states of the nodes of
+  the largest class in the group decide, whatever the smaller ones add up
+  to.
+- Nodes are settled one at a time, each seeing what the one before it
+  changed. The fuller model moves every node together, one step at a time,
+  from the states of the step before. With feedback the two can differ: a
+  cross-coupled pair that starts with both sides low takes one of its two
+  states here, and alternates there.
 
-Its levels are the fuller model's for ratioed nMOS with load pull-ups,
-for complementary logic with no fight, and for storage nodes whose
-capacitances differ clearly. Outside those, a circuit solver gives the
-answer this model cannot.
+So this is a model of its own, and its levels are the fuller model's only
+under conditions. For logic without feedback whose inputs are all driven
+and whose pull-ups never fight a pull-down of like strength, the levels it
+settles at are the same: ratioed nMOS gates with load pull-ups, and
+complementary gates. For shared charge they are the same where the
+group's largest nodes are all at one level and the nodes at that level
+outweigh all the others of the group together. How a circuit with
+feedback gets to its state, and what an undriven or fought node reads,
+are not the same. Where those matter a circuit solver gives the answer
+this model cannot.
 
 ---
 
@@ -131,12 +145,13 @@ static constexpr Node GROUND = 0;
 ```cpp
 SwitchNetwork(std::size_t nodeCount, Node supply);                    // NOT RT-safe: allocates
 void addSwitch(Node gate, Node a, Node b, bool closesOnLow = false);  // NOT RT-safe; before finish()
-void setCapacitance(Node node, double capacitance) noexcept;
+void setCapacitance(Node node, double capacitance) noexcept;         // 0 to MAX_CAPACITANCE
 void finish();                                                        // NOT RT-safe; once
 
 void hold(Node node, bool level) noexcept;   // RT-safe; call settle() afterwards
 void release(Node node) noexcept;            // RT-safe
-bool settle() noexcept;                      // RT-safe after finish(); false if still changing
+bool settle() noexcept;                      // RT-safe after finish(); false if nodes still wait
+bool settle(std::size_t evaluations) noexcept; // the same, with the caller's limit
 
 [[nodiscard]] bool level(Node node) const noexcept;
 [[nodiscard]] std::size_t eventCount() const noexcept;
@@ -144,21 +159,30 @@ bool settle() noexcept;                      // RT-safe after finish(); false if
 ```
 
 Node numbers are those of the network, the supply is a node other than
-ground, a capacitance is not negative, and `finish()` is called once,
-after the last `addSwitch()`. These are preconditions, checked by
-assertion in a debug build.
+ground, a capacitance is from 0 to `MAX_CAPACITANCE`, and `finish()` is
+called once, after the last `addSwitch()`. These are preconditions,
+checked by assertion in a debug build. `MAX_CAPACITANCE` is the largest
+double divided by 2^33, so that the capacitances of a group, however
+many nodes it has, add up to a finite number.
 
-`settle()` gives up after 200 evaluations per node and reports it; a
-network that oscillates does not hang the caller. The nodes still waiting
-stay queued, and the next call goes on from them.
+`settle()` makes at most `EVALUATIONS_PER_NODE` (200) evaluations for each
+node of the network and `settle(evaluations)` at most the number it is
+given. Either returns true if nothing is left waiting, also when its last
+evaluation was the last one needed, and false otherwise: a network that
+oscillates does not hang the caller. The nodes still waiting stay queued,
+and the next call goes on from them.
+
+A network is moved, not copied: `finish()` sets aside the room an
+evaluation works in, and a copy would come without it. A network that has
+been moved from is only assigned to or destroyed.
 
 #### Tests
 
-| Target                                              | What it covers                                                                              |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `TestSimElectronicsAlgorithmsSwitchlevel`           | Ratioed and complementary gates, storage and shared charge, held nodes, cross-coupled pairs |
-| `TestSimElectronicsAlgorithmsSwitchlevelAllocation` | Driving and settling allocate nothing, in a network that settles and in one that does not   |
-| `SwitchNetwork_PTEST`                               | The cost of an event: a change down a chain of inverters, a bus joined to 64 cells          |
+| Target                                              | What it covers                                                                                                         |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `TestSimElectronicsAlgorithmsSwitchlevel`           | Ratioed and complementary gates, storage and shared charge, held nodes, cross-coupled pairs                            |
+| `TestSimElectronicsAlgorithmsSwitchlevelAllocation` | Driving and settling allocate nothing: a network that settles, one that does not, a first large group, a moved network |
+| `SwitchNetwork_PTEST`                               | The cost of an event: a change down a chain of inverters, a bus joined to 64 cells                                     |
 
 ---
 
@@ -193,9 +217,17 @@ net.settle();
 Construction, `addSwitch` and `finish` allocate. `hold`, `release`,
 `level` and `settle` do not: the event queue has more slots than there are
 nodes and holds a node at most once, so it never grows, in a network that
-keeps changing as in one that settles. The cost of `settle` is the number
-of node evaluations, which `eventCount()` reports, and one call is bounded
-by 200 evaluations per node.
+keeps changing as in one that settles, and the room a group is collected
+in is set aside by `finish()` for a group of every node.
+
+One call of `settle` makes at most 200 evaluations for each node of the
+network, or the number the caller gives it. `eventCount()` counts
+evaluations. An evaluation is not a fixed amount of work: it walks the
+group the node is joined to and the transistors at that group's nodes, so
+its cost grows with both, up to the whole network for a group of every
+node. The limit bounds how many evaluations a call makes; the time of a
+call follows from the network's size as well, and is for the user to
+measure on the target.
 
 ---
 
