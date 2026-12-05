@@ -168,6 +168,12 @@ any such change is called out explicitly in its entry.
 
 ### Fixed
 
+- ngspice wrapper: a netlist ngspice could not read or read in part and an
+  analysis it did not solve are failures, not OK with another circuit's
+  values; libngspice is initialized once and holds one circuit, and
+  `getVersion()` is the linked library's. Breaking: `NgspiceWrapper` loses
+  a member; rebuild what links it
+  ([#216](https://github.com/apexedgesystems/apex_csf/pull/216)).
 - Transient solver: `run()` counts its steps (no extra sliver step), dense
   steps take any number of voltage sources, Newton steps that do not
   converge are counted and can be refused, the two-state factors follow
