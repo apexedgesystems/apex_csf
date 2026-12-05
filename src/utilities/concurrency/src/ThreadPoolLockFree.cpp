@@ -29,7 +29,7 @@ ThreadPoolLockFree::ThreadPoolLockFree(std::size_t numThreads, std::size_t queue
                                        const PoolConfig& config)
     : PoolBase(numThreads),
       taskQueue_(queueCapacity < MAX_QUEUE_CAPACITY ? queueCapacity : MAX_QUEUE_CAPACITY) {
-  if (!spawnWorkers(config, "lf_pool_w", &ThreadPoolLockFree::workerEntry, this)) {
+  if (!spawnWorkers(config, "lf_pool_w", &ThreadPoolLockFree::workerEntry)) {
     // A thread could not start: the pool is reported invalid rather than left
     // with a partial set of workers.
     shutdown();

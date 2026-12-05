@@ -211,14 +211,13 @@ protected:
 
   /// A worker's body: called once on each worker thread with the pool it
   /// belongs to and the tally that worker passes to runTask().
-  using WorkerEntry = void (*)(void* pool, WorkerTally& tally);
+  using WorkerEntry = void (*)(PoolBase& pool, WorkerTally& tally);
 
   /**
    * @brief Start the workers, as many as the constructor was given.
    * @param config Settings each worker applies to itself before its loop.
    * @param namePrefix Worker i is named `<namePrefix><i>` (15 characters at most on Linux).
-   * @param entry The worker's body.
-   * @param pool Passed to `entry` with the worker's tally.
+   * @param entry The worker's body, called with this pool and the worker's tally.
    * @return True when every worker started and there is at least one. False
    *         when the pool was given no workers, or when a thread could not
    *         start (the process or thread limit, or a failed allocation; no
@@ -233,7 +232,7 @@ protected:
    * @note NOT RT-safe: Spawns threads, allocates worker storage.
    */
   [[nodiscard]] bool spawnWorkers(const PoolConfig& config, const char* namePrefix,
-                                  WorkerEntry entry, void* pool);
+                                  WorkerEntry entry);
 
   /**
    * @brief Join every worker and forget them. The pool is not valid afterwards.

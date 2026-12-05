@@ -122,9 +122,10 @@ public:
   [[nodiscard]] std::size_t generation() const;
 
 private:
-  /// Count one arrival of the current phase under the lock; true when it
-  /// completes the phase, which then resets for the participants left.
-  bool arriveLocked() noexcept;
+  /// Count one arrival of the current phase under `lk`. True when it
+  /// completes the phase: the phase is reset for the participants left,
+  /// `lk` is released and the waiters are woken.
+  bool arrive(std::unique_lock<std::mutex>& lk) noexcept;
 
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -140,9 +141,7 @@ bool Barrier::arriveAndWaitFor(const std::chrono::duration<Rep, Period>& timeout
   std::unique_lock<std::mutex> lk(mutex_);
   const std::size_t MY_GEN = generation_.load(std::memory_order_relaxed);
 
-  if (arriveLocked()) {
-    lk.unlock();
-    cv_.notify_all();
+  if (arrive(lk)) {
     return true;
   }
 

@@ -17,8 +17,7 @@ namespace concurrency {
 
 /* ----------------------------- PoolBase Methods ----------------------------- */
 
-bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, WorkerEntry entry,
-                            void* pool) {
+bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, WorkerEntry entry) {
   const std::size_t WORKERS = tallies_.size();
   // The workers inherit the blocked process signals; the scope hands the
   // constructing thread its own mask back when the spawn is over, success
@@ -33,7 +32,7 @@ bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, Wo
   std::size_t started = 0;
   try {
     for (; started < WORKERS; ++started) {
-      workers_.emplace_back([this, config, namePrefix, entry, pool, started, &configured]() {
+      workers_.emplace_back([this, config, namePrefix, entry, started, &configured]() {
         // The worker's name: the prefix and its index (15 characters and a terminator on Linux).
         std::array<char, 16> name{};
         std::snprintf(name.data(), name.size(), "%s%zu", namePrefix, started);
@@ -41,7 +40,7 @@ bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, Wo
           configFailures_.fetch_add(1, std::memory_order_acq_rel);
         }
         configured.countDown();
-        entry(pool, tallies_[started]);
+        entry(*this, tallies_[started]);
       });
     }
   } catch (...) {

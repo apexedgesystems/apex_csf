@@ -6,15 +6,21 @@
 # Components:
 #   ThreadPool         - Thread pool with an unbounded queue behind a mutex
 #   ThreadPoolLockFree - Lock-free thread pool with bounded MPMC queue
+#   PoolBase           - Workers, in-flight tally and failed-task record of both pools
+#   ThreadConfig       - A thread's name, affinity, policy and priority
 #   LockFreeQueue      - Bounded MPMC queue (Vyukov algorithm)
 #   SPSCQueue          - Lock-free single-producer/single-consumer queue
 #   RingBuffer         - Single-threaded queue (no atomics)
+#   RingStorage        - Aligned slot storage the three queues share
+#   RingIndex          - Slot counts and occupancy arithmetic of the three queues
 #   Semaphore          - Counting semaphore with atomic fast-path
 #   SpinLock           - Busy-wait lock with PAUSE hints
 #   Latch              - One-shot countdown synchronization
 #   Barrier            - Reusable multi-phase synchronization
-#   DelegateU8         - Allocation-free callable wrapper
+#   Deadline           - A timeout as a point on the steady clock
 #   AlignCl            - Cacheline-alignment helper
+#
+# The delegate types are the mcu subdirectory's (utilities_concurrency_mcu).
 # ==============================================================================
 
 include(apex/All)
@@ -53,6 +59,7 @@ apex_add_library(
   ${CPP_SOURCES}
   DEPS_PUBLIC
   utilities_concurrency_mcu
+  utilities_compatibility
 )
 
 # ------------------------------------------------------------------------------

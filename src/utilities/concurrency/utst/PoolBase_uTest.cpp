@@ -79,7 +79,7 @@ void setTally(WorkerTally& tally, std::size_t started, std::size_t finished) {
 class TallyRecorder : public PoolBase {
 public:
   explicit TallyRecorder(std::size_t workers) : PoolBase(workers) {
-    allStarted_ = spawnWorkers(PoolConfig{}, "tally_w", &TallyRecorder::record, this);
+    allStarted_ = spawnWorkers(PoolConfig{}, "tally_w", &TallyRecorder::record);
     joinWorkers();
   }
 
@@ -87,10 +87,10 @@ public:
   [[nodiscard]] const std::vector<const WorkerTally*>& seen() const noexcept { return seen_; }
 
 private:
-  static void record(void* pool, WorkerTally& tally) {
-    auto* self = static_cast<TallyRecorder*>(pool);
-    const std::lock_guard<std::mutex> LOCK(self->mutex_);
-    self->seen_.push_back(&tally);
+  static void record(PoolBase& pool, WorkerTally& tally) {
+    auto& self = static_cast<TallyRecorder&>(pool);
+    const std::lock_guard<std::mutex> LOCK(self.mutex_);
+    self.seen_.push_back(&tally);
   }
 
   bool allStarted_{false};

@@ -199,8 +199,8 @@ private:
   };
 
   void workerLoop(WorkerTally& tally);
-  static void workerEntry(void* pool, WorkerTally& tally) {
-    static_cast<ThreadPoolLockFree*>(pool)->workerLoop(tally);
+  static void workerEntry(PoolBase& pool, WorkerTally& tally) {
+    static_cast<ThreadPoolLockFree&>(pool).workerLoop(tally);
   }
   /// After a publication: if a worker is parked or parking, advance the
   /// wake word and wake one.

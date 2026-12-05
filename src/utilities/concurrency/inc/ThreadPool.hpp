@@ -90,8 +90,8 @@ public:
 
 private:
   void workerLoop(WorkerTally& tally);
-  static void workerEntry(void* pool, WorkerTally& tally) {
-    static_cast<ThreadPool*>(pool)->workerLoop(tally);
+  static void workerEntry(PoolBase& pool, WorkerTally& tally) {
+    static_cast<ThreadPool&>(pool).workerLoop(tally);
   }
 
   std::queue<std::pair<const char*, TaskFn>> taskQueue_; ///< FIFO of pending tasks.

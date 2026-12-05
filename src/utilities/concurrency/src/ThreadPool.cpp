@@ -14,7 +14,7 @@ namespace concurrency {
 /* ----------------------------- ThreadPool Methods ----------------------------- */
 
 ThreadPool::ThreadPool(std::size_t numThreads, const PoolConfig& config) : PoolBase(numThreads) {
-  if (!spawnWorkers(config, "pool_w", &ThreadPool::workerEntry, this)) {
+  if (!spawnWorkers(config, "pool_w", &ThreadPool::workerEntry)) {
     // A thread could not start: the pool is reported invalid rather than left
     // with a partial set of workers.
     shutdown();
