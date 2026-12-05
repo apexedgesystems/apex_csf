@@ -175,8 +175,10 @@ void ApexExecutive::serviceLibrarySwap() noexcept {
     }
     swap_.outcome = OUT;
     // Published or refused, the scheduler and the registry name one
-    // instance and the hold ends: this thread's action phase and command
-    // delivery resume, in this cycle when one is running.
+    // instance and the hold ends. The action phase and command delivery
+    // resume where this thread next comes to each: queued commands at
+    // the next cycle's drain, the action phase after a cycle's tasks,
+    // which is this cycle's when the swap was serviced there.
     replacementPreparing_.store(false, std::memory_order_release);
   } else {
     const LibrarySwapOutcome OUT =
@@ -242,8 +244,8 @@ bool ApexExecutive::handOverToTaskThread(const LibrarySwap& request, LibrarySwap
     done = swap_;
   } else {
     // Not taken: the task thread holds this mutex from start to end of
-    // what it carries out, so the request is withdrawn whole and nothing
-    // was changed.
+    // what it carries out, so the request is withdrawn whole: none of it
+    // was carried out.
     swapPending_.store(false, std::memory_order_release);
   }
   swap_ = LibrarySwap{};

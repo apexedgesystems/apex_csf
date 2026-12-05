@@ -743,7 +743,7 @@ private:
    * @return status NOT_QUIESCENT when the scheduler is not settled;
    *         REGISTRY_FAILED when the replacement lacks a registered data
    *         block or task; TASK_MISMATCH when it lacks a scheduled task
-   *         or sequences one differently. Nothing has changed in any of
+   *         or sequences one differently. Nothing is bound in any of
    *         those cases.
    * @note Task thread only, with the external I/O thread waiting.
    */
@@ -758,7 +758,7 @@ private:
    *
    * The caller blocks until the step is carried out, librarySwapWaitNs()
    * passes or the task thread ends; a step not taken by then is
-   * withdrawn and reported NOT_QUIESCENT, with nothing changed. A
+   * withdrawn and reported NOT_QUIESCENT, with nothing bound. A
    * publication that ends so leaves the hold in place for the caller to
    * lift.
    * @param publish False for the hold, true for the publication.
