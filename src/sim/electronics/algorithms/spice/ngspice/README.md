@@ -191,16 +191,21 @@ the last time under `time`.
 
 The checks read the messages of libngspice 42, the version the build images
 carry, which hands each message to the wrapper before the call that caused
-it returns. The unit tests hold each check to a netlist that needs it, so a
-library that words a message differently, or sends it late, fails them.
+it returns. The unit tests exercise those messages with libngspice 42 on
+Linux, delivered that way. A library of another version, or one that
+delivers its messages after the call has returned, is not qualified by
+them. Three of the checks have no netlist that reaches them (a command
+that is not implemented, an analysis that did not start, a vector shorter
+than the time points), and for a paused transient the message and the
+stop-time check each catch it alone.
 
 #### Tests
 
-| Target                                           | What it covers                                                                                 |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `sim_electronics_algorithms_spice_ngspice_uTest` | Loading, both analyses, every failure the wrapper reports, results, one circuit among wrappers |
-| `NgspiceVerification_Dev`                        | The Level 1 MOSFET model against ngspice (built by the dev-test target, run by hand)           |
-| `Ngspice_PTEST`                                  | The cost of making a wrapper, and of loading, solving and reading a divider                    |
+| Target                                           | What it covers                                                                       |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| `sim_electronics_algorithms_spice_ngspice_uTest` | Loading, both analyses, reported failures, results, one circuit among wrappers       |
+| `NgspiceVerification_Dev`                        | The Level 1 MOSFET model against ngspice (built by the dev-test target, run by hand) |
+| `Ngspice_PTEST`                                  | The cost of making a wrapper, and of loading, solving and reading a divider          |
 
 #### Data Sources
 

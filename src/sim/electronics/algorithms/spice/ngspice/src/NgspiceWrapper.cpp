@@ -213,9 +213,9 @@ bool analysisSolved(const char* text) noexcept {
   return RESULT == 0 && !SAID.aborted && !SAID.stopped && !SAID.transientOp;
 }
 
-/// Whether a transient's time points run to the stop time that was asked for. The command
-/// carries the time in 17 digits, and ngspice ends within a few units in the last place of
-/// it; a run that ended early ended at least a step short of it.
+/// Whether a transient's time points run to the stop time that was asked for: the last of
+/// them within one part in 10^12 of it. The command carries the time in 17 digits; the bound
+/// is on the time reached, and says nothing of how well the circuit was solved.
 bool reachesStopTime(const std::vector<double>& times, double tstop) noexcept {
   constexpr double CLOSENESS = 1.0e-12;
   return !times.empty() && std::abs(times.back() - tstop) <= CLOSENESS * tstop;

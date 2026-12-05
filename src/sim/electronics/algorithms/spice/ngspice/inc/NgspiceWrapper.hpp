@@ -140,8 +140,9 @@ struct NgspiceWrapper {
    * @param tstop Stop time in seconds, greater than zero
    * @param tstep Time step in seconds, greater than zero
    * @return OK when ngspice reached the stop time from an operating point it found by
-   *         iteration: the waveform's last time is @p tstop, and every vector has a value
-   *         at every time. ERROR_NOT_INITIALIZED when this wrapper has no circuit loaded.
+   *         iteration: the waveform's last time is @p tstop to one part in 10^12, and
+   *         every vector has a value at every time. ERROR_NOT_INITIALIZED when this
+   *         wrapper has no circuit loaded.
    *         ERROR_SIMULATION_FAILED when it abandoned the analysis (a time it refuses, a
    *         step that became too small), was paused before the stop time (a breakpoint of
    *         the netlist's control section) or started from its transient fallback; no
