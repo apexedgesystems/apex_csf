@@ -16,8 +16,8 @@
  *   7. Re-wire scheduler tasks
  *   8. Update registry
  *
- * Two versions exist (VERSION 1 and VERSION 2). A client tells them
- * apart, and tells that the build's task is the one being scheduled,
+ * The version is the build's (APEX_TEST_PLUGIN_VERSION). A client tells
+ * builds apart, and tells that the build's task is the one being scheduled,
  * through two observations:
  *   - The registered output block holds the version. It is written
  *     before the instance is registered and never after, so INSPECT,
@@ -27,10 +27,25 @@
  *     has run since the instance was initialized. The count is an
  *     atomic the task increments and the command loads, so it is never
  *     reached through a copy of raw bytes.
+ *
+ * A build that defines APEX_TEST_PLUGIN_HOOK_US also has a readiness
+ * hook, for exercising a reload whose replacement does work before it
+ * is published. The hook computes for that many microseconds, then
+ * posts one command to its own component over the internal bus. The
+ * work stands in for whatever a real component's hook does for a
+ * bounded time; the posted command is the kind of thing such a hook
+ * exists to send. GET_HOOK_STATS reports the hook's runs, the length of
+ * the last one, and how many of its commands were accepted by the bus
+ * and how many were delivered. A build without the definition has no
+ * hook and answers neither opcode.
  */
 
 #include "src/system/core/infrastructure/system_component/posix/inc/SwModelBase.hpp"
 #include "src/system/core/infrastructure/system_component/posix/inc/PluginInterface.hpp"
+#if defined(APEX_TEST_PLUGIN_HOOK_US)
+#include "src/system/core/infrastructure/system_component/posix/inc/IInternalBus.hpp"
+#include "src/utilities/helpers/inc/Cpu.hpp"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -77,6 +92,25 @@ public:
     std::uint32_t tickCount{0};     ///< Task runs since this instance was initialized.
   };
 
+#if defined(APEX_TEST_PLUGIN_HOOK_US)
+  /// Returns a HookStats block.
+  static constexpr std::uint16_t GET_HOOK_STATS = 0x0101;
+
+  /// The command the readiness hook posts to its own component.
+  static constexpr std::uint16_t HOOK_MARK = 0x0102;
+
+  /// How long the readiness hook computes for, in microseconds.
+  static constexpr std::uint32_t HOOK_US = APEX_TEST_PLUGIN_HOOK_US;
+
+  /// The GET_HOOK_STATS reply.
+  struct HookStats {
+    std::uint32_t runs{0};      ///< Times the hook has run on this instance.
+    std::uint32_t lastUs{0};    ///< Length of the last run, post included.
+    std::uint32_t posted{0};    ///< HOOK_MARK commands the bus accepted.
+    std::uint32_t delivered{0}; ///< HOOK_MARK commands this instance received.
+  };
+#endif
+
   /* ----------------------------- Task UIDs ----------------------------- */
 
   enum class TaskUid : std::uint8_t {
@@ -111,16 +145,68 @@ public:
     return tickCount_.load(std::memory_order_relaxed);
   }
 
+#if defined(APEX_TEST_PLUGIN_HOOK_US)
+  /* ----------------------------- Readiness Hook ----------------------------- */
+
+  /**
+   * @brief Compute for HOOK_US microseconds, then post HOOK_MARK to this
+   *        component.
+   *
+   * The loop ends on the monotonic clock, so the hook lasts at least
+   * HOOK_US however fast the processor is. A hook with no bus, or one
+   * whose post the bus refuses, counts the run and no post.
+   *
+   * @note NOT RT-safe: runs for HOOK_US by design.
+   */
+  void onBusReady() noexcept override {
+    const std::uint64_t START_NS = apex::helpers::cpu::getMonotonicNs();
+    const std::uint64_t END_NS = START_NS + static_cast<std::uint64_t>(HOOK_US) * 1000U;
+    std::uint32_t work = hookWork_.load(std::memory_order_relaxed);
+    while (apex::helpers::cpu::getMonotonicNs() < END_NS) {
+      for (int i = 0; i < 64; ++i) {
+        work = work * 1664525U + 1013904223U;
+      }
+    }
+    hookWork_.store(work, std::memory_order_relaxed);
+
+    auto* bus = internalBus();
+    if (bus != nullptr && bus->postInternalCommand(fullUid(), fullUid(), HOOK_MARK, {})) {
+      hookPosted_.fetch_add(1U, std::memory_order_relaxed);
+    }
+    const std::uint64_t LENGTH_NS = apex::helpers::cpu::getMonotonicNs() - START_NS;
+    hookLastUs_.store(static_cast<std::uint32_t>(LENGTH_NS / 1000U), std::memory_order_relaxed);
+    hookRuns_.fetch_add(1U, std::memory_order_relaxed);
+  }
+#endif
+
   /* ----------------------------- Command Handling ----------------------------- */
 
   /**
-   * @brief Answer GET_STATS; every other opcode goes to the base class.
-   * @note The run count is a counter on its own: no other state is read
+   * @brief Answer GET_STATS and, in a build with the readiness hook,
+   *        GET_HOOK_STATS and HOOK_MARK; every other opcode goes to the
+   *        base class.
+   * @note Each count is a counter on its own: no other state is read
    *       with it, so relaxed ordering is enough on both sides.
    */
   [[nodiscard]] std::uint8_t handleCommand(std::uint16_t opcode,
                                            apex::compat::rospan<std::uint8_t> payload,
                                            std::vector<std::uint8_t>& response) noexcept override {
+#if defined(APEX_TEST_PLUGIN_HOOK_US)
+    if (opcode == HOOK_MARK) {
+      hookDelivered_.fetch_add(1U, std::memory_order_relaxed);
+      return static_cast<std::uint8_t>(system_core::system_component::CommandResult::SUCCESS);
+    }
+    if (opcode == GET_HOOK_STATS) {
+      HookStats stats{};
+      stats.runs = hookRuns_.load(std::memory_order_relaxed);
+      stats.lastUs = hookLastUs_.load(std::memory_order_relaxed);
+      stats.posted = hookPosted_.load(std::memory_order_relaxed);
+      stats.delivered = hookDelivered_.load(std::memory_order_relaxed);
+      response.resize(sizeof(stats));
+      std::memcpy(response.data(), &stats, sizeof(stats));
+      return static_cast<std::uint8_t>(system_core::system_component::CommandResult::SUCCESS);
+    }
+#endif
     if (opcode != GET_STATS) {
       return SwModelBase::handleCommand(opcode, payload, response);
     }
@@ -143,6 +229,13 @@ public:
 private:
   const Output output_{};
   std::atomic<std::uint32_t> tickCount_{0};
+#if defined(APEX_TEST_PLUGIN_HOOK_US)
+  std::atomic<std::uint32_t> hookWork_{1};
+  std::atomic<std::uint32_t> hookRuns_{0};
+  std::atomic<std::uint32_t> hookLastUs_{0};
+  std::atomic<std::uint32_t> hookPosted_{0};
+  std::atomic<std::uint32_t> hookDelivered_{0};
+#endif
 };
 
 } // namespace test
