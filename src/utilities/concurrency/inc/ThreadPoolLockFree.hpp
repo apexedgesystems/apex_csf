@@ -100,8 +100,9 @@ public:
    * @note RT-DEPENDS: no allocation and no pool mutex. With every worker
    *       busy the call is the lock-free push and one load: the ring's
    *       claim step is the only update of a word the producers share.
-   *       When a worker is idle the call also advances the wake word and
-   *       issues a futex syscall to wake it. The push's compare-and-swap
+   *       When a worker is idle the call also advances the wake word, one
+   *       atomic update as bounded as the target makes it (README, Atomic
+   *       updates), and issues a futex syscall to wake it. The push's compare-and-swap
    *       has no per-caller retry bound, so enqueue latency is not bounded
    *       per caller. SUCCESS means a worker runs the task before
    *       shutdown() returns.

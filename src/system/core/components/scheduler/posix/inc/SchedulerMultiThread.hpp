@@ -2,7 +2,7 @@
 #define APEX_SYSTEM_CORE_SCHEDULER_SCHEDULERMULTITHREAD_HPP
 /**
  * @file SchedulerMultiThread.hpp
- * @brief Multi-threaded scheduler with ThreadPool and TaskCtxPool.
+ * @brief Multi-threaded scheduler with lock-free thread pools and TaskCtxPool.
  *
  * Supports multiple thread pools for heterogeneous workloads. Tasks are
  * routed to pools based on their poolId in TaskConfig.

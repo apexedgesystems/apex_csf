@@ -190,14 +190,17 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
  *        flag is not given.
  *
  * The threads start before the measurement, so the figure is one thread's time for an acquire
- * and a release while the others do the same. The pool is larger than the thread count, so an
- * acquire finds a buffer unless buffers have been lost; the case fails when one did not, or
- * when the pool does not end full.
+ * and a release while the others do the same. Each thread holds one buffer at the most, so
+ * with 64 threads or fewer the pool's first map word always has one free and an acquire finds
+ * it unless buffers have been lost; the case fails when one did not, or when the pool does not
+ * end full. With more threads a single pass over the map may come back empty with buffers free
+ * (BufferPool.hpp), and the case refuses to run.
  */
 PERF_TEST(BufferPoolPerf, ContendedAcquireRelease) {
   UB_PERF_GUARD(perf);
 
   BufferPool pool(128, 512);
+  ASSERT_LE(perf.threads(), 64) << "more threads than one map word holds buffers";
 
   const ContendedResult RESULT = measureContended(
       perf,

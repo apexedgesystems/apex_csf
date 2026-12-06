@@ -669,6 +669,8 @@ TYPED_TEST(PoolContract, WorkerStartFailureLeavesPoolInvalid) {
     unsigned failAt;
     bool valid{true};
     std::size_t workers{99};
+    PoolStatus offered{PoolStatus::SUCCESS};
+    std::atomic<std::uint32_t> ran{0};
     ThreadStartTally tally;
     bool ownMaskKept{false};
     bool workerSetLeaked{true};
@@ -684,11 +686,12 @@ TYPED_TEST(PoolContract, WorkerStartFailureLeavesPoolInvalid) {
         TypeParam pool(3);
         attempt.valid = pool.isValid();
         attempt.workers = pool.workerCount();
+        attempt.offered = pool.tryEnqueue("orphan", {&countRun, &attempt.ran});
       }
       disarmThreadStartFailure();
       attempt.tally = threadStartTally();
       attempt.ownMaskKept = blockedHere(SIGUSR1);
-      attempt.workerSetLeaked = blockedHere(SIGINT) || blockedHere(SIGTERM) || blockedHere(SIGPIPE);
+      attempt.workerSetLeaked = workerSetBlockedHere();
     });
     if (!crew.finish()) {
       disarmThreadStartFailure();
@@ -696,6 +699,8 @@ TYPED_TEST(PoolContract, WorkerStartFailureLeavesPoolInvalid) {
     }
     EXPECT_FALSE(crew->valid);
     EXPECT_EQ(crew->workers, 0U);
+    EXPECT_EQ(crew->offered, PoolStatus::POOL_STOPPED) << "the pool took a task no worker will run";
+    EXPECT_EQ(crew->ran.load(), 0U);
     EXPECT_EQ(crew->tally.attempted, FAIL_AT) << "creation went on past the failure";
     EXPECT_EQ(crew->tally.started, FAIL_AT - 1);
     EXPECT_EQ(crew->tally.finished, FAIL_AT - 1)

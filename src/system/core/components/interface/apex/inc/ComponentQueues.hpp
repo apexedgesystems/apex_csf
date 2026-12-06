@@ -12,10 +12,8 @@
  *
  * This decouples network I/O timing from scheduler-driven component execution.
  *
- * Zero-Copy Architecture:
- * - Queues now store MessageBuffer* (8-byte pointers) instead of AprotoMessage (4KB structs)
- * - Memory reduction: 384KB -> 768 bytes per component (99.8%)
- * - Queue operations: ~50-100x faster (cache-friendly pointer passing)
+ * Zero copy: the queues hold MessageBuffer pointers, not messages. A slot is one queue cell
+ * whatever the message's size, and a push or a pop moves a pointer.
  */
 
 #include "src/system/core/components/interface/apex/inc/MessageBuffer.hpp"

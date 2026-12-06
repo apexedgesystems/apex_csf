@@ -252,6 +252,10 @@ function (apex_add_gtest)
         list(FIND _all_tests "${_t}" _idx)
         if (_idx GREATER -1)
           list(APPEND _timed_tests "${_t}")
+        else ()
+          message(FATAL_ERROR "apex_add_gtest(${GT_TARGET}): TIMING_TESTS names '${_t}', "
+                              "which is not a test of this target"
+          )
         endif ()
       endforeach ()
     endif ()

@@ -21,8 +21,6 @@ using apex::concurrency::SpinLock;
 using apex::concurrency::test::Crew;
 using apex::concurrency::test::CrewState;
 
-/* ----------------------------- Default Construction ----------------------------- */
-
 /* ----------------------------- Basic Operations Tests ----------------------------- */
 
 class SpinLockTest : public ::testing::Test {};

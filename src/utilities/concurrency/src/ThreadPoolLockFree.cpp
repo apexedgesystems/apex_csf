@@ -87,7 +87,7 @@ void ThreadPoolLockFree::shutdown() noexcept {
   joinWorkers();
 }
 
-/* ----------------------------- File Helpers ----------------------------- */
+/* ----------------------------- Worker Loop ----------------------------- */
 
 void ThreadPoolLockFree::workerLoop(WorkerTally& tally) {
   TaskItem item;

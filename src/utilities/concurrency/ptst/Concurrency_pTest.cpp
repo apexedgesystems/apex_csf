@@ -97,11 +97,9 @@ constexpr int DEFAULT_THREADS = 4;
 /// threads outnumber cores.
 constexpr std::size_t RETRIES_BEFORE_YIELD = 4096;
 
-/// Nanoseconds per operation from a result's call rate. A call that performs
-/// several operations passes how many.
-double nsPerOp(const ub::PerfResult& result, double opsPerCall = 1.0) {
-  const double OPS_PER_SECOND = result.callsPerSecond * opsPerCall;
-  return (OPS_PER_SECOND > 0.0) ? 1e9 / OPS_PER_SECOND : 0.0;
+/// Nanoseconds per call from a result's call rate.
+double nsPerOp(const ub::PerfResult& result) {
+  return (result.callsPerSecond > 0.0) ? 1e9 / result.callsPerSecond : 0.0;
 }
 
 /* ----------------------------- Pool drain ----------------------------- */
@@ -1410,6 +1408,30 @@ PERF_TEST(ThreadPoolLockFree, DrainFailingTasks) {
   const apex::concurrency::TaskErrors ERRORS = pool.collectErrors();
   EXPECT_EQ(ERRORS.count + ERRORS.dropped,
             drainRounds(perf) * static_cast<std::size_t>(perf.cycles()));
+}
+
+/**
+ * @brief One collectErrors() call.
+ *
+ * The call a consumer makes when hasErrors() is set: the error mutex, and the fixed record
+ * handed over whole. Timed with nothing recorded, so every collection must report none; then
+ * one task fails and the next collection must report that one and lower hasErrors().
+ */
+PERF_TEST(ThreadPoolLockFree, CollectErrors) {
+  UB_PERF_GUARD(perf);
+  ThreadPoolLockFree pool(1, 64);
+  ASSERT_TRUE(pool.isValid());
+
+  std::size_t reported = 0;
+  const ub::PerfResult RESULT =
+      perf.throughputLoop([&] { reported += pool.collectErrors().count; }, "collect");
+  EXPECT_EQ(reported, 0U) << "a collection reported a failure no task had";
+
+  ASSERT_EQ(pool.tryEnqueue("fails", DelegateU8{&failAlways, nullptr}), PoolStatus::SUCCESS);
+  spinUntil([&] { return pool.hasErrors(); });
+  EXPECT_EQ(pool.collectErrors().count, 1U);
+  EXPECT_FALSE(pool.hasErrors());
+  std::printf("\n%s: %.1f ns per collection\n", perf.testName().c_str(), nsPerOp(RESULT));
 }
 
 namespace {

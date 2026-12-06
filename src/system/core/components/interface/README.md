@@ -416,17 +416,17 @@ iface.freezeQueues();
 
 | Directory    | Type                   | Tests | Runs with `make test` |
 | ------------ | ---------------------- | ----- | --------------------- |
-| `apex/utst/` | Unit tests             | 63    | Yes (one disabled)    |
+| `apex/utst/` | Unit tests             | 64    | Yes (one disabled)    |
 | `apex/ptst/` | Performance benchmarks | 25    | No (manual)           |
 
 ### Test Organization
 
 | Component           | Test File                       | Tests  |
 | ------------------- | ------------------------------- | ------ |
-| ApexInterface       | `ApexInterface_uTest.cpp`       | 10     |
+| ApexInterface       | `ApexInterface_uTest.cpp`       | 11     |
 | BufferPool          | `BufferPool_uTest.cpp`          | 20     |
 | FileTransferHandler | `FileTransferHandler_uTest.cpp` | 33     |
-| **Total**           |                                 | **63** |
+| **Total**           |                                 | **64** |
 
 ---
 

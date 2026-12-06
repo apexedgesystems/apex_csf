@@ -295,6 +295,8 @@ any such change is called out explicitly in its entry.
   telemetry manager and the component itself): the outbox takes several
   producers; telemetry frames are numbered where they are framed and
   commands from an atomic counter.
+- `apex_add_gtest()` stops the configure when a `TIMING_TESTS` name is not
+  a test of its target; it used to ignore the name.
 
 ### Security
 

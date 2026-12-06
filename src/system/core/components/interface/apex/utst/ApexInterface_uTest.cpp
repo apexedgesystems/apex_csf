@@ -320,6 +320,13 @@ private:
   system_core::system_component::SystemComponentBase* comp_;
 };
 
+/// The interface with its receive entry exposed, so a test can play the
+/// external I/O thread: receiving a command frames and queues its reply.
+class TwoThreadInterface : public ApexInterface {
+public:
+  using ApexInterface::processBytesRx;
+};
+
 } // namespace
 
 /* ----------------------------- Tests ----------------------------- */
@@ -744,29 +751,60 @@ TEST(ApexInterfaceTest, MulticastWithAFullInboxLosesNoBuffer) {
   EXPECT_EQ(open.calls.load(), ROUNDS);
 }
 
+/** @test A completion's buffer goes back to the pool once its frame is produced. More external
+ * commands than the pool has buffers are received, executed and completed one at a time, and
+ * each must take the queued path. A buffer kept by the completion drain would empty the pool:
+ * the commands after that are executed at receipt and leave nothing for the command drain. */
+TEST(ApexInterfaceTest, CompletionsPastThePoolSizeLoseNoBuffer) {
+  TwoThreadInterface iface;
+  constexpr std::uint32_t TARGET_UID = 0x00CF00;
+  QueuedEchoComponent echo;
+  SingleResolver resolver(TARGET_UID, &echo);
+  iface.setComponentResolver(&resolver);
+  ASSERT_NE(iface.allocateQueues(TARGET_UID), nullptr);
+  iface.freezeQueues();
+
+  const std::array<std::uint8_t, 4> PAYLOAD{0x01, 0x02, 0x03, 0x04};
+  const auto PACKET = buildAprotoPacket(TARGET_UID, 0x0642, 7, {PAYLOAD.data(), PAYLOAD.size()});
+  const auto COMMAND = slipEncode({PACKET.data(), PACKET.size()});
+
+  constexpr int ROUNDS = 3 * static_cast<int>(system_core::interface::DEFAULT_BUFFER_POOL_SIZE);
+  for (int round = 0; round < ROUNDS; ++round) {
+    iface.processBytesRx(0, {COMMAND.data(), COMMAND.size()});
+    ASSERT_EQ(iface.drainCommandsToComponents(), 1U) << "round " << round;
+    iface.drainCompletionFrames();
+  }
+  EXPECT_EQ(echo.calls.load(), ROUNDS);
+  EXPECT_EQ(iface.stats().cmdQueueOverflows.load(), 0U);
+  EXPECT_EQ(iface.stats().completionDrops.load(), 0U);
+  EXPECT_EQ(iface.stats().responsesQueued.load(), 2U * ROUNDS)
+      << "one QUEUED and one COMPLETION reply a command";
+}
+
 /* ----------------------------- One TX owner ----------------------------- */
 
 namespace {
 
-/// The interface with its receive entry exposed, so a test can play the
-/// external I/O thread: receiving a command frames and queues its reply.
-class TwoThreadInterface : public ApexInterface {
-public:
-  using ApexInterface::processBytesRx;
-};
-
 /// A SLIP-framed NOOP addressed to the interface, ACK requested.
 std::vector<std::uint8_t> slipNoop() {
-  std::array<std::uint8_t, 64> packet{};
-  std::size_t packetBytes = 0;
-  const auto HEADER = aproto::buildHeader(
-      0x000400, static_cast<std::uint16_t>(aproto::SystemOpcode::NOOP), 42, 0, false, true, false);
-  EXPECT_EQ(aproto::encodePacket(HEADER, {}, {packet.data(), packet.size()}, packetBytes),
-            aproto::Status::SUCCESS);
-  std::array<std::uint8_t, 160> slip{};
-  const auto ENC =
-      apex::protocols::slip::encode({packet.data(), packetBytes}, slip.data(), slip.size());
-  return {slip.data(), slip.data() + ENC.bytesProduced};
+  const auto PACKET =
+      buildAprotoPacket(0x000400, static_cast<std::uint16_t>(aproto::SystemOpcode::NOOP), 42, {});
+  return slipEncode({PACKET.data(), PACKET.size()});
+}
+
+/// Post telemetry, trying again while the post is refused: the outbox is bounded, and a post
+/// the drain has not caught up with is retried as a component's next tick would. False when
+/// the post is still refused after ten seconds, so a case fails and does not wait for ever.
+bool postRetrying(ApexInterface& iface, std::uint32_t uid,
+                  apex::compat::rospan<std::uint8_t> payload) {
+  const auto GIVE_UP = std::chrono::steady_clock::now() + 10s;
+  while (!iface.postInternalTelemetry(uid, 0x0340, payload)) {
+    if (std::chrono::steady_clock::now() > GIVE_UP) {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
 }
 
 } // namespace
@@ -800,15 +838,15 @@ TEST(ApexInterfaceTxOwner, PostingAndFramingOnTwoThreadsShareOnlyTheOutboxes) {
 
   constexpr unsigned N = 2000;
   std::atomic<bool> start{false};
+  std::atomic<bool> refused{false};
   std::atomic<unsigned> posted{0};
   std::thread taskSide([&]() {
     while (!start.load(std::memory_order_acquire)) {
     }
     for (unsigned i = 0; i < N; ++i) {
-      // The outbox is bounded: a post the drain has not caught up with
-      // is retried, as a component's next tick would.
-      while (!iface.postInternalTelemetry(UID, 0x0340, {telemetry.data(), telemetry.size()})) {
-        std::this_thread::yield();
+      if (!postRetrying(iface, UID, {telemetry.data(), telemetry.size()})) {
+        refused.store(true, std::memory_order_release);
+        return;
       }
       posted.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -821,7 +859,7 @@ TEST(ApexInterfaceTxOwner, PostingAndFramingOnTwoThreadsShareOnlyTheOutboxes) {
       iface.processBytesRx(0, {NOOP.data(), NOOP.size()});
     }
     // Whatever the task side posted after the last drain.
-    while (posted.load(std::memory_order_acquire) < N) {
+    while (posted.load(std::memory_order_acquire) < N && !refused.load(std::memory_order_acquire)) {
       iface.drainTelemetryOutboxes();
       std::this_thread::yield();
     }
@@ -831,6 +869,7 @@ TEST(ApexInterfaceTxOwner, PostingAndFramingOnTwoThreadsShareOnlyTheOutboxes) {
   taskSide.join();
   ioSide.join();
 
+  ASSERT_FALSE(refused.load()) << "a post stayed refused with the drain running";
   EXPECT_EQ(iface.stats().telemetryFrames.load(), 1u + N);
   EXPECT_EQ(iface.stats().responsesQueued.load(), 1u + N);
 }
@@ -931,10 +970,8 @@ TEST(ApexInterfaceTxOwner, StatsReadOnTheTaskThreadWhileTheIoThreadFramesTelemet
   std::thread ioSide([&]() {
     while (!start.load(std::memory_order_acquire)) {
     }
-    for (unsigned i = 0; i < N; ++i) {
-      while (!iface.postInternalTelemetry(UID, 0x0340, {telemetry.data(), telemetry.size()})) {
-        std::this_thread::yield();
-      }
+    for (unsigned i = 0; i < N && postRetrying(iface, UID, {telemetry.data(), telemetry.size()});
+         ++i) {
       iface.drainTelemetryOutboxes();
     }
     done.store(true, std::memory_order_release);

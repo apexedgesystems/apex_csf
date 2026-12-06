@@ -54,7 +54,7 @@ void ThreadPool::shutdown() noexcept {
   joinWorkers();
 }
 
-/* ----------------------------- File Helpers ----------------------------- */
+/* ----------------------------- Worker Loop ----------------------------- */
 
 void ThreadPool::workerLoop(WorkerTally& tally) {
   for (;;) {

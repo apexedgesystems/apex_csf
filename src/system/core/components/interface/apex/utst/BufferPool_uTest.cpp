@@ -530,10 +530,11 @@ TEST(BufferPool, AddRefIncrementsRefcount) {
   buf->addRef();
   EXPECT_EQ(buf->getRefCount(), 3);
 
-  // Release three times to return to pool
+  // One release per reference returns the buffer.
   pool.release(buf);
   pool.release(buf);
   pool.release(buf);
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @test Multiple releases with refcount>1 only returns on last release. */
