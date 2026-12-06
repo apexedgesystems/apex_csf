@@ -68,6 +68,9 @@ any such change is called out explicitly in its entry.
   packager.
 - `MnaSystem::addTransconductance` stamps a voltage-controlled current
   source. ([#195](https://github.com/apexedgesystems/apex_csf/pull/195))
+- `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
+  network of on/off transistors by events, with no matrix and no time step.
+  ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
 - `LockFreeQueue::close()`, `closed()` and `drained()` end the producers'
   side in one step and tell when every accepted element has been taken;
   `tryPushOrdered()` publishes with a sequentially consistent store.
@@ -77,6 +80,12 @@ any such change is called out explicitly in its entry.
 
 ### Changed
 
+- CI runs a tool change's own role and rebuilds an image only for what the
+  change bakes into it; `make test-rust` and `make clippy` take `ROLES=`
+  ([#198](https://github.com/apexedgesystems/apex_csf/pull/198)).
+- The CI lint job runs in its own image, `apex.lint`: the format and
+  secret-scan tools with no C++ or CUDA compiler stack
+  ([#198](https://github.com/apexedgesystems/apex_csf/pull/198)).
 - Thread pool workers count their in-flight tasks per worker, and the two
   pools share `PoolBase` (`PoolBase.hpp` now holds `PoolStatus`, `TaskError`
   and `PoolConfig`; the pool headers still provide them). Queued tasks drain
@@ -182,17 +191,44 @@ any such change is called out explicitly in its entry.
 - The public factorial helpers (`Factorials.hpp`: `precomputedFactorials`,
   `largeFactorial`); replace direct uses before updating. Breaking.
   ([#167](https://github.com/apexedgesystems/apex_csf/pull/167))
+- `MnaSystemSparse::refactorize()` and `refactorizeInPlace()`; call
+  `factorize()`, which reuses what still applies. Breaking.
+  ([#199](https://github.com/apexedgesystems/apex_csf/pull/199))
 - Breaking: `TaskError::status` and `PoolStatus::TASK_FAILED` (the field
   only ever held that one value) and `applyPoolConfig()`; `PoolConfig` is
   now an alias of `ThreadConfig`, which it duplicated.
 
 ### Fixed
 
+- Transient solver: `run()` counts its steps (no extra sliver step), dense
+  steps take any number of voltage sources, Newton steps that do not
+  converge are counted and can be refused, the two-state factors follow
+  each state's step length, and `cuda::stepCuda` takes the integration
+  method. Breaking: unread `TransientConfig` fields and two unused status
+  values are removed and `stepCuda` gains a parameter
+  ([#204](https://github.com/apexedgesystems/apex_csf/pull/204)).
+- The gitleaks binary in the lint and dev images belongs to root, not to
+  the user id its release archive records.
+  ([#202](https://github.com/apexedgesystems/apex_csf/pull/202))
+- Companion models: TRAPEZOIDAL is second order, GEAR2's inductor uses
+  Gear's coefficients and follows the step length, and a run starts from the
+  operating point with each inductor's current. Breaking: `update` and
+  `updateAll` take the integration method and the CUDA evaluators return a
+  status; rebuild what uses the companions or the transient solver
+  ([#200](https://github.com/apexedgesystems/apex_csf/pull/200)).
+- MNA solvers: the sparse solver reuses an analysis and factors only for
+  their own matrix, the AC sweep and the dense solver's borrowed-storage
+  modes handle their edge inputs, and the CUDA batch solver reports each
+  system it did not solve and, once it has queued work, waits for its
+  stream before it returns.
+  Breaking: `solveBatchCustom*` return false for such a batch and mark the
+  system with not-a-number; rebuild what uses the sparse or batch solvers
+  ([#199](https://github.com/apexedgesystems/apex_csf/pull/199)).
 - Corrected nonlinear device stamps, junction currents and FET region
   transitions; `BjtCommonEmitter::computeDC` reports failed solves. Breaking:
   device currents and Level 1 region codes change and six model parameters
-  are removed; migration steps are in
-  [#195](https://github.com/apexedgesystems/apex_csf/pull/195).
+  are removed
+  ([#195](https://github.com/apexedgesystems/apex_csf/pull/195)).
 - `executive::toString` names `ERROR_TPRM_INGEST`; it returned
   `UNKNOWN_STATUS` for that code.
   ([#192](https://github.com/apexedgesystems/apex_csf/pull/192))

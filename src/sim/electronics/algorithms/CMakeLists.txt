@@ -13,6 +13,7 @@
 #   - nonlinear/   - Newton-Raphson nonlinear solver for diodes, transistors
 #   - companions/  - Time-domain companion models (Geq + Ieq stamps for C, L)
 #   - spice/       - SPICE integration (ngspice wrapper for verification)
+#   - switchlevel/ - Event-driven network of on/off transistors
 #
 # ==============================================================================
 
@@ -25,3 +26,4 @@ add_subdirectory(transient)
 add_subdirectory(nonlinear)
 add_subdirectory(companions)
 add_subdirectory(spice)
+add_subdirectory(switchlevel)

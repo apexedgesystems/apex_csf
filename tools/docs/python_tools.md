@@ -28,11 +28,12 @@ The build directory is relocatable (copy anywhere, source `.env`, and run).
 
 ## Tools
 
-### Operations (1)
+### Operations (2)
 
-| Tool       | Purpose                                                     | Docs                                               |
-| ---------- | ----------------------------------------------------------- | -------------------------------------------------- |
-| `ops-deck` | Generate consolidated cmd/tlm deck from struct dictionaries | [ops_deck.md](../ops/py/apex_ops/docs/ops_deck.md) |
+| Tool            | Purpose                                                     | Docs                                                         |
+| --------------- | ----------------------------------------------------------- | ------------------------------------------------------------ |
+| `ops-deck`      | Generate consolidated cmd/tlm deck from struct dictionaries | [ops_deck.md](../ops/py/apex_ops/docs/ops_deck.md)           |
+| `zenith-target` | Generate the Zenith target configuration for an application | [zenith_target.md](../ops/py/apex_ops/docs/zenith_target.md) |
 
 ### Monte Carlo (1)
 
@@ -151,9 +152,11 @@ build.
 
 1. Add the role to `_APEX_TOOL_ROLES` in `tools/CMakeLists.txt` and to
    `TOOL_ROLES` in `mk/tools.mk`. The `*/py/*` glob already spans it.
-2. Follow the member-package steps above for its first package; give the
-   role a CI scope in `.github/workflows/ci.yml` only if it should gate
-   on its own.
+2. Follow the member-package steps above for its first package. The CI
+   rule for `tools/*/py/*` already covers it: a change to the package
+   runs the Python suite. The role's other suites run with it only once
+   the role has an entry in `ROLE_SUITES` (see
+   [What CI runs for a tools change](../README.md#what-ci-runs-for-a-tools-change)).
 
 ---
 

@@ -4,6 +4,8 @@ Command-line tools that stand beside the apex C++ tree, built through the
 same CMake configure (`tools/CMakeLists.txt`) and installed under
 `bin/tools/<role>/` in the build directory.
 
+---
+
 ## Layout
 
 Every tool lives under the role that consumes it, then its language, then
@@ -22,9 +24,10 @@ tools/
   build/
     rust/{apex-tprm, apex-build-tools}/   cfg2bin, tprm_pack, cdef_gen, apex_data_gen
     sh/                                   the image bake, the cross setup scripts, the tools packager
-    py/bin/                               gen-platform-consumers.py (a script, not a package)
+    py/bin/                               gen-platform-consumers.py, ci-classify.py (scripts, not a package)
     proto/apex/options.proto              the proto profile cdef_gen reads
     fixtures/check-data-db/               the data-db gate's contract fixtures
+    fixtures/ci-classify/                 the CI change classifier's cases and fixtures
   ops/
     rust/apex-ops-tools/                  tprm_template, upx_tool, serial_dev_checker, serial_dev_tester
     py/apex_ops/                          ops-deck, zenith-target; the APROTO client and protocol
@@ -46,12 +49,18 @@ its sources, tests and docs beside its manifest:
 | C++      | a tool directory        | `CMakeLists.txt`, `src/`, `inc/`, `utst/`             | `apex_add_tool`, which derives the role from the directory |
 | Shell    | a script under `sh/bin` | `bin/`, `docs/`                                       | copied as it is                                            |
 
+Each role's tools, who invokes them and how to build and test them:
+[build/](build/README.md), [ops/](ops/README.md),
+[analysis/](analysis/README.md).
+
 Mechanics and recipes: [docs/rust_workspace.md](docs/rust_workspace.md),
 [docs/python_tools.md](docs/python_tools.md#the-workspace-and-the-lock);
-the tools themselves: [docs/rust_tools.md](docs/rust_tools.md),
+the tools by language: [docs/rust_tools.md](docs/rust_tools.md),
 [docs/python_tools.md](docs/python_tools.md),
 [registry-info](analysis/cpp/registry_info/docs/registry_info.md),
 [ops/sh/](ops/sh/README.md).
+
+---
 
 ## Adding a tool
 
@@ -70,6 +79,8 @@ Then `make tools-<role>`; the executable appears in `bin/tools/<role>/`.
 A tool's doc goes in its unit's `docs/` and is linked from the index for
 its language.
 
+---
+
 ## Adding a language under a role
 
 The tree is built so a new language (say, Go) slots in with these steps,
@@ -83,9 +94,13 @@ every one of them:
    script into `bin/tools/<role>`, one stamp and target
    `${PROJECT_NAME}_<role>_go_tools`, appended to `_ROLE_PARTS_<role>` so
    the role aggregate picks it up.
-3. **Checks**: an executed test entry (`test-go` in `mk/test.mk`) and a
-   CI classifier scope in `.github/workflows/ci.yml` if it should gate on
-   its own.
+3. **Checks**: an executed test entry (`test-go` in `mk/test.mk`). Until
+   a rule names it, a path under the new language runs every CI job. To
+   give it a job of its own, add the decision and its rule to
+   [build/py/bin/ci-classify.py](build/py/bin/ci-classify.py) with cases
+   in [build/fixtures/ci-classify/cases.txt](build/fixtures/ci-classify/cases.txt),
+   and a job in `.github/workflows/ci.yml` that reads the decision (see
+   [What CI runs for a tools change](#what-ci-runs-for-a-tools-change)).
 4. **Hermetic bake**: install the toolchain and bake an offline module
    cache in `docker/base.Dockerfile` (the cargo and uv sections are the
    patterns), or release builds will fail offline.
@@ -94,6 +109,8 @@ every one of them:
    packages the whole tree). Only a language-native package artifact
    (like a wheel) needs a packaging change -- extend package-tools.sh,
    never a second implementation.
+
+---
 
 ## Adding a role
 
@@ -109,4 +126,51 @@ every one of them:
    manifest, the lock, the manifest `COPY` line in the image bake
    (`docker/base.Dockerfile`) and, for a Python package, the `--cov`
    entry of `coverage-py` in `mk/test.mk`.
-4. Give the role a CI scope only if it should gate on its own.
+4. CI: two rules span every role, so they already cover the new one. A
+   package under `tools/<role>/py/` runs the Python suite and a tool
+   under `tools/<role>/cpp/` the C++ jobs. A path no rule names (a
+   crate, a script) runs every job. The role's suites run together only
+   once it has an entry in `ROLE_SUITES`. Read the ordered rules for
+   the scope you intend, then add the rule and its cases; see
+   [What CI runs for a tools change](#what-ci-runs-for-a-tools-change).
+
+---
+
+## What CI runs for a tools change
+
+The rules are the `RULES` table in
+[build/py/bin/ci-classify.py](build/py/bin/ci-classify.py), held to the
+cases in [build/fixtures/ci-classify/cases.txt](build/fixtures/ci-classify/cases.txt)
+by `make check-ci-classify`. For a pull request that touches only:
+
+| Path                                                | Runs                                                                         |
+| --------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `tools/build/rust/`, `proto/`, the data-db fixtures | the build role's Rust tests and clippy, `check-cdef`, the dictionary gate    |
+| `tools/build/rust/apex-tprm/`                       | the same, and the ops role's Rust tests (the ops crate links it)             |
+| `tools/ops/` (a crate, a package, a script)         | the ops suites: its Rust tests and clippy, the shell smoke, the Python suite |
+| `tools/analysis/` (a crate, a package)              | the analysis suites: its Rust tests and clippy, and the Python suite         |
+| `tools/<role>/cpp/`                                 | the C++ jobs, which build it, and its role's suites                          |
+| `tools/Cargo.lock`                                  | every role's Rust tests and the build role's gates, in rebuilt images        |
+| `tools/uv.lock`, `tools/pyproject.toml`             | the Python suite, in an image rebuilt with the new wheels                    |
+| a member's `pyproject.toml`                         | its role's suites, the Python suite in a rebuilt image                       |
+
+Lint runs for every change. The ops role and the analysis role each run
+their suites together (`ROLE_SUITES`), and neither runs what stands on
+the build role. The Python suite is one suite: every member's tests and
+the demos' checkout tests, the target-generation tests among them. A
+crate that a crate of another role links must select that role's tests
+as well; `make check-ci-crates` (run by `make test-rust`) fails until
+its rule says so.
+
+The first rule a path matches decides, and two rules span every role
+(`tools/*/py/*` and `tools/*/cpp/*`). So a new role's packages and C++
+tools select the Python suite and the C++ jobs from the start, while
+its crates and scripts, like a new language under any role, match no
+rule and run every job until one is added with its cases. A new role's
+suites run together only once it has an entry in `ROLE_SUITES`; a Rust
+role also takes an entry in `RUST_JOBS`.
+
+What an image is rebuilt for is read from its Dockerfile's `COPY` lines,
+so a new input needs only its line. One written in a form the classifier
+does not read (a build variable in the path, for one) fails
+`make check-ci-classify` with the file and line.
