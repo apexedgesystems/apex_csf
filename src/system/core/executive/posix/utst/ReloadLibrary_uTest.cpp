@@ -1036,6 +1036,43 @@ TEST_F(ReloadRouteTest, ASecondReplacementIsTheLibraryTheBankHoldsThen) {
 }
 
 /**
+ * @test A replacement whose log file cannot be opened is swapped in all
+ *       the same: the reload answers success, the swap log and the system
+ *       log name the file that did not open, no log is reported attached
+ *       and the replacement's task runs.
+ */
+TEST_F(ReloadRouteTest, AReplacementWhoseLogCannotBeOpenedIsSwappedInAndReported) {
+  constexpr std::size_t PLUGIN_NO = 2;
+  std::uint8_t status = 0xFF;
+
+  // A directory stands where the renamed build's log file would be.
+  const auto NEW_LOG_FILE = modelLog(RenamedReloadTarget::COMPONENT_NAME);
+  std::filesystem::create_directories(NEW_LOG_FILE);
+
+  ASSERT_NO_FATAL_FAILURE(bankPlugin("ExecutiveTestPlugin_RenamedReload.so"));
+  ASSERT_NO_FATAL_FAILURE(lockTarget());
+  const std::uint16_t SEQ = sendReload();
+  ASSERT_NE(SEQ, 0u);
+  ASSERT_TRUE(ground_.reply(SEQ, POLL_LIMIT, status)) << "no reply to the reload";
+  ASSERT_EQ(status, static_cast<std::uint8_t>(CommandResult::SUCCESS)) << slurp(swapLog());
+
+  const std::string SWAP_LOG = slurp(swapLog());
+  EXPECT_NE(SWAP_LOG.find("RELOAD_LIBRARY_WARN: uid=0x00FB00 log_open_failed log=" +
+                          NEW_LOG_FILE.string()),
+            std::string::npos)
+      << SWAP_LOG;
+  EXPECT_EQ(SWAP_LOG.find("RELOAD_LIBRARY_LOG_ATTACHED"), std::string::npos) << SWAP_LOG;
+  const std::string SYSTEM_LINE =
+      "new component runs without a log: could not open " + NEW_LOG_FILE.string();
+  EXPECT_TRUE(waitForLine(fsRoot_ / "system.log", SYSTEM_LINE)) << slurp(fsRoot_ / "system.log");
+
+  EXPECT_TRUE(waitFor([&]() { return probe_.finished[PLUGIN_NO].load() > 1U; }))
+      << "the replacement's task is not dispatched";
+  EXPECT_EQ(inspectedInstance(), PLUGIN_NO);
+  EXPECT_TRUE(std::filesystem::is_directory(NEW_LOG_FILE));
+}
+
+/**
  * @test A reload sent over the command route while a run of the old
  *       instance's task is in flight waits for that run: nothing is
  *       swapped and nothing destroyed until it returns, then the
