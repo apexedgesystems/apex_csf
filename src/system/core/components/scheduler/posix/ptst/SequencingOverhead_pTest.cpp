@@ -99,11 +99,12 @@ PERF_TEST(SeqOverhead, WaitForPhase_FastPath) {
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
-      waitForPhase(counter, PHASE);
+      static_cast<void>(waitForPhase(counter, PHASE));
     }
   });
 
-  auto result = perf.throughputLoop([&] { waitForPhase(counter, PHASE); }, "waitForPhase-fastpath");
+  auto result = perf.throughputLoop([&] { static_cast<void>(waitForPhase(counter, PHASE)); },
+                                    "waitForPhase-fastpath");
 
   std::printf("\n[waitForPhase] Fast path (counter >= phase):\n");
   std::printf("  Median: %.3f ns\n", result.stats.median * 1000.0);
@@ -168,7 +169,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_SpinPath) {
       });
 
       const auto T0 = std::chrono::steady_clock::now();
-      waitForPhase(counter, WAIT_PHASE);
+      static_cast<void>(waitForPhase(counter, WAIT_PHASE));
       const auto T1 = std::chrono::steady_clock::now();
       (void)(T1 - T0);
 
@@ -185,7 +186,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_SpinPath) {
           advancePhase(counter, MAX_PHASE);
         });
 
-        waitForPhase(counter, WAIT_PHASE);
+        static_cast<void>(waitForPhase(counter, WAIT_PHASE));
         signaler.join();
       },
       "waitForPhase-spin");
@@ -255,7 +256,8 @@ PERF_TEST(SeqOverhead, Chain4_MinimalWork) {
 
   auto waitForCompletion = [&] {
     for (int wait = 0; wait < 100000; ++wait) {
-      if (seq.counter()->load(std::memory_order_acquire) == 1 && postEnd.load() > 0) {
+      // The chain's four completions are counted from 1.
+      if (seq.counter()->load(std::memory_order_acquire) == 5 && postEnd.load() > 0) {
         return;
       }
       std::this_thread::sleep_for(std::chrono::microseconds(1));
@@ -371,7 +373,8 @@ PERF_TEST(SeqOverhead, Chain4_ModelTest2Timing) {
 
   auto waitForCompletion = [&] {
     for (int wait = 0; wait < 200000; ++wait) {
-      if (seq.counter()->load(std::memory_order_acquire) == 1 && postEnd.load() > 0) {
+      // The chain's four completions are counted from 1.
+      if (seq.counter()->load(std::memory_order_acquire) == 5 && postEnd.load() > 0) {
         return;
       }
       std::this_thread::sleep_for(std::chrono::microseconds(10));

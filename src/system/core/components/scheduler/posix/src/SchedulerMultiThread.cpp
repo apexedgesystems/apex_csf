@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include <algorithm>
+#include <limits>
 #include <thread>
 
 #include <fmt/core.h>
@@ -235,29 +236,17 @@ std::uint8_t SchedulerMultiThread::doInit() noexcept {
                                               pools_[i]->workerCount()));
   }
 
-  // Count total task instances across all ticks for pool sizing, and the
-  // largest single-tick burst -- the number of contexts one tick can demand
-  // before any completion returns a context to the pool.
   std::size_t totalTaskInstances = 0;
-  std::size_t maxTickBurst = 0;
   for (const auto& tickIndices : schedule_) {
     totalTaskInstances += tickIndices.size();
-    maxTickBurst = std::max(maxTickBurst, tickIndices.size());
   }
 
-  // Pre-allocate context pools. Capacity must cover the densest tick with
-  // every one of its tasks dispatched before any completes, plus headroom
-  // for tasks still in flight from earlier ticks. Sizing from worker count
-  // alone starves dense ticks, and in production (fallback allocation
-  // disabled) a starved acquire has no heap escape.
-  for (std::size_t i = 0; i < pools_.size(); ++i) {
-    const std::size_t POOL_SIZE = maxTickBurst + pools_[i]->workerCount() * 2;
-    ctxPools_[i]->preallocate(POOL_SIZE);
-
+  sizeContextPools();
 #ifdef NDEBUG
-    ctxPools_[i]->setFallbackAlloc(false);
-#endif
+  for (auto& ctxPool : ctxPools_) {
+    ctxPool->setFallbackAlloc(false);
   }
+#endif
 
   componentLog()->info(label(),
                        fmt::format("Total task instances in schedule: {}", totalTaskInstances));
@@ -281,6 +270,34 @@ std::uint8_t SchedulerMultiThread::doInit() noexcept {
   return static_cast<std::uint8_t>(Status::SUCCESS);
 }
 
+/* ----------------------------- Context Capacity ----------------------------- */
+
+void SchedulerMultiThread::sizeContextPools() noexcept {
+  // The largest single-tick burst is the number of contexts one tick can
+  // demand before any completion returns one to its pool.
+  std::size_t maxTickBurst = 0;
+  for (const auto& tickIndices : schedule_) {
+    maxTickBurst = std::max(maxTickBurst, tickIndices.size());
+  }
+
+  // Capacity must cover the densest tick with every one of its tasks
+  // dispatched before any completes, plus headroom for tasks still in
+  // flight from earlier ticks. Sizing from worker count alone starves
+  // dense ticks, and in production (fallback allocation disabled) a
+  // starved acquire has no heap escape.
+  for (std::size_t i = 0; i < ctxPools_.size(); ++i) {
+    ctxPools_[i]->reserve(maxTickBurst + pools_[i]->workerCount() * 2);
+  }
+}
+
+Status SchedulerMultiThread::addTask(SchedulableTask& task, const TaskConfig& config) noexcept {
+  const Status RC = SchedulerBase::addTask(task, config);
+  if (RC == Status::SUCCESS) {
+    sizeContextPools();
+  }
+  return RC;
+}
+
 /* ----------------------------- Execution ----------------------------- */
 
 Status SchedulerMultiThread::executeTasksOnTickMulti(std::uint16_t tick) noexcept {
@@ -301,23 +318,15 @@ Status SchedulerMultiThread::executeTasksOnCycleMulti(std::uint64_t cycle) noexc
   periodViolationsThisTick_ = 0;
 
   // Collect errors from async task completions (from previous ticks)
-  // Check all pools for errors
-  bool hadErrors = false;
   auto* lg = componentLog();
   const int LOG_LEVEL = lg ? static_cast<int>(lg->level()) : 0;
-
-  for (auto& pool : pools_) {
+  // The test for pending errors stays in line: one load per pool on
+  // every dispatch, and a call only when a task failed.
+  bool hadErrors = false;
+  for (const auto& pool : pools_) {
     if (pool->hasErrors()) {
-      auto errors = pool->collectErrors();
-      while (!errors.empty()) {
-        hadErrors = true;
-        auto err = errors.front();
-        errors.pop();
-        if (lg && static_cast<int>(logs::SystemLog::Level::WARNING) >= LOG_LEVEL) {
-          lg->warning(label(), static_cast<std::uint8_t>(Status::WARN_TASK_NON_SUCCESS_RET),
-                      fmt::format("Task '{}' returned error code {}", err.label, err.errorCode));
-        }
-      }
+      hadErrors = logCompletionErrors(lg, LOG_LEVEL);
+      break;
     }
   }
 
@@ -341,12 +350,21 @@ Status SchedulerMultiThread::executeTasksOnCycleMulti(std::uint64_t cycle) noexc
   // pays a single read regardless of table size.
   const std::uint64_t DISPATCH_NS = apex::helpers::cpu::getMonotonicNs();
 
-  // A slot that holds a multi-second task takes the gated loop; every
-  // other slot takes the plain one, which tests nothing per visit.
-  if (slotHasGated_[TIDX] != 0U) {
-    dispatchSlot<true>(entryIndices, cycle, tick, DISPATCH_NS, lg, LOG_LEVEL);
+  // A slot that holds a multi-second task takes a gated loop; every
+  // other slot takes one that tests nothing per visit. A slot that holds
+  // a sequenced task is dispatched in two steps, so each such task can be
+  // placed among the tasks of its group that run with it.
+  const bool GATED = slotHasGated_[TIDX] != 0U;
+  if (slotHasSequenced_[TIDX] != 0U) {
+    if (GATED) {
+      dispatchSlot<true, true>(entryIndices, cycle, tick, DISPATCH_NS, lg, LOG_LEVEL);
+    } else {
+      dispatchSlot<false, true>(entryIndices, cycle, tick, DISPATCH_NS, lg, LOG_LEVEL);
+    }
+  } else if (GATED) {
+    dispatchSlot<true, false>(entryIndices, cycle, tick, DISPATCH_NS, lg, LOG_LEVEL);
   } else {
-    dispatchSlot<false>(entryIndices, cycle, tick, DISPATCH_NS, lg, LOG_LEVEL);
+    dispatchSlot<false, false>(entryIndices, cycle, tick, DISPATCH_NS, lg, LOG_LEVEL);
   }
 
   const Status OUT = hadErrors ? Status::WARN_TASK_NON_SUCCESS_RET : Status::SUCCESS;
@@ -354,11 +372,14 @@ Status SchedulerMultiThread::executeTasksOnCycleMulti(std::uint64_t cycle) noexc
   return OUT;
 }
 
-template <bool kGated>
+template <bool kGated, bool kSequenced>
 void SchedulerMultiThread::dispatchSlot(const std::vector<std::size_t>& entryIndices,
                                         [[maybe_unused]] std::uint64_t cycle, std::uint16_t tick,
                                         std::uint64_t dispatchNs, logs::SystemLog* lg,
                                         int logLevel) noexcept {
+  if constexpr (kSequenced) {
+    ++seqStamp_;
+  }
   for (std::size_t idx : entryIndices) {
     TaskEntry& entry = entries_[idx];
 
@@ -409,12 +430,147 @@ void SchedulerMultiThread::dispatchSlot(const std::vector<std::size_t>& entryInd
       //  - HARD_PERIOD_COMPLETE: Clock thread will FATAL, warning redundant
       //  - SOFT modes: Violations expected, count tracked for shutdown summary
     }
-    enqueueTask(&entry, tick, dispatchNs);
+    if constexpr (kSequenced) {
+      if (entry.isSequenced()) {
+        // What this tick knows of the entry's group, set the first time
+        // the group is met on it. A group counts its completions from
+        // rest. While any of its tasks is still running from an earlier
+        // tick the count is under way, and a task dispatched into it
+        // would be counted with that tick. So the group is not dispatched
+        // again until it has come to rest; its tasks due now are skipped
+        // and counted, whether or not busy tasks are otherwise skipped.
+        // The question is asked before any task of the group is handed
+        // over on this tick and its answer kept, so a task found running
+        // is of an earlier one. A group at rest has no task reading its
+        // counter, and the count starts again at 1 here.
+        SeqGroupState& group = seqGroups_[entry.seqGroup];
+        if (group.stamp != seqStamp_) {
+          group.stamp = seqStamp_;
+          group.together = 0;
+          group.aheadOfPhase = 0;
+          group.phase = std::numeric_limits<int>::min();
+          group.busy = false;
+          for (const std::size_t MEMBER : group.entries) {
+            if (entries_[MEMBER].stillRunning()) {
+              group.busy = true;
+              break;
+            }
+          }
+          if (!group.busy) {
+            entry.seqCounter->store(1, std::memory_order_release);
+          }
+        }
+        if (group.busy) {
+          ++entry.skipCount;
+          ++totalSkipCount_;
+          if (lg && static_cast<int>(logs::SystemLog::Level::WARNING) >= logLevel) {
+            lg->warning(label(), static_cast<std::uint8_t>(Status::WARN_PERIOD_VIOLATION),
+                        fmt::format("Skipping task '{}' at tick {} (its sequence group is still "
+                                    "running, skip #{})",
+                                    entry.task->getLabel(), tick, entry.skipCount));
+          }
+          continue;
+        }
+        // A group that sits on the slots in ascending phase order is
+        // handed over as it is met. One that does not waits for the end
+        // of the walk, where its entries are taken in phase order.
+        if (group.outOfOrder) {
+          heldBack_.push_back(&entry);
+        } else {
+          handOverSequenced(entry, tick, dispatchNs);
+        }
+        continue;
+      }
+    }
+    enqueueTask<false>(&entry, tick, dispatchNs);
+  }
+  if constexpr (kSequenced) {
+    if (!heldBack_.empty()) {
+      // Insertion sort by phase, stable and in place: the entries are
+      // few, and nothing is allocated.
+      for (std::size_t i = 1; i < heldBack_.size(); ++i) {
+        TaskEntry* const MOVED = heldBack_[i];
+        std::size_t at = i;
+        while (at > 0 && heldBack_[at - 1]->seqPhase > MOVED->seqPhase) {
+          heldBack_[at] = heldBack_[at - 1];
+          --at;
+        }
+        heldBack_[at] = MOVED;
+      }
+      for (TaskEntry* const HELD : heldBack_) {
+        handOverSequenced(*HELD, tick, dispatchNs);
+      }
+      heldBack_.clear();
+    }
+  }
+}
+
+void SchedulerMultiThread::handOverSequenced(TaskEntry& entry, std::uint16_t tick,
+                                             std::uint64_t dispatchNs) noexcept {
+  // A group's counter is 1 when its first task of a tick is handed over
+  // and each of its tasks advances it once on completing. So a task that
+  // must follow AHEAD tasks waits for the counter to reach AHEAD + 1.
+  // AHEAD counts the entries the pools accepted: a task whose earlier
+  // phases are not on this tick, were skipped, or were refused by their
+  // pool waits for none of them. Entries of one group come here in
+  // ascending phase order, so when a phase begins every entry accepted
+  // so far is ahead of it. The hand-over reads AHEAD from the group's
+  // state, which is why it is settled before the call.
+  SeqGroupState& group = seqGroups_[entry.seqGroup];
+  if (entry.seqPhase > group.phase) {
+    group.aheadOfPhase = group.together;
+    group.phase = entry.seqPhase;
+  }
+  if (enqueueTask<true>(&entry, tick, dispatchNs)) {
+    ++group.together;
   }
 }
 
 bool SchedulerMultiThread::waitForInFlightTasks(std::uint64_t timeoutNs) noexcept {
   return waitForInFlightTasksUntil(apex::helpers::cpu::getMonotonicNs() + timeoutNs);
+}
+
+bool SchedulerMultiThread::logCompletionErrors(logs::SystemLog* lg, int logLevel) noexcept {
+  bool hadErrors = false;
+  for (auto& pool : pools_) {
+    if (pool->hasErrors()) {
+      auto errors = pool->collectErrors();
+      while (!errors.empty()) {
+        hadErrors = true;
+        auto err = errors.front();
+        errors.pop();
+        if (lg && static_cast<int>(logs::SystemLog::Level::WARNING) >= logLevel) {
+          lg->warning(label(), static_cast<std::uint8_t>(Status::WARN_TASK_NON_SUCCESS_RET),
+                      fmt::format("Task '{}' returned error code {}", err.label, err.errorCode));
+        }
+      }
+    }
+  }
+  return hadErrors;
+}
+
+bool SchedulerMultiThread::settled() noexcept {
+  // An entry reads idle once each of its invocations has run to the mark
+  // its worker sets inside the task call. A pool reads idle once every
+  // worker that entered a task call has left it and has filed the call's
+  // completion record. This thread is the only one that dispatches, so
+  // with both idle nothing is queued, running or completing.
+  for (const TaskEntry& entry : entries_) {
+    if (entry.stillRunning()) {
+      return false;
+    }
+  }
+  for (const auto& pool : pools_) {
+    if (pool->threadsRunning()) {
+      return false;
+    }
+  }
+
+  // The completion records carry task labels; logging them here leaves
+  // none behind.
+  auto* lg = componentLog();
+  static_cast<void>(logCompletionErrors(lg, lg ? static_cast<int>(lg->level()) : 0));
+  return true;
 }
 
 bool SchedulerMultiThread::waitForInFlightTasksUntil(std::uint64_t deadlineNs) noexcept {
@@ -485,7 +641,7 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
   // wait (scheduler stopping) skips execution and the phase advance --
   // the chain is dying, and advancing would fake phase completion.
   if (entry != nullptr && entry->isSequenced()) {
-    if (!waitForPhase(*entry->seqCounter, entry->seqPhase, &ctx->self->stopping_)) {
+    if (!waitForPhase(*entry->seqCounter, ctx->seqWait, &ctx->self->stopping_)) {
       entry->markCompleted();
       const std::uint8_t poolIdAbort = ctx->poolId;
       if (poolIdAbort < ctx->self->ctxPools_.size()) {
@@ -497,9 +653,11 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
 
   const std::uint8_t rc = ctx->task->execute();
 
-  // Advance sequencing counter after task completion
+  // Advance sequencing counter after task completion. The count only
+  // rises within a tick; the tick thread starts it again at 1 when it
+  // next dispatches the group.
   if (entry != nullptr && entry->isSequenced()) {
-    advancePhase(*entry->seqCounter, entry->seqMaxPhase);
+    advancePhase(*entry->seqCounter, std::numeric_limits<int>::max());
   }
 
   // Mark task as completed (for deadline tracking)
@@ -517,8 +675,13 @@ std::uint8_t SchedulerMultiThread::taskTrampoline(void* raw) noexcept {
   return rc;
 }
 
-void SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
-                                       std::uint64_t dispatchNs) noexcept {
+template <bool kSequenced>
+std::conditional_t<kSequenced, bool, void>
+SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
+                                  std::uint64_t dispatchNs) noexcept {
+  // Only the sequenced hand-over counts the entries its pool took, so only
+  // that instantiation returns a result.
+  using Taken = std::conditional_t<kSequenced, bool, void>;
   // First drop and every interval-th after: surfaces sustained exhaustion
   // without logging at tick rate from the dispatch path. Power of two so the
   // modulo compiles to a mask; the totalDispatchDrops_ counter stays exact.
@@ -547,7 +710,7 @@ void SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
                             "(total drops: {})",
                             task->getLabel(), tick, totalDispatchDrops_));
     }
-    return;
+    return static_cast<Taken>(false);
   }
 
   // Mark task as dispatched (for deadline tracking)
@@ -556,6 +719,9 @@ void SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
   ctx->tick = tick;
   ctx->poolId = poolId;
   ctx->entry = entry; // Store entry for sequencing in trampoline
+  if constexpr (kSequenced) {
+    ctx->seqWait = static_cast<int>(seqGroups_[entry->seqGroup].aheadOfPhase) + 1;
+  }
   const auto STATUS = pools_[poolId]->tryEnqueue(task->getLabel().data(), {&taskTrampoline, ctx});
   if (STATUS != apex::concurrency::PoolStatus::SUCCESS) {
     // Bounded ring rejected the dispatch (full ring = the pool stopped
@@ -574,7 +740,9 @@ void SchedulerMultiThread::enqueueTask(TaskEntry* entry, std::uint16_t tick,
                             "(status {}, total drops: {})",
                             task->getLabel(), tick, static_cast<int>(STATUS), totalDispatchDrops_));
     }
+    return static_cast<Taken>(false);
   }
+  return static_cast<Taken>(true);
 }
 
 } // namespace scheduler
