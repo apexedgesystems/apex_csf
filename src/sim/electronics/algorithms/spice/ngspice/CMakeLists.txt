@@ -15,23 +15,35 @@ apex_module(sim_electronics_algorithms_spice_ngspice)
 # Sources
 # ------------------------------------------------------------------------------
 
-set(LIB_SOURCES "${SRC_DIR}/NgspiceWrapper.cpp")
+set(CPP_SOURCES "${SRC_DIR}/NgspiceWrapper.cpp")
+
+# ------------------------------------------------------------------------------
+# Dependencies
+# ------------------------------------------------------------------------------
+
+# libngspice is optional: without it the wrapper builds and reports the library
+# as unavailable. Its version is the one in the package file installed beside
+# it, which CMake's own pkg-config reader (3.31) resolves without a pkg-config
+# program. The version stays empty where the file or that reader is missing.
+find_library(NGSPICE_LIB ngspice)
+set(NGSPICE_DEPS "")
+set(NGSPICE_HAS 0)
+set(NGSPICE_VERSION "")
+if (NGSPICE_LIB)
+  set(NGSPICE_DEPS ${NGSPICE_LIB})
+  set(NGSPICE_HAS 1)
+  cmake_path(GET NGSPICE_LIB PARENT_PATH NGSPICE_LIB_DIR)
+  set(NGSPICE_PACKAGE_FILE "${NGSPICE_LIB_DIR}/pkgconfig/ngspice.pc")
+  if (EXISTS "${NGSPICE_PACKAGE_FILE}" AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.31)
+    cmake_pkg_config(EXTRACT "${NGSPICE_PACKAGE_FILE}" QUIET)
+    set(NGSPICE_VERSION "${CMAKE_PKG_CONFIG_VERSION}")
+  endif ()
+endif ()
+message(STATUS "${LIB_NAME}: libngspice '${NGSPICE_LIB}', version '${NGSPICE_VERSION}'")
 
 # ------------------------------------------------------------------------------
 # Library
 # ------------------------------------------------------------------------------
-
-# Optional: Find libngspice if available
-find_library(NGSPICE_LIB ngspice)
-if (NGSPICE_LIB)
-  set(NGSPICE_DEPS ${NGSPICE_LIB})
-  set(NGSPICE_HAS 1)
-  message(STATUS "Found libngspice: ${NGSPICE_LIB}")
-else ()
-  set(NGSPICE_DEPS "")
-  set(NGSPICE_HAS 0)
-  message(STATUS "libngspice not found - wrapper will use fixture-based verification only")
-endif ()
 
 apex_add_library(
   NAME
@@ -41,14 +53,14 @@ apex_add_library(
   INC
   "${INC_DIR}"
   SRC
-  ${LIB_SOURCES}
+  ${CPP_SOURCES}
   DEPS_PUBLIC
   sim_electronics_algorithms_mna
   utilities_compatibility
   ${NGSPICE_DEPS}
+  DEFS_PUBLIC
+  APEX_HAS_LIBNGSPICE=${NGSPICE_HAS}
 )
-
-target_compile_definitions(${LIB_NAME} PUBLIC APEX_HAS_LIBNGSPICE=${NGSPICE_HAS})
 
 # ------------------------------------------------------------------------------
 # Opt-ins (coverage, doxygen, UPX)
