@@ -12,6 +12,12 @@ entry that begins with **Breaking:**.
 
 ### Added
 
+- Project documents: this changelog, `SECURITY.md` with private vulnerability
+  reporting, `CONTRIBUTING.md` with the project's conventions and the standards
+  they follow, `SUPPORT.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
+  issue forms and a pull request template.
+  ([#86](https://github.com/apexedgesystems/apex_csf/pull/86),
+  [#217](https://github.com/apexedgesystems/apex_csf/pull/217))
 - Multi-fidelity circuit simulation: MNA solvers (sparse, dense, batched CUDA),
   transient and AC analysis, device models from R, L and C through MOSFET and
   BJT, a `Circuit` builder API, an ngspice reference wrapper (`NgspiceWrapper`)
@@ -196,9 +202,6 @@ entry that begins with **Breaking:**.
   `THIRD_PARTY_NOTICES.md` from it.
   ([#14](https://github.com/apexedgesystems/apex_csf/pull/14),
   [#87](https://github.com/apexedgesystems/apex_csf/pull/87))
-- Project documents: this changelog, `SECURITY.md` with private vulnerability
-  reporting, `CONTRIBUTING.md`, issue forms and a pull request template.
-  ([#86](https://github.com/apexedgesystems/apex_csf/pull/86))
 - Platform registry: `mk/platforms.mk` holds one row per target platform, and
   the build targets, compose services, CI matrices and image lists derive from
   it. After editing it run `make regen-platforms`; `make check-platforms` fails
