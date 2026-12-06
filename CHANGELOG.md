@@ -77,6 +77,8 @@ any such change is called out explicitly in its entry.
 - `LockFreeQueue::tryPopSoleConsumer()`: a pop with no compare-and-swap for a
   queue that one thread at a time consumes; the interface's two drains use
   it.
+- `COMPAT_ALWAYS_INLINE` in `compat_attributes.hpp` builds a function into
+  each of its callers; the lock-free queue's push uses it for its claim step.
 
 ### Changed
 

@@ -117,9 +117,6 @@ public:
   [[nodiscard]] std::size_t count() const noexcept;
 
 private:
-  /// Take `n` off the count, with the mutex held, and wake the waiters when it reaches zero.
-  void takeLocked(std::size_t n);
-
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::atomic<std::size_t> count_;

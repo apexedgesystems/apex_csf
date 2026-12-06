@@ -25,7 +25,7 @@ Header-only compatibility shims providing portability across C++ standards, Open
 
 | Header                   | Purpose               | Key Features                                                                                             |
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
-| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                                         |
+| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_ALWAYS_INLINE`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                 |
 | `compat_byteswap.hpp`    | Byte order conversion | `byteswap()`, `byteswap_ieee()` - C++23 shim                                                             |
 | `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim                                                               |
 | `compat_endian.hpp`      | Endian detection      | `endian` enum, `NATIVE_ENDIAN` - C++20 shim                                                              |
@@ -144,6 +144,15 @@ int processPacket() COMPAT_HOT;
 if (COMPAT_LIKELY(packetValid)) {
   // fast path
 }
+```
+
+`COMPAT_ALWAYS_INLINE` builds a function into each of its callers whatever
+the optimizer would choose (`inline` alone on other compilers). It is for a
+short function on a timed path whose call the compiler would otherwise
+keep, and the definition must be visible at every call.
+
+```cpp
+COMPAT_ALWAYS_INLINE Cell* claim(std::size_t& pos) noexcept;
 ```
 
 ### Endian Detection

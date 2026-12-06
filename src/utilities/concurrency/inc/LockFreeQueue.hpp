@@ -41,6 +41,7 @@
  *    construction, and a push assigns into it.
  */
 
+#include "src/utilities/compatibility/inc/compat_attributes.hpp"
 #include "src/utilities/concurrency/inc/Cache.hpp"
 #include "src/utilities/concurrency/inc/RingIndex.hpp"
 #include "src/utilities/concurrency/inc/RingStorage.hpp"
@@ -258,8 +259,9 @@ private:
   template <std::memory_order Publish, class U> [[nodiscard]] bool push(U&& value) noexcept;
 
   /// First half of a push: claims the cell at the producer cursor. Returns the cell and sets
-  /// `pos` to its position, or returns nullptr when the ring is full or closed.
-  [[nodiscard]] Cell* claim(std::size_t& pos) noexcept;
+  /// `pos` to its position, or returns nullptr when the ring is full or closed. Built into
+  /// each push, so that a push is one loop with no call in it.
+  [[nodiscard]] COMPAT_ALWAYS_INLINE Cell* claim(std::size_t& pos) noexcept;
 
   /// Second half of a push: stores the element and releases the cell to the consumers.
   template <std::memory_order Publish, class U> void store(Cell& cell, std::size_t pos, U&& value) {
