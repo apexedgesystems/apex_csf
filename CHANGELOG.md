@@ -14,12 +14,17 @@ entry that begins with **Breaking:**.
 
 - Multi-fidelity circuit simulation: MNA solvers (sparse, dense, batched CUDA),
   transient and AC analysis, device models from R, L and C through MOSFET and
-  BJT, a `Circuit` builder API and an Intel 4004 model.
+  BJT, a `Circuit` builder API, an ngspice reference wrapper (`NgspiceWrapper`)
+  and an Intel 4004 model.
   ([#7](https://github.com/apexedgesystems/apex_csf/pull/7),
   [#195](https://github.com/apexedgesystems/apex_csf/pull/195),
   [#199](https://github.com/apexedgesystems/apex_csf/pull/199),
   [#200](https://github.com/apexedgesystems/apex_csf/pull/200),
-  [#204](https://github.com/apexedgesystems/apex_csf/pull/204))
+  [#204](https://github.com/apexedgesystems/apex_csf/pull/204),
+  [#216](https://github.com/apexedgesystems/apex_csf/pull/216))
+- `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
+  network of on/off transistors by events, with no matrix and no time step.
+  ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
 - A bundle's `TOOLS` accepts Rust, shell and Python tools as well as C++
   targets, staged to run from wherever the package is copied; a tool that
   cannot run on the target fails the build.
