@@ -1,14 +1,26 @@
+<!--
+Title: imperative, capitalized, no trailing period, at most 65 characters,
+no type prefix. It becomes the commit subject on main. See CONTRIBUTING.md.
+-->
+
 ## Summary
 
-<!-- What this PR changes and why, in a few sentences. -->
+<!-- One to three bullets: what changes and why. -->
 
-## Changes
+## Details
 
-<!-- Bullet list of the concrete changes in the diff. -->
+<!--
+The problem, the resulting behavior, design decisions, limits and
+compatibility. Delete this section for a small change.
+-->
 
-## Testing
+## Test plan
 
-- [ ] `make format-check` passes
-- [ ] `make static` passes
-- [ ] Tests pass (`make compose-testp`, plus `make test-rust` / `make test-py` if tools changed)
-- [ ] Docs updated where behavior changed (module README, `CHANGELOG.md` under Unreleased)
+<!-- Tick what you ran and delete what does not apply to this change. -->
+
+- [ ] `make compose-format-check`
+- [ ] `make compose-debug` and `make compose-testp`
+- [ ] `make compose-static`
+- [ ] `make compose-asan-ubsan`
+- [ ] Tool suites, for a tools change (`make test-rust`, `make clippy`, `make test-py`, `make test-sh`)
+- [ ] Documentation updated with the code: the module README, and a `CHANGELOG.md` entry in the form CONTRIBUTING.md states

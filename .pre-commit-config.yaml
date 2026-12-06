@@ -11,10 +11,16 @@ files: |
     docs/|
     docker/|
     tools/|
+    \.github/|
     (CMakeLists\.txt|
      ExternalDependencies\.cmake|
      Makefile|
      README\.md|
+     CHANGELOG\.md|
+     CODE_OF_CONDUCT\.md|
+     CONTRIBUTING\.md|
+     SECURITY\.md|
+     SUPPORT\.md|
      LICENSE(\.txt)?|
      Dockerfile(\..*)?|
      \.pre-commit-config\.yaml|

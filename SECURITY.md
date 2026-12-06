@@ -18,11 +18,11 @@ otherwise.
 
 ## Supported Versions
 
-| Version        | Supported                |
-| -------------- | ------------------------ |
-| Latest release | Yes                      |
-| `main`         | Yes (development head)   |
-| Older releases | No -- upgrade to latest  |
+| Version        | Supported               |
+| -------------- | ----------------------- |
+| Latest release | Yes                     |
+| `main`         | Yes (development head)  |
+| Older releases | No -- upgrade to latest |
 
 While the major version is 0, fixes land on `main` and ship in the next
 release; there are no backport branches.

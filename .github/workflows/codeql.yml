@@ -15,7 +15,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: "0 8 * * 1"   # weekly, Monday 08:00 UTC
+    - cron: "0 8 * * 1" # weekly, Monday 08:00 UTC
 
 permissions:
   contents: read

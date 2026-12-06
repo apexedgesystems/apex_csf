@@ -13,7 +13,7 @@ name: Nightly
 
 on:
   schedule:
-    - cron: "0 7 * * *"   # 07:00 UTC daily (~midnight Pacific)
+    - cron: "0 7 * * *" # 07:00 UTC daily (~midnight Pacific)
   workflow_dispatch:
 
 permissions:
