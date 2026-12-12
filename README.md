@@ -110,8 +110,11 @@ int main(int argc, char* argv[]) {
 
 That is the entire pattern. The executive initializes the scheduler, registry,
 filesystem, and logging. Your component's `doInit()` registers tasks. The
-scheduler calls those tasks at the configured frequency. Everything in the
-hot path is RT-safe: no allocations, no blocking, bounded execution.
+scheduler calls those tasks at the configured frequency. Initialization and
+registration allocate and are not RT-safe; once execution starts, task
+dispatch allocates nothing. Whether a tick does bounded work depends on the
+scheduler model, the target and what your tasks call: see
+[How It Works](#2-how-it-works).
 
 For bare-metal targets, the same pattern applies with `McuExecutive`,
 `McuComponentBase`, and `McuScheduler<N>` -- zero heap allocation.
@@ -155,8 +158,20 @@ For bare-metal targets, the same pattern applies with `McuExecutive`,
 2. **Freeze** -- The registry locks. All queries become RT-safe (fixed-size,
    no allocation). No further registration.
 3. **Execution** -- The scheduler ticks at a fundamental frequency. Each task
-   fires based on its N/D frequency ratio and phase offset. All hot-path
-   operations are RT-safe.
+   fires based on its N/D frequency ratio and phase offset. Dispatch
+   allocates nothing and takes no lock.
+
+What the execution phase guarantees depends on the scheduler model and on
+your tasks. Single-thread and MCU dispatch do bounded work per tick.
+Multi-thread dispatch hands each task to a lock-free pool: the enqueue has
+no per-caller retry bound and may wake an idle worker, so it is
+RT-dependent. A task is as RT-safe as the calls it makes, and none of this
+alone qualifies a system deadline on a given host. Each library states its
+contract per operation in an RT table: see the
+[scheduler](src/system/core/components/scheduler/README.md#rt-safety-summary),
+[executive](src/system/core/executive/README.md#rt-safety) and
+[concurrency](src/utilities/concurrency/README.md#7-real-time-considerations)
+READMEs.
 
 The **scheduler** supports three execution models:
 
