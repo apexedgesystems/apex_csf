@@ -4,7 +4,8 @@ All notable changes to Apex CSF are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) with the
 project's own entry form, stated in
 [CONTRIBUTING.md](CONTRIBUTING.md#changelog-entries), and the project adheres
-to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the major
+to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for the public
+API stated in [CONTRIBUTING.md](CONTRIBUTING.md#versioning). While the major
 version is 0, minor releases may contain breaking changes; each one is an
 entry that begins with **Breaking:**.
 

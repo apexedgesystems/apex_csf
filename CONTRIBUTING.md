@@ -125,6 +125,26 @@ changes. The major version is 0, the initial development phase in which the
 specification lets anything change: a minor release may contain breaking
 changes, and every one is marked in the changelog.
 
+The public API that a breaking change is measured against is what a user of
+a release builds against or exchanges bytes with:
+
+- the headers in each library's `inc/` directory and the library targets
+  that export them;
+- the plugin interface in
+  [PluginInterface.hpp](src/system/core/infrastructure/system_component/posix/inc/PluginInterface.hpp),
+  versioned by `APEX_PLUGIN_ABI_VERSION`;
+- formats and protocols, on the wire and on disk: the contracts under
+  [compat/](compat/README.md) (TPRM payloads) and
+  [APROTO](src/system/core/infrastructure/protocols/aproto/README.md);
+- the command lines of the [tools](tools/README.md), and the keys of TPRM
+  and configuration files;
+- the `apex_add_*` CMake functions ([cmake/apex](cmake/apex/README.md))
+  and the targets `make help` lists.
+
+Tests, demos, CI workflows and the implementation files in a library's
+own `src/` directory are not part of it. Naming the boundary freezes
+nothing while the major version is 0.
+
 ### Changelog Entries
 
 `CHANGELOG.md` follows
