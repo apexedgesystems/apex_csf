@@ -12,6 +12,9 @@ no type prefix. It becomes the commit subject on main. See CONTRIBUTING.md.
 <!--
 The problem, the resulting behavior, design decisions, limits and
 compatibility. Delete this section for a small change.
+For code that runs every tick, frame or message: the effect on allocation,
+blocking and work per call, with before and after performance-test results,
+or why no such path is affected.
 -->
 
 ## Test plan

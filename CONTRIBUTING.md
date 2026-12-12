@@ -195,6 +195,13 @@ sections:
 
 Describe the final change, not the path to it.
 
+A change to code that runs every tick, frame or message also says, in
+Details, what it does to allocation, blocking and the work done per call,
+and under which target or configuration that holds. Give before and after
+results from the library's performance tests (its `ptst/` directory) under
+the same build and workload, or say why no such path is affected. A
+passing test suite shows correctness, not that a deadline is met.
+
 ### Code and Documentation
 
 - Formatting is mechanical: `make compose-format`, or `make format` inside
@@ -230,6 +237,9 @@ under those terms.
   separate pull requests.
 - Pull requests are squash-merged, so the branch history does not need to
   be tidy but the title and description do.
+- Before merging, the maintainer checks that the title, the description
+  and the changelog entry describe the final revision, and that the test
+  plan was run on it.
 
 ---
 
