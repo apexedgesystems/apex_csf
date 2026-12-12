@@ -4,7 +4,7 @@
 **Platform:** Linux
 **C++ Standard:** C++17
 
-Industrial fieldbus protocol implementations for real-time and embedded systems. Zero-allocation I/O paths with RT-safe interfaces.
+Industrial fieldbus protocol implementations for real-time and embedded systems. Frame I/O works on caller-provided buffers; whether a call suits a real-time loop depends on the operation, the backend and the timeout passed (see [Design Principles](#3-design-principles)).
 
 ---
 
@@ -94,17 +94,31 @@ Do you need industrial/automotive bus communication?
 
 ### RT-Safety
 
-All fieldbus I/O operations are RT-safe:
+No fieldbus call is RT-safe unconditionally. On the CAN and Modbus (TCP and
+RTU) receive paths, what the call does depends on the timeout the caller
+passes:
 
-| Annotation  | Meaning                                                    |
-| ----------- | ---------------------------------------------------------- |
-| **RT-SAFE** | No allocation, bounded execution, safe for real-time loops |
+| Timeout passed | What the call does                                                                                                   |
+| -------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Negative       | Waits in `poll` or `epoll_wait` until data arrives. A silent peer holds the caller indefinitely: not for an RT loop  |
+| Positive       | Waits up to the timeout, best effort, in a blocking system call                                                      |
+| Zero           | Returns at once, `WOULD_BLOCK` when nothing is ready. It still makes system calls, which alone qualifies no deadline |
 
-### Zero-Allocation Design
+LIN takes no per-call timeout: its transfers wait up to the configured
+response timeout, as in the positive row.
 
-- Frame send/receive use caller-provided buffers
-- No internal heap allocation on hot paths
-- Bounded execution time proportional to frame size
+The caller picks a timeout that fits its period, handles `WOULD_BLOCK`, and
+opens, configures and connects before the loop starts. Each protocol's
+README marks its operations one by one; read those marks with the
+conditions above.
+
+### Buffers
+
+- Frame send and receive use caller-provided buffers.
+- How long a receive takes is set by the timeout and the peer, not by the
+  frame size alone.
+- Error reporting is outside the buffer path: the Modbus TCP transport
+  writes a message into a `std::string` when a read times out or fails.
 
 ### Consistent Timeout Semantics
 
