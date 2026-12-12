@@ -20,16 +20,26 @@ Industrial fieldbus protocol implementations for real-time and embedded systems.
 
 ## 1. Quick Reference
 
-| Protocol                 | Namespace                        | Best For                       |
-| ------------------------ | -------------------------------- | ------------------------------ |
-| [CAN Bus](can/README.md) | `apex::protocols::fieldbus::can` | Automotive, industrial control |
+| Protocol                   | Namespace                           | Best For                                       |
+| -------------------------- | ----------------------------------- | ---------------------------------------------- |
+| [CAN Bus](can/README.md)   | `apex::protocols::fieldbus::can`    | Automotive, industrial control                 |
+| [LIN](lin/README.md)       | `apex::protocols::fieldbus::lin`    | Automotive body electronics, low-speed sensors |
+| [Modbus](modbus/README.md) | `apex::protocols::fieldbus::modbus` | Industrial automation over RTU or TCP          |
 
 ### Headers
 
 ```cpp
 // CAN Bus
-#include "src/system/core/protocols/fieldbus/can/inc/CanDevice.hpp"
-#include "src/system/core/protocols/fieldbus/can/inc/CanBusAdapter.hpp"
+#include "src/system/core/infrastructure/protocols/fieldbus/can/inc/CanDevice.hpp"
+#include "src/system/core/infrastructure/protocols/fieldbus/can/inc/CanBusAdapter.hpp"
+
+// LIN
+#include "src/system/core/infrastructure/protocols/fieldbus/lin/inc/LinController.hpp"
+
+// Modbus
+#include "src/system/core/infrastructure/protocols/fieldbus/modbus/inc/ModbusMaster.hpp"
+#include "src/system/core/infrastructure/protocols/fieldbus/modbus/inc/ModbusRtuTransport.hpp"
+#include "src/system/core/infrastructure/protocols/fieldbus/modbus/inc/ModbusTcpTransport.hpp"
 ```
 
 ---
@@ -43,6 +53,8 @@ Industrial fieldbus protocol implementations for real-time and embedded systems.
 | Vehicle ECU communication         | **CAN**                     |
 | Industrial sensor networks        | **CAN**                     |
 | Deterministic real-time messaging | **CAN**                     |
+| Automotive body electronics       | **LIN**                     |
+| PLCs, drives and industrial I/O   | **Modbus** (RTU or TCP)     |
 | Remote network communication      | TCP/UDP (not fieldbus)      |
 | Same-machine IPC                  | Unix sockets (not fieldbus) |
 
@@ -65,7 +77,11 @@ Do you need industrial/automotive bus communication?
   |             |
   |             +-- YES --> CAN Bus library
   |             |
-  |             +-- NO --> Future: ModBus, etc.
+  |             +-- NO --> Is it a LIN sub-bus over UART?
+  |                          |
+  |                          +-- YES --> LIN library
+  |                          |
+  |                          +-- NO --> Modbus RTU or TCP? --> Modbus library
   |
   +-- NO --> Need network communication?
               |
@@ -136,5 +152,7 @@ docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -
 ## 5. See Also
 
 - **[CAN Bus Library](can/README.md)** - SocketCAN implementation
+- **[LIN Library](lin/README.md)** - LIN master/slave controller over UART
+- **[Modbus Library](modbus/README.md)** - Modbus RTU and TCP master
 - **[Network Protocols](../network/README.md)** - TCP/UDP/Unix sockets
 - **[Framing Protocols](../framing/README.md)** - SLIP/COBS for message boundaries

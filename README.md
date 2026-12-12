@@ -198,8 +198,8 @@ make compose-riscv-release     # RISC-V 64
 ### Firmware
 
 ```bash
-make compose-stm32                                          # Build
-make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor     # Flash
+make compose-stm32                                            # Build
+make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor_demo  # Flash
 ```
 
 Run `make help` for the full list of targets.
@@ -319,16 +319,16 @@ testing; Python CLI tools for operations decks and Monte Carlo plotting.
 
 ### Bare-Metal Targets
 
-| Platform    | MCU/Arch       | Compiler              | Flash Tool |
-| ----------- | -------------- | --------------------- | ---------- |
-| STM32       | ARM Cortex-M4  | arm-none-eabi-gcc     | st-flash   |
-| Arduino     | AVR ATmega328P | avr-gcc (Arduino CLI) | avrdude    |
-| Pico        | ARM Cortex-M0+ | arm-none-eabi-gcc     | picotool   |
-| ESP32       | Xtensa LX7     | xtensa-esp32s3-elf    | esptool    |
-| ATmega328PB | AVR            | avr-gcc               | avrdude    |
-| C2000       | TI C28x DSP    | cl2000                | UniFlash   |
-| Zephyr      | ARM Cortex-M   | Zephyr SDK (GCC)      | west       |
-| PIC32       | MIPS32         | xc32-gcc              | pic32prog  |
+| Platform    | MCU/Arch          | Compiler              | Flash Tool |
+| ----------- | ----------------- | --------------------- | ---------- |
+| STM32       | ARM Cortex-M4, M7 | arm-none-eabi-gcc     | st-flash   |
+| Arduino     | AVR ATmega328P    | avr-gcc (Arduino CLI) | avrdude    |
+| Pico        | ARM Cortex-M0+    | arm-none-eabi-gcc     | picotool   |
+| ESP32       | Xtensa LX7        | xtensa-esp32s3-elf    | esptool    |
+| ATmega328PB | AVR               | avr-gcc               | avrdude    |
+| C2000       | TI C28x DSP       | cl2000                | UniFlash   |
+| Zephyr      | ARM Cortex-M      | Zephyr SDK (GCC)      | west       |
+| PIC32       | MIPS32            | xc32-gcc              | pic32prog  |
 
 Zephyr, ATmega328PB, and PIC32 ship toolchain images without in-tree demo
 firmware yet.
@@ -372,7 +372,7 @@ make test-rust
 make test-py
 make test-sh
 
-# Code coverage (reports: build/hosted-x86_64-debug/coverage/*/html/index.html)
+# Code coverage (report: build/hosted-x86_64-coverage/coverage/index.html)
 make compose-coverage
 
 # Sanitizers
