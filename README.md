@@ -472,19 +472,19 @@ Performance benchmarking uses
 
 ### Protocols
 
-| Library                                                                            | Namespace                                | Description                                                             |
-| ---------------------------------------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------- |
-| [aproto](src/system/core/infrastructure/protocols/aproto/README.md)                | `system_core::protocols::aproto`         | Binary command/telemetry protocol with optional CRC and AEAD encryption |
-| [ccsds_spp](src/system/core/infrastructure/protocols/ccsds/spp/README.md)          | `protocols::ccsds::spp`                  | CCSDS Space Packet Protocol (CCSDS 133.0-B-2)                           |
-| [ccsds_epp](src/system/core/infrastructure/protocols/ccsds/epp/README.md)          | `protocols::ccsds::epp`                  | CCSDS Encapsulation Packet Protocol (CCSDS 133.1-B-3)                   |
-| [framing](src/system/core/infrastructure/protocols/framing/README.md)              | `apex::protocols::{slip,cobs}`           | Zero-allocation COBS and SLIP framing for byte streams                  |
-| [fieldbus](src/system/core/infrastructure/protocols/fieldbus/README.md)            | `apex::protocols::fieldbus`              | CAN, LIN, and Modbus on caller-provided buffers with per-call timeouts  |
-| [network](src/system/core/infrastructure/protocols/network/README.md)              | `apex::protocols::{tcp,udp,unix_socket}` | TCP, UDP, Unix sockets with epoll-based event loop                      |
-| [uart](src/system/core/infrastructure/protocols/serial/uart/README.md)             | `apex::protocols::serial::uart`          | Linux serial ports: RS-232, RS-422, RS-485 and USB-serial adapters      |
-| [spi](src/system/core/infrastructure/protocols/spi/README.md)                      | `apex::protocols::spi`                   | Linux SPI master over the spidev interface                              |
-| [i2c](src/system/core/infrastructure/protocols/i2c/README.md)                      | `apex::protocols::i2c`                   | Linux I2C master over the i2c-dev interface                             |
-| [bluetooth](src/system/core/infrastructure/protocols/wireless/bluetooth/README.md) | `apex::protocols::wireless::bluetooth`   | Bluetooth RFCOMM serial port emulation                                  |
-| [common](src/system/core/infrastructure/protocols/common/README.md)                | `apex::protocols`                        | Byte-level I/O tracing and formatting mixins                            |
+| Library                                                                            | Namespace                                | Description                                                                      |
+| ---------------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
+| [aproto](src/system/core/infrastructure/protocols/aproto/README.md)                | `system_core::protocols::aproto`         | Binary command/telemetry protocol with optional CRC and AEAD encryption          |
+| [ccsds_spp](src/system/core/infrastructure/protocols/ccsds/spp/README.md)          | `protocols::ccsds::spp`                  | CCSDS Space Packet Protocol (CCSDS 133.0-B-2)                                    |
+| [ccsds_epp](src/system/core/infrastructure/protocols/ccsds/epp/README.md)          | `protocols::ccsds::epp`                  | CCSDS Encapsulation Packet Protocol (CCSDS 133.1-B-3)                            |
+| [framing](src/system/core/infrastructure/protocols/framing/README.md)              | `apex::protocols::{slip,cobs}`           | Zero-allocation COBS and SLIP framing for byte streams                           |
+| [fieldbus](src/system/core/infrastructure/protocols/fieldbus/README.md)            | `apex::protocols::fieldbus`              | CAN, LIN, and Modbus on caller-provided buffers; I/O contracts are per operation |
+| [network](src/system/core/infrastructure/protocols/network/README.md)              | `apex::protocols::{tcp,udp,unix_socket}` | TCP, UDP, Unix sockets with epoll-based event loop                               |
+| [uart](src/system/core/infrastructure/protocols/serial/uart/README.md)             | `apex::protocols::serial::uart`          | Linux serial ports: RS-232, RS-422, RS-485 and USB-serial adapters               |
+| [spi](src/system/core/infrastructure/protocols/spi/README.md)                      | `apex::protocols::spi`                   | Linux SPI master over the spidev interface                                       |
+| [i2c](src/system/core/infrastructure/protocols/i2c/README.md)                      | `apex::protocols::i2c`                   | Linux I2C master over the i2c-dev interface                                      |
+| [bluetooth](src/system/core/infrastructure/protocols/wireless/bluetooth/README.md) | `apex::protocols::wireless::bluetooth`   | Bluetooth RFCOMM serial port emulation                                           |
+| [common](src/system/core/infrastructure/protocols/common/README.md)                | `apex::protocols`                        | Byte-level I/O tracing and formatting mixins                                     |
 
 ### Hardware Abstraction
 

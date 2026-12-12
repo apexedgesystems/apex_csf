@@ -94,49 +94,72 @@ Do you need industrial/automotive bus communication?
 
 ### RT-Safety
 
-No fieldbus call is RT-safe unconditionally. On the CAN and Modbus (TCP and
-RTU) receive paths, what the call does depends on the timeout the caller
-passes:
+No fieldbus call is RT-safe unconditionally, and a timeout is not a
+deadline for the transfer: it limits one wait, and a receive may wait more
+than once. What each receive path does, as its source has it:
 
-| Timeout passed | What the call does                                                                                                   |
-| -------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Negative       | Waits in `poll` or `epoll_wait` until data arrives. A silent peer holds the caller indefinitely: not for an RT loop  |
-| Positive       | Waits up to the timeout, best effort, in a blocking system call                                                      |
-| Zero           | Returns at once, `WOULD_BLOCK` when nothing is ready. It still makes system calls, which alone qualifies no deadline |
+| Receive path                          | Waits                                                                                                                                                                                                                                                                   | When nothing arrives                                                                                                                        |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| CAN `recv`                            | Reads first and waits in `poll` only when no frame is queued. A wait that is interrupted starts again with the full timeout, and a wait that reports ready goes back to the read                                                                                        | `WOULD_BLOCK`                                                                                                                               |
+| CAN `recvBatch`                       | Applies the timeout to the first frame, then drains queued frames without waiting                                                                                                                                                                                       | Returns a count of zero, for an error as well                                                                                               |
+| Modbus TCP `receiveResponse`          | Two reads, the header and then the body, each one `epoll_wait` with the full timeout                                                                                                                                                                                    | `ERROR_TIMEOUT`, with a zero timeout too, and when the peer has closed the connection. A header or body that arrives short is `ERROR_FRAME` |
+| Modbus RTU `receiveResponse`          | Reads the frame in stages, and every partial read within a stage waits with the full timeout again                                                                                                                                                                      | `WOULD_BLOCK` when a wait expires or, with a zero timeout, nothing is ready; `ERROR_TIMEOUT` for an empty read                              |
+| LIN `receiveResponse`, `requestFrame` | No timeout argument. The first byte waits up to the configured response timeout and each further chunk up to the inter-byte timeout. `requestFrame` first sends a header: a break through `tcsendbreak`, whose length is the driver's, then a timed write of the header | `ERROR_NO_RESPONSE`, for a response that stops part-way as well                                                                             |
+| LIN `waitForHeader`                   | The sync byte waits up to the timeout passed, or the configured response timeout in the overload without one; the identifier byte then waits up to the inter-byte timeout                                                                                               | `ERROR_TIMEOUT`                                                                                                                             |
 
-LIN takes no per-call timeout: its transfers wait up to the configured
-response timeout, as in the positive row.
+On the CAN and Modbus receive paths a negative timeout makes each wait
+unlimited: the call returns when data arrives or the descriptor reports an
+error, and a silent peer holds the caller indefinitely. That is not for an
+RT loop. A zero timeout does not wait, but the call still makes system
+calls, which alone qualifies no deadline.
 
-The caller picks a timeout that fits its period, handles `WOULD_BLOCK`, and
-opens, configures and connects before the loop starts. Each protocol's
-README marks its operations one by one; read those marks with the
-conditions above.
+A receive that fails part-way keeps nothing for a retry: the next call
+starts a new frame. With collision detection on, a LIN write also waits up
+to the response timeout for its own bytes to read back.
+
+A caller with a deadline measures it itself, treats the statuses above as
+"no frame this cycle" and does not assume that a retry continues the same
+frame, and opens, configures and connects before the loop starts. Each
+protocol's README marks its operations one by one; read those marks with
+the conditions above.
 
 ### Buffers
 
 - Frame send and receive use caller-provided buffers.
-- How long a receive takes is set by the timeout and the peer, not by the
+- How long a receive takes is set by its waits and the peer, not by the
   frame size alone.
 - Error reporting is outside the buffer path: the Modbus TCP transport
   writes a message into a `std::string` when a read times out or fails.
 
-### Consistent Timeout Semantics
+### Timeout Argument
 
-All fieldbus protocols follow consistent timeout conventions:
+On the CAN and Modbus receive paths, which take a signed `timeoutMs`, its
+sign means the same thing:
 
-| timeoutMs | Behavior                                   |
-| --------- | ------------------------------------------ |
-| `< 0`     | Block until I/O is ready                   |
-| `== 0`    | Nonblocking poll (immediate return)        |
-| `> 0`     | Bounded wait (best-effort up to timeoutMs) |
+| timeoutMs | Each wait the receive makes               |
+| --------- | ----------------------------------------- |
+| `< 0`     | Has no limit                              |
+| `== 0`    | Returns at once                           |
+| `> 0`     | Lasts up to `timeoutMs`, on a best effort |
+
+How many waits a receive makes, and which status reports an expired one,
+differ by protocol and transport: see [RT-Safety](#rt-safety). LIN's
+`waitForHeader` takes an unsigned timeout, so only the last two rows apply
+to it.
+
+Send paths are not covered by this table. The Modbus TCP send, for one,
+keeps a single deadline across its retries and treats a negative timeout
+as already expired.
 
 ### Strongly-Typed Status Codes
 
 Each protocol provides compact status enums with clear error categories:
 
 - `SUCCESS` - Operation completed
-- `WOULD_BLOCK` - Not ready (nonblocking mode)
+- `WOULD_BLOCK` - Not ready
 - `ERROR_*` - Specific error conditions
+
+The enums are per protocol, and so is the status an expired wait maps to.
 
 ---
 
