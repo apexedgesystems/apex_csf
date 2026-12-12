@@ -624,6 +624,8 @@ entry that begins with **Breaking:**.
 
 ### Security
 
+- `filelock` 4.3.2 in the Python tools lock, clearing 30 published advisories.
+  ([#218](https://github.com/apexedgesystems/apex_csf/pull/218))
 - `rustix` 1.1.6 in the Rust tools lock (RUSTSEC-2026-0486), and a seven-day
   dependency cooldown for relocks of the Python tools.
   ([#186](https://github.com/apexedgesystems/apex_csf/pull/186))
