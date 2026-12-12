@@ -34,9 +34,13 @@ RT-friendly task scheduling with scheduler-owned configuration, N/D frequency de
 | `McuScheduler<N>`       | Static-table scheduler for MCUs         | Partial |
 | `TaskConfig`            | Scheduling configuration (POD)          | Yes     |
 | `TaskEntry`             | Task + config + runtime state           | Yes     |
-| `SequenceGroup`         | Phase-based task sequencing             | Yes     |
+| `SequenceGroup`         | Phase-based task sequencing             | Partial |
 | `TaskBuilder`           | Delegate binding helpers                | Yes     |
 | `Status`                | Typed status codes                      | Yes     |
+
+`Partial` marks a component whose operations differ: the
+[RT-Safety Summary](#rt-safety-summary) gives each operation's conditions,
+including the sequencing helpers `waitForPhase()` and `advancePhase()`.
 
 ### Quick Example
 
@@ -315,7 +319,8 @@ cycles 30, 130, 230, ... whichever cycle it arrived on.
 
 ### Zero-Allocation Delegate Pattern
 
-Task callables use `DelegateU8` (function pointer + context) for RT-safe invocation:
+Task callables use `DelegateU8` (function pointer + context), so invoking one
+allocates nothing; what the callable does carries its own contract:
 
 ```cpp
 // Member function binding (zero-cost abstraction)
