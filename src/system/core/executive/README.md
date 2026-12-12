@@ -249,12 +249,30 @@ manually on an otherwise-idle host.
 
 ## RT Safety
 
-| Function              | RT-Safe | Notes                                                                                                               |
-| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
-| `init()`              | No      | Allocates, performs I/O                                                                                             |
-| `run()`               | Depends | As the scheduler in use: see the [scheduler RT-safety summary](../components/scheduler/README.md#rt-safety-summary) |
-| `shutdown()`          | No      | Joins threads, flushes logs                                                                                         |
-| `registerComponent()` | No      | Modifies registry                                                                                                   |
+| Function              | RT-Safe | Notes                                                                                                                                                                          |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `init()`              | No      | Allocates, performs I/O                                                                                                                                                        |
+| `run()`               | No      | Lifecycle orchestration: allocates, starts the primary threads, waits on them, joins them and flushes the logs. The task-execution loop it starts is described below the table |
+| `shutdown()`          | No      | Takes the control mutex, sets the shutdown request and notifies the waiting threads. The joining and flushing happen in `run()`                                                |
+| `registerComponent()` | No      | Modifies registry                                                                                                                                                              |
+
+Each cycle of the task-execution loop that `run()` starts does more than
+dispatch, so the scheduler's conditions are necessary and not sufficient
+for it:
+
+- waits for the clock tick on a condition variable, under the control
+  mutex;
+- drains pending commands to their components, whose handlers run on this
+  thread;
+- dispatches the tick's tasks, under the conditions in the
+  [scheduler RT-safety summary](../components/scheduler/README.md#rt-safety-summary);
+- waits for in-flight tasks up to the end of the cycle's wait, then runs
+  the action engine, or skips it when a task is still running;
+- formats a log message at debug verbosity 3, and on some of the cycles
+  in which the action phase is skipped.
+
+What a cycle costs therefore depends on the scheduler model, the tasks,
+the command handlers, the configured actions and the logging verbosity.
 
 ## See Also
 
