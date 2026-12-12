@@ -134,18 +134,22 @@ the conditions above.
 ### Timeout Argument
 
 On the CAN and Modbus receive paths, which take a signed `timeoutMs`, its
-sign means the same thing:
+sign sets how each wait the receive makes behaves:
 
-| timeoutMs | Each wait the receive makes               |
-| --------- | ----------------------------------------- |
-| `< 0`     | Has no limit                              |
-| `== 0`    | Returns at once                           |
-| `> 0`     | Lasts up to `timeoutMs`, on a best effort |
+| timeoutMs | Each wait               |
+| --------- | ----------------------- |
+| `< 0`     | Has no limit            |
+| `== 0`    | Returns at once         |
+| `> 0`     | Lasts up to `timeoutMs` |
 
-How many waits a receive makes, and which status reports an expired one,
-differ by protocol and transport: see [RT-Safety](#rt-safety). LIN's
-`waitForHeader` takes an unsigned timeout, so only the last two rows apply
-to it.
+How many waits a receive makes, when one is repeated and which status
+reports an expired one differ by protocol and transport: see the table
+under [RT-Safety](#rt-safety). CAN `recvBatch` applies the argument to its
+first frame only.
+
+LIN's `waitForHeader` takes an unsigned timeout. For it, the last two rows
+describe only the sync-byte wait; the identifier byte uses the configured
+inter-byte timeout whatever is passed.
 
 Send paths are not covered by this table. The Modbus TCP send, for one,
 keeps a single deadline across its retries and treats a negative timeout
