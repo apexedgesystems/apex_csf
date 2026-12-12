@@ -52,7 +52,9 @@ entry that begins with **Breaking:**.
   ([#161](https://github.com/apexedgesystems/apex_csf/pull/161))
 - TPRM layout hash: a CRC-32 over each field's name, type, size and offset,
   stamped in the payload prelude; a component that states its expected hash
-  rejects another layout with `LAYOUT_MISMATCH`.
+  rejects another layout with `LAYOUT_MISMATCH`. If you copied the
+  `compat/tprm/` vectors, refresh them and re-pin or regenerate the layout
+  hashes of nested structs.
   ([#116](https://github.com/apexedgesystems/apex_csf/pull/116),
   [#139](https://github.com/apexedgesystems/apex_csf/pull/139),
   [#160](https://github.com/apexedgesystems/apex_csf/pull/160))
@@ -191,8 +193,8 @@ entry that begins with **Breaking:**.
   ([#85](https://github.com/apexedgesystems/apex_csf/pull/85),
   [#89](https://github.com/apexedgesystems/apex_csf/pull/89))
 - `frames` reference-frame library: rigid `Transform`, a fixed-capacity
-  `FrameGraph` that resolves any frame to any other, an Earth and Moon catalog
-  (`buildCatalog`), geodetic conversions and sensor mounts.
+  `FrameGraph` that resolves between connected frames, an Earth and Moon
+  catalog (`buildCatalog`), geodetic conversions and sensor mounts.
   ([#89](https://github.com/apexedgesystems/apex_csf/pull/89))
 - Release provenance: every GitHub Release attaches `SHA256SUMS`, a CycloneDX
   SBOM, `THIRD_PARTY_NOTICES.md` and build metadata; the release body is that

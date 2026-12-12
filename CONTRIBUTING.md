@@ -140,7 +140,8 @@ in one sentence.
    building, or deploying Apex CSF would notice. Refactors, test-only
    changes and CI housekeeping with no visible effect need none. A
    correction to something added since the last release has no entry of
-   its own: add its pull request to the entry for the feature.
+   its own: add its pull request to the entry for the feature, and keep
+   there anything the correction requires a reader to do.
 2. **One sentence.** State the result for the reader, leading with the
    API, component or tool affected, under the name the tree has now. Add
    a second sentence only for something the reader must do or a
