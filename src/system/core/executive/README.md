@@ -249,12 +249,12 @@ manually on an otherwise-idle host.
 
 ## RT Safety
 
-| Function              | RT-Safe | Notes                       |
-| --------------------- | ------- | --------------------------- |
-| `init()`              | No      | Allocates, performs I/O     |
-| `run()`               | Yes     | Main loop is RT-safe        |
-| `shutdown()`          | No      | Joins threads, flushes logs |
-| `registerComponent()` | No      | Modifies registry           |
+| Function              | RT-Safe | Notes                                                                                                               |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
+| `init()`              | No      | Allocates, performs I/O                                                                                             |
+| `run()`               | Depends | As the scheduler in use: see the [scheduler RT-safety summary](../components/scheduler/README.md#rt-safety-summary) |
+| `shutdown()`          | No      | Joins threads, flushes logs                                                                                         |
+| `registerComponent()` | No      | Modifies registry                                                                                                   |
 
 ## See Also
 

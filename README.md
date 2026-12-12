@@ -111,10 +111,9 @@ int main(int argc, char* argv[]) {
 That is the entire pattern. The executive initializes the scheduler, registry,
 filesystem, and logging. Your component's `doInit()` registers tasks. The
 scheduler calls those tasks at the configured frequency. Initialization and
-registration allocate and are not RT-safe; once execution starts, task
-dispatch allocates nothing. Whether a tick does bounded work depends on the
-scheduler model, the target and what your tasks call: see
-[How It Works](#2-how-it-works).
+registration allocate and are not RT-safe. What holds once execution starts
+depends on the build, the scheduler model, the target and what your tasks
+call: see [How It Works](#2-how-it-works).
 
 For bare-metal targets, the same pattern applies with `McuExecutive`,
 `McuComponentBase`, and `McuScheduler<N>` -- zero heap allocation.
@@ -158,15 +157,30 @@ For bare-metal targets, the same pattern applies with `McuExecutive`,
 2. **Freeze** -- The registry locks. All queries become RT-safe (fixed-size,
    no allocation). No further registration.
 3. **Execution** -- The scheduler ticks at a fundamental frequency. Each task
-   fires based on its N/D frequency ratio and phase offset. Dispatch
-   allocates nothing and takes no lock.
+   fires based on its N/D frequency ratio and phase offset.
 
-What the execution phase guarantees depends on the scheduler model and on
-your tasks. Single-thread and MCU dispatch do bounded work per tick.
-Multi-thread dispatch hands each task to a lock-free pool: the enqueue has
-no per-caller retry bound and may wake an idle worker, so it is
-RT-dependent. A task is as RT-safe as the calls it makes, and none of this
-alone qualifies a system deadline on a given host. Each library states its
+What the execution phase guarantees depends on the build, the scheduler
+model and your tasks:
+
+- **The prepared path.** Task context storage is sized at initialization,
+  and a release build disables its heap fallback. In a release build, a
+  tick in which every task is dispatched and none has reported an error
+  runs the scheduler's dispatch loop without a heap allocation or a mutex
+  of the scheduler's own.
+- **Off that path.** A debug build may allocate a task context when the
+  preallocated storage runs out. When a task returns an error, overruns
+  its period or cannot be dispatched, the dispatching thread formats a log
+  message, and the multi-thread scheduler collects reported errors under a
+  mutex.
+- **The scheduler model.** Single-thread and MCU dispatch visit the tasks
+  configured for the tick in order, so that traversal is bounded by the
+  task set; the work is bounded only if each task's is. Multi-thread
+  dispatch hands each task to a lock-free pool: the enqueue has no
+  per-caller retry bound and may wake an idle worker, so it is
+  RT-dependent.
+
+A task is as RT-safe as the calls it makes, and none of this alone
+qualifies a system deadline on a given host. Each library states its
 contract per operation in an RT table: see the
 [scheduler](src/system/core/components/scheduler/README.md#rt-safety-summary),
 [executive](src/system/core/executive/README.md#rt-safety) and

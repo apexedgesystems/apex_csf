@@ -193,7 +193,8 @@ syscall unless a worker is parked.
 This separation enables:
 
 - Scheduler-side optimization without touching tasks
-- Zero allocations in task hot paths
+- No allocation on the prepared dispatch path of a release build (see the
+  RT-Safety Summary for the conditions)
 - Single source of truth for scheduling metadata
 - Same IScheduler interface for Linux and MCU targets
 
@@ -223,17 +224,17 @@ This separation enables:
 
 ### RT-Safety Summary
 
-| Operation                    | RT-Safe | Notes                                                       |
-| ---------------------------- | ------- | ----------------------------------------------------------- |
-| `task.execute()`             | Yes     | Direct delegate call (~5-10ns)                              |
-| `entry.shouldRun()`          | Yes     | Inline frequency check                                      |
-| `executeTasksOnTickSingle()` | Yes     | Sequential, bounded work                                    |
-| `executeTasksOnTickMulti()`  | Depends | Pool enqueue: no lock or allocation; may issue a futex wake |
-| `scheduler.addTask()`        | No      | Vector growth possible                                      |
-| `scheduler.init()`           | No      | Log creation, allocations                                   |
-| `waitForPhase()`             | Yes     | Hybrid spin/park wait                                       |
-| `advancePhase()`             | Yes     | Atomic increment + notify                                   |
-| `McuScheduler::tick()`       | Yes     | No heap, O(n)                                               |
+| Operation                    | RT-Safe | Notes                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `task.execute()`             | Depends | Direct delegate call (~5-10ns); the task's body carries its own contract                                                                                                                                                                                                                                                                                                                                 |
+| `entry.shouldRun()`          | Yes     | Inline frequency check                                                                                                                                                                                                                                                                                                                                                                                   |
+| `executeTasksOnTickSingle()` | Depends | Visits the tick's tasks in order; bounded if each task is. A task that returns an error or throws makes the caller format a log message                                                                                                                                                                                                                                                                  |
+| `executeTasksOnTickMulti()`  | Depends | Release build, every task dispatched, no error reported: no heap allocation and no scheduler mutex; the pool enqueue has no per-caller retry bound and may issue a futex wake. A debug build may allocate a task context when the preallocated pool is exhausted. A reported task error is collected under a mutex, and an error, an overrun or a dropped dispatch makes the caller format a log message |
+| `scheduler.addTask()`        | No      | Vector growth possible                                                                                                                                                                                                                                                                                                                                                                                   |
+| `scheduler.init()`           | No      | Log creation, allocations                                                                                                                                                                                                                                                                                                                                                                                |
+| `waitForPhase()`             | Yes     | Hybrid spin/park wait                                                                                                                                                                                                                                                                                                                                                                                    |
+| `advancePhase()`             | Yes     | Atomic increment + notify                                                                                                                                                                                                                                                                                                                                                                                |
+| `McuScheduler::tick()`       | Depends | No heap; O(n) over the registered tasks, plus each task's own work                                                                                                                                                                                                                                                                                                                                       |
 
 ---
 
