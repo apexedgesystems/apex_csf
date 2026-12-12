@@ -43,7 +43,8 @@ without changes.
 ## 2. Development Environment
 
 Docker is the recommended path -- every toolchain, dependency, and
-analysis tool is pre-installed in the images, and CI runs the same ones:
+analysis tool is pre-installed in the images, which are built from the
+same Dockerfiles as the ones CI uses:
 
 ```bash
 make shell-dev        # interactive shell in the dev container
@@ -84,22 +85,30 @@ are built on request and nothing in the build depends on them; see
 A pull request runs the checks below. CI selects them by what the change
 touches: a documentation-only change runs the lint job alone, and a change
 to shared build files runs everything. Run the ones for your change locally
-first; the `compose-` targets run in the same container images CI uses, so
-a local pass is representative.
+first.
 
-| Check                                     | Run locally                                                       |
-| ----------------------------------------- | ----------------------------------------------------------------- |
-| Formatting and lint hooks                 | `make compose-format-check` (`make compose-format` applies fixes) |
-| Secret scan                               | `make compose-gitleaks`                                           |
-| Platform, release and CI tables           | `make check-platforms check-release-paths check-ci-classify`      |
-| Build and C++ tests                       | `make compose-debug` then `make compose-testp`                    |
-| Address and undefined-behavior sanitizers | `make compose-asan-ubsan`                                         |
-| Static analysis (clang-tidy)              | `make compose-static`                                             |
-| API documentation, zero warnings          | `make compose-docs-check`                                         |
-| Rust tools                                | `make test-rust` and `make clippy`                                |
-| Generated headers and dictionaries        | `make check-cdef` and `make check-data-db`                        |
-| Python tools                              | `make test-py`                                                    |
-| Shell tools                               | `make test-sh`                                                    |
+A `compose-` target runs its check in a development container. The secret
+scan and the sanitizers use the CPU container (`dev`). Formatting, the
+build, the tests, static analysis and the documentation build use
+`dev-cuda`, which needs an NVIDIA GPU and its container runtime. Without
+one, format from the CPU container: enter it with `make shell-dev` and run
+`make format-check` there. CI runs each job in an image of its own (the
+lint job in a lint image), so a local pass is a close check of what CI
+will run, not the identical one.
+
+| Check                                     | Run locally                                                                                                                   |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Formatting and lint hooks                 | `make compose-format-check` (`make compose-format` applies fixes); without a GPU, `make format-check` inside `make shell-dev` |
+| Secret scan                               | `make compose-gitleaks`                                                                                                       |
+| Platform, release and CI tables           | `make check-platforms check-release-paths check-ci-classify`                                                                  |
+| Build and C++ tests                       | `make compose-debug` then `make compose-testp`                                                                                |
+| Address and undefined-behavior sanitizers | `make compose-asan-ubsan`                                                                                                     |
+| Static analysis (clang-tidy)              | `make compose-static`                                                                                                         |
+| API documentation, zero warnings          | `make compose-docs-check`                                                                                                     |
+| Rust tools                                | `make test-rust` and `make clippy`                                                                                            |
+| Generated headers and dictionaries        | `make check-cdef` and `make check-data-db`                                                                                    |
+| Python tools                              | `make test-py`                                                                                                                |
+| Shell tools                               | `make test-sh`                                                                                                                |
 
 `make list-checks` lists every check the project defines, including the
 ones that run nightly rather than on a pull request.
@@ -187,9 +196,10 @@ Describe the final change, not the path to it.
 
 ### Code and Documentation
 
-- Formatting is mechanical: `make compose-format` applies the formatter
-  settings committed at the repository root (clang-format, cmake-format,
-  shfmt, black, cargo fmt, prettier).
+- Formatting is mechanical: `make compose-format`, or `make format` inside
+  `make shell-dev`, applies the formatter settings committed at the
+  repository root (clang-format, cmake-format, shfmt, black, cargo fmt,
+  prettier).
 - Zero warnings from the compiler, the linters and the documentation
   build.
 - ASCII only, in every file.

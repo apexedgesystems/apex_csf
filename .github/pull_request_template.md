@@ -18,7 +18,7 @@ compatibility. Delete this section for a small change.
 
 <!-- Tick what you ran and delete what does not apply to this change. -->
 
-- [ ] `make compose-format-check`
+- [ ] `make compose-format-check` (without a GPU: `make format-check` inside `make shell-dev`)
 - [ ] `make compose-debug` and `make compose-testp`
 - [ ] `make compose-static`
 - [ ] `make compose-asan-ubsan`
