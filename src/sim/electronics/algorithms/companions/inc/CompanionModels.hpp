@@ -826,8 +826,8 @@ private:
     MnaSystemSparse::ConductanceEntries entries;
   };
 
-  /** @brief A companion's declared entries, declared again when it is no longer between the nets
-   * they are for. */
+  /** @brief A companion's declared entries, declared again when the companion is between other
+   * nets than the ones they are for. */
   static const MnaSystemSparse::ConductanceEntries&
   entriesBetween(MnaSystemSparse& mna, DeclaredStamp& declared, NetID posNet, NetID negNet) {
     if (declared.posNet != posNet || declared.negNet != negNet) {
