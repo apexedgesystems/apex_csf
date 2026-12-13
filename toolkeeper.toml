@@ -1,0 +1,189 @@
+# The tools Apex CSF checks itself with: which run, at which version, on
+# which files and in which tier. toolkeeper reads this file.
+
+# What the format tier reads: the same directories and root files the
+# pre-commit configuration names.
+include = [
+    "src/**", "demos/**", "apps/**", "cmake/**", "mk/**", "docs/**", "docker/**", "tools/**", ".github/**",
+    "CMakeLists.txt", "ExternalDependencies.cmake", "Makefile",
+    "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SECURITY.md", "SUPPORT.md",
+    "LICENSE*", "Dockerfile*",
+    ".pre-commit-config.yaml", ".cmake-format.yaml", ".clang-format", ".clang-tidy", ".hadolint.yaml",
+    ".markdownlint.yaml", ".flake8", ".gitignore", "toolkeeper.toml",
+]
+exclude = ["**/.auto/**", "**/compile_commands.json"]
+
+[tiers]
+format  = "formatters and linters that read files: what `make format-check` runs"
+gate    = "every pull request"
+nightly = "07:00 UTC on main"
+manual  = "run by hand"
+
+[image]
+name = "apex-tools"
+
+# --- Formatters and linters (catalogue tools, run on files) --------------
+
+[tool.clang-format]
+version = "21"
+tiers   = ["format", "gate"]
+
+# The Rust tools' workspace; the version is the toolchain's.
+[tool.cargo-fmt]
+version = "1.98"
+args    = ["--manifest-path", "tools/Cargo.toml"]
+tiers   = ["format", "gate"]
+
+[tool.cmake-format]
+version = "0.6.13"
+tiers   = ["format", "gate"]
+
+[tool.cmake-lint]
+version = "0.6.13"
+tiers   = ["format", "gate"]
+
+[tool.black]
+version = "24.8.0"
+args    = ["--line-length=100"]
+tiers   = ["format", "gate"]
+
+[tool.isort]
+version = "7.0.0"
+args    = ["--profile=black", "--line-length=100"]
+tiers   = ["format", "gate"]
+
+[tool.flake8]
+version = "7.1.1"
+with    = ["flake8-bugbear", "flake8-comprehensions"]
+tiers   = ["format", "gate"]
+
+[tool.mypy]
+version = "1.14.1"
+with    = ["types-toml"]
+args    = [
+    "--ignore-missing-imports", "--no-strict-optional", "--allow-untyped-defs", "--allow-untyped-calls",
+    "--explicit-package-bases", "--disable-error-code=attr-defined", "--disable-error-code=return-value",
+    "--disable-error-code=var-annotated", "--disable-error-code=assignment",
+]
+tiers   = ["format", "gate"]
+
+[tool.prettier]
+version = "3.1.0"
+tiers   = ["format", "gate"]
+
+[tool.markdownlint]
+version = "0.42.0"
+config  = ".markdownlint.yaml"
+tiers   = ["format", "gate"]
+
+[tool.shfmt]
+version = "3.12.0"
+tiers   = ["format", "gate"]
+
+[tool.shellcheck]
+version = "0.10.0"
+tiers   = ["format", "gate"]
+
+[tool.hadolint]
+version = "2.14.0"
+config  = ".hadolint.yaml"
+tiers   = ["format", "gate"]
+
+[tool.check-json]
+version = "5.0.0"
+tiers   = ["format", "gate"]
+
+[tool.check-toml]
+version = "5.0.0"
+tiers   = ["format", "gate"]
+
+[tool.check-xml]
+version = "5.0.0"
+tiers   = ["format", "gate"]
+
+[tool.check-yaml]
+version = "5.0.0"
+tiers   = ["format", "gate"]
+
+[tool.check-docstring-first]
+version = "5.0.0"
+tiers   = ["format", "gate"]
+
+[tool.trailing-whitespace]
+tiers = ["format", "gate"]
+
+[tool.mixed-line-ending]
+tiers = ["format", "gate"]
+
+[tool.cppcheck]
+args       = ["--std=c++23", "--language=c++", "--suppress=missingInclude", "--suppress=missingIncludeSystem", "--suppress=unmatchedSuppression", "--suppress=syntaxError"]
+files      = ["src/**/*.cpp", "src/**/*.cc"]
+tiers      = ["nightly"]
+on_finding = "report"
+
+[tool.gitleaks]
+version = "8.30.1"
+config  = ".gitleaks.toml"
+tiers   = ["gate", "nightly"]
+
+# --- The project's own commands, in the same tiers -----------------------
+
+[tool.pinned-deps]
+run   = "bash scripts/check-pinned-deps.sh"
+tiers = ["format", "gate"]
+
+[tool.static]
+run   = "make static"
+tiers = ["gate", "nightly"]
+
+[tool.clippy]
+run   = "make clippy"
+tiers = ["gate", "nightly"]
+
+[tool.asan-ubsan]
+run   = "make asan-ubsan"
+tiers = ["gate", "nightly"]
+
+[tool.ubsan]
+run   = "make ubsan"
+tiers = ["nightly"]
+
+[tool.tsan]
+run   = "make tsan"
+tiers = ["nightly"]
+
+[tool.rtsan]
+run   = "make rtsan"
+tiers = ["nightly"]
+
+[tool.hardened]
+run   = "make hardened"
+tiers = ["nightly"]
+
+[tool.debug]
+run   = "make debug"
+tiers = ["nightly"]
+
+[tool.coverage-check]
+run   = "make coverage-check"
+tiers = ["nightly"]
+
+[tool.coverage-rust]
+run   = "make coverage-rust"
+tiers = ["nightly"]
+
+[tool.coverage-py]
+run   = "make coverage-py"
+tiers = ["nightly"]
+
+[tool.trivy]
+run   = "make trivy SCAN_GATE=1"
+tiers = ["nightly"]
+
+[tool.osv]
+run   = "make osv SCAN_GATE=1"
+tiers = ["nightly"]
+
+[tool.semgrep]
+run   = "make semgrep SCAN_GATE=1"
+tiers = ["nightly"]

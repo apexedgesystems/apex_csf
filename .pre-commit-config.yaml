@@ -30,7 +30,8 @@ files: |
      \.hadolint\.yaml|
      \.markdownlint\.yaml|
      \.flake8|
-     \.gitignore)
+     \.gitignore|
+     toolkeeper\.toml)
   )
 
 # The node hooks run on the dev image's node; pre-commit never downloads one.

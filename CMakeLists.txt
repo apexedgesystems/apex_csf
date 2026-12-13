@@ -120,6 +120,7 @@ option(PROJECT_BUILD_DOCS "Enable Doxygen doc targets" ON)
 option(ENABLE_UPX "Create UPX-compressed copies" ON)
 option(ENABLE_CLANG_TIDY "Enable clang-tidy integration" OFF)
 option(APEX_BUILD_TOOLS "Build CLI tools (Rust, Python, Shell)" ON)
+option(APEX_TOOLKEEPER "Provide the check-* targets from toolkeeper.toml" OFF)
 
 # ------------------------------------------------------------------------------
 # CUDA (optional)
@@ -359,6 +360,15 @@ apex_print_config_summary()
 # External dependencies
 # ------------------------------------------------------------------------------
 include("${CMAKE_SOURCE_DIR}/ExternalDependencies.cmake" OPTIONAL)
+
+# ------------------------------------------------------------------------------
+# Check tools (toolkeeper)
+# ------------------------------------------------------------------------------
+# One target per tool and per tier named in toolkeeper.toml: check-<tool>,
+# check-<tier>, check-all, check-fix and check-doctor.
+if (APEX_TOOLKEEPER AND COMMAND toolkeeper_init)
+  toolkeeper_init()
+endif ()
 
 # ------------------------------------------------------------------------------
 # Project-wide includes

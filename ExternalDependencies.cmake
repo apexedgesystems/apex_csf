@@ -16,7 +16,7 @@ include(FetchContent)
 # env (local dev), FetchContent clones normally. Names match the declarations
 # below; FetchContent uppercases them for FETCHCONTENT_SOURCE_DIR_<NAME>.
 if (DEFINED ENV{APEX_DEPS_DIR})
-  foreach (_apex_dep fmt googletest vernier seeker)
+  foreach (_apex_dep fmt googletest vernier seeker toolkeeper)
     string(TOUPPER "${_apex_dep}" _apex_dep_uc)
     if (EXISTS "$ENV{APEX_DEPS_DIR}/${_apex_dep}")
       set(FETCHCONTENT_SOURCE_DIR_${_apex_dep_uc}
@@ -103,6 +103,32 @@ set(SEEKER_BUILD_TOOLS
     CACHE BOOL "" FORCE
 )
 fetchcontent_makeavailable(seeker)
+
+# Declare toolkeeper, which runs the project's check tools from toolkeeper.toml
+# and provides the check-* targets (see the root CMakeLists.txt). Only when
+# APEX_TOOLKEEPER is ON. It comes from one of two places:
+#   - a local checkout: -DFETCHCONTENT_SOURCE_DIR_TOOLKEEPER=<dir>
+#   - a repository:     -DTOOLKEEPER_REPOSITORY=<url>, cloned at the tag below
+if (APEX_TOOLKEEPER)
+  set(TOOLKEEPER_REPOSITORY
+      ""
+      CACHE STRING "Repository toolkeeper is cloned from when no local checkout is given"
+  )
+  set(_apex_toolkeeper_source "${FETCHCONTENT_SOURCE_DIR_TOOLKEEPER}${TOOLKEEPER_REPOSITORY}")
+  if ("${_apex_toolkeeper_source}" STREQUAL "")
+    message(
+      FATAL_ERROR
+        "APEX_TOOLKEEPER=ON needs -DFETCHCONTENT_SOURCE_DIR_TOOLKEEPER=<dir> or -DTOOLKEEPER_REPOSITORY=<url>"
+    )
+  endif ()
+  fetchcontent_declare(
+    toolkeeper
+    GIT_REPOSITORY "${TOOLKEEPER_REPOSITORY}"
+    GIT_TAG v0.0.0
+  )
+  fetchcontent_makeavailable(toolkeeper)
+  unset(_apex_toolkeeper_source)
+endif ()
 
 # Restore apex_csf's settings.
 set(BUILD_TESTING
