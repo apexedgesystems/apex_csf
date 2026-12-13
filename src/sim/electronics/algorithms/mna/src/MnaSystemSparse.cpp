@@ -6,6 +6,7 @@
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 
@@ -18,11 +19,19 @@ namespace {
 /// measure, not a bound on the error of a solution.
 constexpr double KEPT_ORDER_GROWTH_FLOOR = 1.4901161193847656e-08;
 
+/// The next system's serial(). Counted for the process, from 1, so that 0
+/// stands for no system.
+std::uint64_t nextSerial() noexcept {
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 } // namespace
 
 /* ----------------------------- Constructor ----------------------------- */
 
-MnaSystemSparse::MnaSystemSparse(std::size_t netCount) : netCount_(netCount), I_(netCount, 0.0) {
+MnaSystemSparse::MnaSystemSparse(std::size_t netCount)
+    : netCount_(netCount), serial_(nextSerial()), I_(netCount, 0.0) {
   // Reserve for ~4 entries per net (typical for circuit matrices: each
   // transistor stamps 3-5 entries, and most circuits have more transistors
   // than nets). The vector retains capacity across clear() calls, so this

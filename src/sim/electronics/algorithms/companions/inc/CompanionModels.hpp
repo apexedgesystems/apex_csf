@@ -534,7 +534,7 @@ public:
   void stampAllDeclared(MnaSystemSparse& mna, double dt,
                         IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) {
     const std::size_t COUNT = capacitors_.size() + inductors_.size();
-    if (declaredFor_ != &mna || declared_.size() != COUNT) {
+    if (declaredFor_ != mna.serial() || declared_.size() != COUNT) {
       declared_.clear();
       declared_.reserve(COUNT);
       for (const auto& cap : capacitors_) {
@@ -543,7 +543,7 @@ public:
       for (const auto& ind : inductors_) {
         declared_.push_back(mna.declareConductance(ind.posNet, ind.negNet));
       }
-      declaredFor_ = &mna;
+      declaredFor_ = mna.serial();
     }
     GearWeightsOfPass gear(dt);
     std::size_t index = 0;
@@ -758,9 +758,10 @@ private:
   std::vector<CapacitorCompanion> capacitors_;
   std::vector<InductorCompanion> inductors_;
   /// Entries of stampAllDeclared(), one set per companion in stamping
-  /// order, and the system they were declared in.
+  /// order, and the serial of the system they were declared in: 0 for none.
+  /// An address would not do, since a later system can be built at it.
   std::vector<MnaSystemSparse::ConductanceEntries> declared_;
-  const MnaSystemSparse* declaredFor_ = nullptr;
+  std::uint64_t declaredFor_ = 0;
 };
 
 } // namespace sim::electronics::algorithms::companions

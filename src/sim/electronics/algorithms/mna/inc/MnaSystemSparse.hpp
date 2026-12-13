@@ -32,6 +32,7 @@ extern "C" {
 
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -402,6 +403,16 @@ public:
   }
 
   /**
+   * @brief Number of this system among those the process has constructed.
+   *
+   * No two systems have the same one, whatever their addresses: a system
+   * built where an earlier one was destroyed has another. Whoever keeps
+   * handles of declared entries tells by it which system they belong to.
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::uint64_t serial() const noexcept { return serial_; }
+
+  /**
    * @brief Check if matrix has been factorized.
    * @note RT-safe.
    */
@@ -506,6 +517,7 @@ public:
 
 private:
   std::size_t netCount_;
+  std::uint64_t serial_;           ///< Constructed systems counted from 1; see serial().
   std::vector<CooEntry> triplets_; ///< COO format for stamping (POD for hot-loop performance).
   std::vector<double> I_;          ///< Current injection RHS vector.
   std::vector<StampContext::VoltageSource> vsources_;

@@ -555,3 +555,36 @@ TEST(CompanionSetTest, DeclaredEntriesFollowAddedCompanionsAndNewSystems) {
     EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
   }
 }
+
+/**
+ * @test A set that declared its entries in one system declares them anew in
+ *       another, where the same positions have other handles.
+ *
+ * The second system has entries of its own declared before the set stamps
+ * it, so the handles the set got from the first system name other
+ * positions there.
+ */
+TEST(CompanionSetTest, DeclaredEntriesAreDeclaredAnewInAnotherSystem) {
+  CompanionSet set;
+  set.addCapacitor(2, 0, 1e-9);
+  set.addCapacitor(2, 3, 2e-9);
+  set.addInductor(3, 0, 1e-3);
+  set.capacitor(0).prevVoltage = 2.0;
+  set.capacitor(1).prevVoltage = -1.0;
+  const double DT = 1e-6;
+  (void)solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+    set.stampAllDeclared(mna, DT);
+  });
+
+  const auto DIRECT = solveDivider(
+      [&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) { set.stampAll(mna, DT); });
+  const auto DECLARED = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+    (void)mna.declareConductance(1, 3);
+    set.stampAllDeclared(mna, DT);
+  });
+  ASSERT_EQ(DIRECT.size(), DECLARED.size());
+  for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+    EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
+  }
+  EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
+}

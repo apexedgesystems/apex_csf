@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 using sim::electronics::algorithms::mna::MnaSystem;
@@ -1102,6 +1103,27 @@ TEST(MnaSystemSparseTest, TripletsMatchSeesDeclaredEntryValues) {
   EXPECT_NEAR(RESULT.nodeVoltages[2], 2.0, TOL);
   STAMP(3e-3, 10.0);
   EXPECT_FALSE(mna.tripletsMatch());
+}
+
+/**
+ * @test Every system has a serial of its own, one built where another was
+ *       destroyed included, and none has 0.
+ */
+TEST(MnaSystemSparseTest, SerialTellsSystemsApart) {
+  std::vector<std::uint64_t> serials;
+  for (int i = 0; i < 3; ++i) {
+    // Each of these is built in the storage the one before it left.
+    const MnaSystemSparse SYSTEM(3);
+    serials.push_back(SYSTEM.serial());
+  }
+  const MnaSystemSparse OTHER(3);
+  serials.push_back(OTHER.serial());
+  for (std::size_t a = 0; a < serials.size(); ++a) {
+    EXPECT_NE(serials[a], 0U);
+    for (std::size_t b = a + 1; b < serials.size(); ++b) {
+      EXPECT_NE(serials[a], serials[b]) << a << " and " << b;
+    }
+  }
 }
 
 /* ----------------------------- Row Scaling and Factor Statistics ----------------------------- */
