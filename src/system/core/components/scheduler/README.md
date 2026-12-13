@@ -34,9 +34,13 @@ RT-friendly task scheduling with scheduler-owned configuration, N/D frequency de
 | `McuScheduler<N>`       | Static-table scheduler for MCUs         | Partial |
 | `TaskConfig`            | Scheduling configuration (POD)          | Yes     |
 | `TaskEntry`             | Task + config + runtime state           | Yes     |
-| `SequenceGroup`         | Phase-based task sequencing             | Yes     |
+| `SequenceGroup`         | Phase-based task sequencing             | Partial |
 | `TaskBuilder`           | Delegate binding helpers                | Yes     |
 | `Status`                | Typed status codes                      | Yes     |
+
+`Partial` marks a component whose operations differ: the
+[RT-Safety Summary](#rt-safety-summary) gives each operation's conditions,
+including the sequencing helpers `waitForPhase()` and `advancePhase()`.
 
 ### Quick Example
 
@@ -193,7 +197,8 @@ syscall unless a worker is parked.
 This separation enables:
 
 - Scheduler-side optimization without touching tasks
-- Zero allocations in task hot paths
+- No allocation on the prepared dispatch path of a release build (see the
+  RT-Safety Summary for the conditions)
 - Single source of truth for scheduling metadata
 - Same IScheduler interface for Linux and MCU targets
 
@@ -223,17 +228,17 @@ This separation enables:
 
 ### RT-Safety Summary
 
-| Operation                    | RT-Safe | Notes                                                       |
-| ---------------------------- | ------- | ----------------------------------------------------------- |
-| `task.execute()`             | Yes     | Direct delegate call (~5-10ns)                              |
-| `entry.shouldRun()`          | Yes     | Inline frequency check                                      |
-| `executeTasksOnTickSingle()` | Yes     | Sequential, bounded work                                    |
-| `executeTasksOnTickMulti()`  | Depends | Pool enqueue: no lock or allocation; may issue a futex wake |
-| `scheduler.addTask()`        | No      | Vector growth possible                                      |
-| `scheduler.init()`           | No      | Log creation, allocations                                   |
-| `waitForPhase()`             | Yes     | Hybrid spin/park wait                                       |
-| `advancePhase()`             | Yes     | Atomic increment + notify                                   |
-| `McuScheduler::tick()`       | Yes     | No heap, O(n)                                               |
+| Operation                                             | RT-Safe | Notes                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `task.execute()`                                      | Depends | Direct delegate call (~5-10ns); the task's body carries its own contract                                                                                                                                                                                                                                                                                                                                 |
+| `TaskCadence::due()`, `McuScheduler::shouldExecute()` | Yes     | The inline run-this-tick check: one comparison on POSIX, integer arithmetic on MCU                                                                                                                                                                                                                                                                                                                       |
+| `executeTasksOnTickSingle()`                          | Depends | Visits the tick's tasks in order; bounded if each task is. A task that returns an error or throws makes the caller format a log message                                                                                                                                                                                                                                                                  |
+| `executeTasksOnTickMulti()`                           | Depends | Release build, every task dispatched, no error reported: no heap allocation and no scheduler mutex; the pool enqueue has no per-caller retry bound and may issue a futex wake. A debug build may allocate a task context when the preallocated pool is exhausted. A reported task error is collected under a mutex, and an error, an overrun or a dropped dispatch makes the caller format a log message |
+| `scheduler.addTask()`                                 | No      | Vector growth possible                                                                                                                                                                                                                                                                                                                                                                                   |
+| `scheduler.init()`                                    | No      | Log creation, allocations                                                                                                                                                                                                                                                                                                                                                                                |
+| `waitForPhase()`                                      | No      | Returns at once only when the phase has already arrived. Otherwise it spins, then parks until the predecessor advances the phase or an abort is notified: there is no deadline. The park is a kernel wait where the target has one, a spin with yields where it has not                                                                                                                                  |
+| `advancePhase()`                                      | Depends | A compare-and-swap loop with no per-caller retry bound, then a wake of every waiter: a kernel notify or futex wake where the target has one                                                                                                                                                                                                                                                              |
+| `McuScheduler::tick()`                                | Depends | No heap; O(n) over the registered tasks, plus each task's own work                                                                                                                                                                                                                                                                                                                                       |
 
 ---
 
@@ -314,7 +319,8 @@ cycles 30, 130, 230, ... whichever cycle it arrived on.
 
 ### Zero-Allocation Delegate Pattern
 
-Task callables use `DelegateU8` (function pointer + context) for RT-safe invocation:
+Task callables use `DelegateU8` (function pointer + context), so invoking one
+allocates nothing; what the callable does carries its own contract:
 
 ```cpp
 // Member function binding (zero-cost abstraction)

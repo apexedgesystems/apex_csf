@@ -288,7 +288,7 @@ make ubsan
 make coverage
 
 # View report
-open build/hosted-x86_64-debug/coverage/*/html/index.html
+open build/hosted-x86_64-coverage/coverage/index.html
 ```
 
 ### Cross-Compilation

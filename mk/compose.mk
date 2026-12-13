@@ -8,7 +8,7 @@
 #   make compose-debug                          Native debug via dev-cuda
 #   make compose-stm32                          STM32 firmware via dev-stm32
 #   make compose-stm32 CMAKE_EXTRA_ARGS="-DAPEX_USE_FREERTOS=ON"
-#   make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor
+#   make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor_demo
 #   make compose-jetson-release                 Jetson cross-compile via dev-jetson
 # ==============================================================================
 
