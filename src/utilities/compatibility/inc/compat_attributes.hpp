@@ -5,8 +5,9 @@
  * @file compat_attributes.hpp
  * @brief Compiler portability macros for hot paths and branch prediction.
  *
- * Defines COMPAT_HOT, COMPAT_LIKELY(x), and COMPAT_UNLIKELY(x) with safe
- * fallbacks on compilers that do not support GCC/Clang attributes/builtins.
+ * Defines COMPAT_HOT, COMPAT_NOINLINE, COMPAT_LIKELY(x), and
+ * COMPAT_UNLIKELY(x) with safe fallbacks on compilers that do not support
+ * GCC/Clang attributes/builtins.
  */
 
 /* ----------------------------- Macros ----------------------------- */
@@ -17,6 +18,15 @@
 #define COMPAT_HOT __attribute__((hot))
 #else
 #define COMPAT_HOT
+#endif
+
+/// @def COMPAT_NOINLINE
+/// @brief Keep a function out of line, so a caller's fast path does not
+/// carry the frame of its slow path.
+#if defined(__GNUC__) || defined(__clang__)
+#define COMPAT_NOINLINE __attribute__((noinline))
+#else
+#define COMPAT_NOINLINE
 #endif
 
 /// @def COMPAT_LIKELY(x)

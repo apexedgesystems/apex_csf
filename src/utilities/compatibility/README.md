@@ -25,7 +25,7 @@ Header-only compatibility shims providing portability across C++ standards, Open
 
 | Header                   | Purpose               | Key Features                                                                                             |
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
-| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                                         |
+| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_NOINLINE`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                      |
 | `compat_byteswap.hpp`    | Byte order conversion | `byteswap()`, `byteswap_ieee()` - C++23 shim                                                             |
 | `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim                                                               |
 | `compat_endian.hpp`      | Endian detection      | `endian` enum, `NATIVE_ENDIAN` - C++20 shim                                                              |
@@ -144,6 +144,10 @@ int processPacket() COMPAT_HOT;
 if (COMPAT_LIKELY(packetValid)) {
   // fast path
 }
+
+// Kept out of line: the caller's fast path does not carry this
+// function's frame.
+COMPAT_NOINLINE int reassemble(Packet& p);
 ```
 
 ### Endian Detection

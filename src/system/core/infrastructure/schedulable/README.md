@@ -209,6 +209,8 @@ public:
 };
 
 /// @note RT-safe (worker threads): hybrid spin/park wait on the counter.
+/// The spin is bounded in time (20 us past its first rounds), then the
+/// waiter sleeps on the counter until the phase arrives.
 /// Returns false when the abort flag reads true (scheduler shutdown);
 /// shutdown drives counters to SEQ_SHUTDOWN so parked waiters wake.
 [[nodiscard]] bool waitForPhase(std::atomic<int>& counter, int expectedPhase,

@@ -71,6 +71,8 @@ any such change is called out explicitly in its entry.
 - `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
   network of on/off transistors by events, with no matrix and no time step.
   ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
+- `COMPAT_NOINLINE` in `compat_attributes.hpp` keeps a function out of
+  line. ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 
 ### Changed
 
@@ -267,6 +269,10 @@ any such change is called out explicitly in its entry.
   set to 1 at each dispatch and counts that tick's completions; it no
   longer returns to 1 after the last one. The ops and HIL demos'
   components sequence their own tasks.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- A sequenced task that waits for an earlier phase spins for at most
+  20 us before it sleeps. The spin was counted in rounds and lasted a
+  millisecond or more, holding a CPU the task it waited for might need.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - Scheduler preflight: fails a table that sequences a task its component
   does not, counts hazards only on cycles the tasks share, and stops its

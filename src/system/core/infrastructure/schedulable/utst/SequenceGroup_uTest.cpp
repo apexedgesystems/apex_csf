@@ -6,6 +6,8 @@
  *  - Registry lookup (addTask/getSeqInfo)
  *  - Counter lifecycle (initial value, reset, wrap at maxPhase)
  *  - Cross-thread phase ordering (waitForPhase/advancePhase)
+ *  - A waiter whose phase is late gives its CPU up: the spin before the
+ *    park is bounded in time
  *  - The frame contract at its boundary: a tail-phase waiter that loses
  *    the counter to a wrap completes in the following cycle -- delayed,
  *    never corrupt
@@ -26,6 +28,8 @@
 #include <chrono>
 #include <cstdint>
 #include <thread>
+
+#include <time.h>
 
 using apex::concurrency::DelegateU8;
 using system_core::schedulable::advancePhase;
@@ -173,6 +177,48 @@ TEST(SequenceGroupTest, TailWaiterDelayedByWrapCompletesNextCycle) {
   advancePhase(*seq.counter(), seq.maxPhase()); // 2 -> 3
   tail.join();
   EXPECT_TRUE(tailDone.load(std::memory_order_acquire));
+}
+
+/**
+ * @test A waiter whose phase is late stops spinning and sleeps.
+ *
+ * The phase arrives WAIT_MS after the waiter starts. The waiter's own
+ * CPU time over the call is what it spent spinning: the spin's bound,
+ * tens of microseconds, and the cost of going to sleep and waking. A
+ * spin counted in rounds lasts as long as the CPU makes it, and on a
+ * core whose relax takes tens of nanoseconds it burned tens of
+ * milliseconds here. CPU time, not elapsed time, is compared, so a
+ * waiter kept off its CPU by the host does not read as one that spun.
+ */
+TEST(SequenceGroupTest, AWaiterWhosePhaseIsLateSleeps) {
+  constexpr auto WAIT_MS = std::chrono::milliseconds(200);
+  constexpr std::int64_t CPU_LIMIT_NS = 5'000'000;
+  SequenceGroup seq(2);
+
+  std::atomic<std::int64_t> cpuNs{-1};
+  std::atomic<bool> waiting{false};
+  std::thread waiter([&]() {
+    const auto CPU_NOW = []() {
+      timespec ts{};
+      ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+    };
+    const std::int64_t BEFORE = CPU_NOW();
+    waiting.store(true, std::memory_order_release);
+    EXPECT_TRUE(waitForPhase(*seq.counter(), 2));
+    cpuNs.store(CPU_NOW() - BEFORE, std::memory_order_release);
+  });
+
+  while (!waiting.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(WAIT_MS);
+  EXPECT_EQ(cpuNs.load(std::memory_order_acquire), -1) << "the waiter returned before its phase";
+  advancePhase(*seq.counter(), seq.maxPhase()); // 1 -> 2
+  waiter.join();
+
+  EXPECT_GE(cpuNs.load(std::memory_order_acquire), 0);
+  EXPECT_LT(cpuNs.load(std::memory_order_acquire), CPU_LIMIT_NS);
 }
 
 /**

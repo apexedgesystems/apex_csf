@@ -107,13 +107,13 @@ Measured on x86_64 (clang-21, -O2), Docker container, 15 repeats per data point,
 
 ### Sequencing Overhead
 
-| Operation                  | Median (us) | Calls/s | CV%  |
-| -------------------------- | ----------- | ------- | ---- |
-| `waitForPhase` (fast path) | 0.011       | 91.2M   | 6.5% |
-| `advancePhase`             | 0.025       | 40.0M   | 7.5% |
-| `waitForPhase` (spin path) | 90.159      | 11.1K   | 4.7% |
-| Chain4 minimal work        | 259.1       | 3.9K    | 2.7% |
-| Pool dispatch latency      | 2.432       | 411.2K  | 6.5% |
+| Operation                       | Median (us) | Calls/s | CV%  |
+| ------------------------------- | ----------- | ------- | ---- |
+| `waitForPhase` (fast path)      | 0.002       | 454.5M  | 2.3% |
+| `advancePhase`                  | 0.007       | 137.0M  | 0.8% |
+| `waitForPhase` (spin/park path) | 76.165      | 13.1K   | 2.3% |
+| Chain4 minimal work             | 209.5       | 4.8K    | 0.4% |
+| Pool dispatch latency           | 2.036       | 491.2K  | 1.3% |
 
 Dispatch pools are lock-free (Vyukov MPMC ring + waiter-gated futex
 wake): the tick thread's enqueue is a CAS push with no mutex and no

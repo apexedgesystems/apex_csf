@@ -57,6 +57,7 @@
  * @endcode
  */
 
+#include "src/utilities/compatibility/inc/compat_attributes.hpp"
 #include "src/utilities/compatibility/inc/compat_concurrency.hpp"
 #include "src/utilities/helpers/inc/Cpu.hpp"
 
@@ -159,40 +160,55 @@ private:
 
 /* ----------------------------- API ----------------------------- */
 
+namespace detail {
+
 /**
- * @brief Wait until counter reaches expected phase.
+ * @brief The wait past the first look at the counter: spin, then park.
  * @param counter Shared atomic counter.
  * @param expectedPhase Phase to wait for.
- * @param abort Optional abort flag; when it reads true the wait returns
- *        false instead of continuing. The scheduler passes its stopping
- *        flag so a parked waiter cannot outlive a shutdown -- the waker
- *        must notify the counter after setting the flag (repeatedly, to
- *        cover a waiter that parks between pulses).
+ * @param abort Optional abort flag, as waitForPhase() describes it.
  * @return true when the phase arrived; false when aborted.
  *
- * Uses hybrid wait: short spin with exponential backoff, then park.
- * Force-inlined for predictable hot path performance.
+ * Kept out of line. Inlined, the frame this function needs for its
+ * clock read and its park would be set up on every call of
+ * waitForPhase(), the calls that wait for nothing among them.
  */
-[[nodiscard]] inline bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
-                                       const std::atomic<bool>* abort = nullptr) noexcept {
-  // Fast path: check once before spinning
-  if (counter.load(std::memory_order_acquire) >= expectedPhase) {
-    return true;
-  }
+[[nodiscard]] COMPAT_NOINLINE inline bool
+waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
+                 const std::atomic<bool>* abort) noexcept {
+  // Hybrid wait: spin first, then park. The spin is bounded in time, not
+  // in rounds. A round count lasts as long as the CPU makes it: a relax
+  // is about a nanosecond on one core and tens of nanoseconds on another.
+  // And a waiter that spins on keeps a CPU from the very task it waits
+  // for whenever the host has put both threads on one. The rounds double
+  // to SPIN_ROUND_RELAXES, short enough that the bound is overshot by
+  // little, and the clock is first read after the doubling, so a phase
+  // that arrives within the first rounds costs no clock read.
+  constexpr unsigned SPIN_ROUND_RELAXES = 64U;
+  constexpr std::uint64_t SPIN_NS = 20'000U;
+  unsigned relaxes = 1U;
+  std::uint64_t spinEndNs = 0U;
 
-  // Hybrid wait: spin first, then park
-  // Higher spin budget (256) works better to avoid parking overhead
-  constexpr unsigned SPIN_BUDGET = 256;
-  apex::helpers::cpu::ExponentialBackoff bk;
-
-  for (unsigned i = 0; i < SPIN_BUDGET; ++i) {
+  for (;;) {
     if (counter.load(std::memory_order_acquire) >= expectedPhase) {
       return true;
     }
     if (abort != nullptr && abort->load(std::memory_order_acquire)) {
       return false;
     }
-    bk.spinOnce();
+    for (unsigned i = 0; i < relaxes; ++i) {
+      apex::helpers::cpu::relax();
+    }
+    if (relaxes < SPIN_ROUND_RELAXES) {
+      relaxes <<= 1U;
+      continue;
+    }
+    const std::uint64_t NOW = apex::helpers::cpu::getMonotonicNs();
+    if (spinEndNs == 0U) {
+      spinEndNs = NOW + SPIN_NS;
+    } else if (NOW >= spinEndNs) {
+      break;
+    }
   }
 
   // Park until ready (or aborted)
@@ -206,6 +222,31 @@ private:
     }
     apex::compat::atom::waitEq(counter, cur);
   }
+}
+
+} // namespace detail
+
+/**
+ * @brief Wait until counter reaches expected phase.
+ * @param counter Shared atomic counter.
+ * @param expectedPhase Phase to wait for.
+ * @param abort Optional abort flag; when it reads true the wait returns
+ *        false instead of continuing. The scheduler passes its stopping
+ *        flag so a parked waiter cannot outlive a shutdown -- the waker
+ *        must notify the counter after setting the flag (repeatedly, to
+ *        cover a waiter that parks between pulses).
+ * @return true when the phase arrived; false when aborted.
+ *
+ * A phase that has already arrived costs a load and a compare, inline
+ * in the caller. Otherwise the wait is hybrid: a spin bounded in time,
+ * then a park on the counter.
+ */
+[[nodiscard]] inline bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
+                                       const std::atomic<bool>* abort = nullptr) noexcept {
+  if (counter.load(std::memory_order_acquire) >= expectedPhase) {
+    return true;
+  }
+  return detail::waitForPhaseSlow(counter, expectedPhase, abort);
 }
 
 /**
