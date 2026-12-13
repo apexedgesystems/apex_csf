@@ -546,8 +546,10 @@ allocation-free dense solve.
 
 Measured on an Intel Core Ultra 7 165H (x86_64, clang-21, release build) in
 the dev container: the median of 15 repeats, one thread pinned to a
-performance core. The multi-threaded table is not pinned, and its
-eight-thread figures vary by about a tenth between repeats.
+performance core. The multi-threaded table is not pinned and takes 20
+batches a repeat. It is one run of six: across them the one-thread figures
+read 187 to 217 us a circuit and the eight-thread figure for 8 circuits 61
+to 79.
 
 ### Sparse KLU Solver (MnaSystemSparse)
 
@@ -599,9 +601,9 @@ The threads are started for every batch, so small batches gain least.
 
 | K (circuits) | T=1 (us / circuit) | T=8 (us / circuit) | Speedup |
 | ------------ | -----------------: | -----------------: | ------: |
-| 8            |                171 |                 58 |    3.0x |
-| 16           |                172 |                 45 |    3.8x |
-| 64           |                174 |                 35 |    4.9x |
+| 8            |                187 |                 61 |    3.0x |
+| 16           |                204 |                 54 |    3.8x |
+| 64           |                197 |                 37 |    5.3x |
 
 ### Dense vs Sparse Crossover
 
