@@ -823,6 +823,33 @@ TEST(MnaSystemSparseTest, HeldStartIsReplacedAndLeftAloneByClear) {
   EXPECT_NEAR(mna.solve().nodeVoltages[2], 7.5, TOL);
 }
 
+/**
+ * @test After clearToStart(), tripletsMatch() holds the new stamps against
+ *       those the factors were computed from: as many stamps with another
+ *       value are not a match, and the factors' stamps again are.
+ */
+TEST(MnaSystemSparseTest, TripletsMatchAfterClearToStartComparesWithTheFactorsStamps) {
+  MnaSystemSparse mna(3);
+  mna.addVoltageSource(1, 0, 10.0);
+  mna.addConductance(1, 2, 1e-3);
+  mna.holdStampsAsStart();
+
+  mna.clearToStart();
+  mna.addConductance(2, 0, 1e-3);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 5.0, TOL);
+
+  // As many stamps, another value below the tap.
+  mna.clearToStart();
+  mna.addConductance(2, 0, 1.0 / 3000.0);
+  EXPECT_FALSE(mna.tripletsMatch());
+
+  // The stamps of the factors again.
+  mna.clearToStart();
+  mna.addConductance(2, 0, 1e-3);
+  EXPECT_TRUE(mna.tripletsMatch());
+}
+
 /** @test The same conductances with the voltage source on another net are another matrix. */
 TEST(MnaSystemSparseTest, TripletsMatchFalseWhenVoltageSourceMoved) {
   MnaSystemSparse mna(4);

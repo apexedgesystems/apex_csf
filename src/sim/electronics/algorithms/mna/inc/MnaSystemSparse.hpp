@@ -570,12 +570,12 @@ private:
   std::unordered_map<std::int64_t, EntryId> entryIndex_; ///< Position to handle, for declaration.
 
   void freeKluFactors();
-  bool analyze();        ///< Drop analysis and factors, then analyse the current pattern.
-  bool factorNumeric();  ///< Full numeric factorization under the current analysis.
-  bool keptOrderSuits(); ///< Whether the refactorization just made grew its pivots acceptably.
-  void markFactorized(); ///< The current stamps are the factors'.
-  /// Clear the stamps, to the held start or to nothing, keeping the factors' list for comparison.
-  void setStampsAside(bool toStart);
+  bool analyze();         ///< Drop analysis and factors, then analyse the current pattern.
+  bool factorNumeric();   ///< Full numeric factorization under the current analysis.
+  bool keptOrderSuits();  ///< Whether the refactorization just made grew its pivots acceptably.
+  void markFactorized();  ///< The current stamps are the factors'.
+  void keepFactorsList(); ///< Set the factors' stamp list aside for tripletsMatch() to compare.
+  void clearToNothing();  ///< Empty the stamps, keeping the factors' list.
   bool kluSolve(double* rhsSolution, std::size_t dim);
   void buildCsc();
   bool patternMatchesCached() const noexcept;

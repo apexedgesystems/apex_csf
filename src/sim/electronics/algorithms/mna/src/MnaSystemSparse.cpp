@@ -126,7 +126,7 @@ std::size_t MnaSystemSparse::addVoltageSource(NetID pos, NetID neg, double v) {
 
 /* ----------------------------- Matrix Build ----------------------------- */
 
-bool MnaSystemSparse::patternMatchesCached() const noexcept {
+inline bool MnaSystemSparse::patternMatchesCached() const noexcept {
   if (!cscPatternCached_) {
     return false;
   }
@@ -661,7 +661,7 @@ bool MnaSystemSparse::solveCached(const double* rhs, double* dx, std::size_t dim
 
 /* ----------------------------- Clear ----------------------------- */
 
-void MnaSystemSparse::setStampsAside(bool toStart) {
+inline void MnaSystemSparse::keepFactorsList() {
   // The list being cleared is the one the factors in hand were computed
   // from: it is kept, by exchange and without a copy, for tripletsMatch() to
   // hold the next stamps against. Anything stamped after the factorization
@@ -672,32 +672,30 @@ void MnaSystemSparse::setStampsAside(bool toStart) {
     factoredTripletsHeld_ = true;
     stampsAreFactors_ = false;
   }
-  if (toStart && startHeld_) {
-    // Entries are only ever added: those declared since the hold lie after
-    // the held ones and start from zero.
-    triplets_ = startTriplets_;
-    const auto HELD_END =
-        std::copy(startEntryValue_.begin(), startEntryValue_.end(), entryValue_.begin());
-    std::fill(HELD_END, entryValue_.end(), 0.0);
-    std::copy(startI_.begin(), startI_.end(), I_.begin());
-    vsources_ = startVsources_;
-    return;
-  }
+}
+
+inline void MnaSystemSparse::clearToNothing() {
+  keepFactorsList();
   triplets_.clear();
-  std::fill(entryValue_.begin(), entryValue_.end(), 0.0);
+  // Index 0 collects discarded stamps. A system with no declared entry has
+  // only that one to zero, without a call to fill a range.
+  entryValue_.front() = 0.0;
+  if (entryValue_.size() > 1) {
+    std::fill(entryValue_.begin() + 1, entryValue_.end(), 0.0);
+  }
   std::fill(I_.begin(), I_.end(), 0.0);
   vsources_.clear();
 }
 
 void MnaSystemSparse::clear() {
-  setStampsAside(false);
+  clearToNothing();
   factorized_ = false;
 }
 
 void MnaSystemSparse::clearStamps() {
   // factorized_ is left as it is: the factors in hand stay usable for a
   // back-solve while the stamps are rebuilt.
-  setStampsAside(false);
+  clearToNothing();
 }
 
 void MnaSystemSparse::holdStampsAsStart() {
@@ -709,8 +707,20 @@ void MnaSystemSparse::holdStampsAsStart() {
 }
 
 void MnaSystemSparse::clearToStart() {
-  setStampsAside(true);
   factorized_ = false;
+  if (!startHeld_) {
+    clearToNothing();
+    return;
+  }
+  keepFactorsList();
+  // Entries are only ever added: those declared since the hold lie after
+  // the held ones and start from zero.
+  triplets_ = startTriplets_;
+  const auto HELD_END =
+      std::copy(startEntryValue_.begin(), startEntryValue_.end(), entryValue_.begin());
+  std::fill(HELD_END, entryValue_.end(), 0.0);
+  std::copy(startI_.begin(), startI_.end(), I_.begin());
+  vsources_ = startVsources_;
 }
 
 } // namespace sim::electronics::algorithms::mna
