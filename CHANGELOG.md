@@ -172,6 +172,9 @@ any such change is called out explicitly in its entry.
 - Real-time labels of the concurrency library corrected in the headers and
   the README: `Semaphore::release()`, `SpinLock::lock()` and `tryLock()` are
   RT-DEPENDS; `Latch::countDown()` and `Barrier::arriveAndDrop()` NOT RT-safe.
+- The performance sections of the concurrency and interface READMEs are
+  measured again on the current build (Jetson AGX Thor, aarch64); the
+  interface tables had stood since release 0.0.1.
 - Breaking: the constructors of `LockFreeQueue`, `SPSCQueue` and
   `RingBuffer` are no longer `noexcept`: a ring that cannot be built
   throws (`std::bad_array_new_length`, `std::bad_alloc`, or the element's

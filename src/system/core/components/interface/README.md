@@ -86,81 +86,123 @@ iface.pollSockets(10);  // 10ms timeout
 
 ## 3. Performance
 
-The tables in this section record earlier builds. The buffer pool, queue, internal bus, pipeline and profiler tables have stood here since release 0.0.1 (2026-03-27); the TX wire and chain table since 2026-09-11. All of them predate the `BufferPool` free map and none has been re-measured since, so they do not describe the current build.
-
-Measured on x86_64 (clang-21, -O2), Docker container, 15 repeats per data point, 10000 cycles.
+Figures from the module's benchmark on a Jetson AGX Thor (14 aarch64 cores,
+Linux 6.8, GCC 13 release build), pinned to six cores with the clocks
+locked, measured 2026-12-06. Each is the median of six runs of 15 repeats,
+with the lowest and the highest run beside it. They describe that host and
+build. No figure here is a budget.
 
 ### Buffer Pool Operations
 
-| Operation                  | Median (us) | Calls/s | CV%  |
-| -------------------------- | ----------- | ------- | ---- |
-| Acquire + release cycle    | 0.077       | 13.1M   | 4.2% |
-| Acquire + copy + release   | 0.084       | 11.9M   | 7.3% |
-| Batch acquire/release (32) | 2.39        | 419K    | 3.6% |
-| Refcount release           | 0.124       | 8.0M    | 2.8% |
+| Operation                                     | Time    | Lowest and highest run | Rate   |
+| --------------------------------------------- | ------- | ---------------------- | ------ |
+| Acquire and release                           | 22.2 ns | 19.6 to 22.3 ns        | 45M/s  |
+| Acquire, copy 256 bytes, release              | 22.6 ns | 22.2 to 24.6 ns        | 44M/s  |
+| Acquire all 32 buffers of a pool, release all | 639 ns  | 634 to 645 ns          | 1.6M/s |
+| Acquire, share four ways, release four times  | 62.0 ns | 61.4 to 66.4 ns        | 16M/s  |
+| Acquire and release, four threads on one pool | 308 ns  | 268 to 342 ns          | 3.2M/s |
+
+The four-thread row is one thread's time for an acquire and a release
+while the other three do the same on a pool of 128 buffers; the threads
+are running before the measurement starts.
 
 ### Queue Operations
 
-| Operation            | Median (us) | Calls/s | CV%  |
-| -------------------- | ----------- | ------- | ---- |
-| SPSC push + pop      | 0.087       | 11.5M   | 2.3% |
-| MPMC push + pop      | 0.106       | 9.4M    | 4.9% |
-| Queue manager lookup | 0.061       | 16.5M   | 4.3% |
+The queues carry `MessageBuffer` pointers.
+
+| Operation                         | Time    | Lowest and highest run | Rate   |
+| --------------------------------- | ------- | ---------------------- | ------ |
+| `SPSCQueue` push and pop          | 34.7 ns | 33.4 to 51.1 ns        | 29M/s  |
+| `LockFreeQueue` push and pop      | 48.1 ns | 47.8 to 66.7 ns        | 21M/s  |
+| `QueueManager` lookup by full UID | 3.9 ns  | 3.8 to 4.0 ns          | 259M/s |
 
 ### Internal Bus
 
-| Operation                     | Median (us) | Calls/s | CV%  |
-| ----------------------------- | ----------- | ------- | ---- |
-| Post internal command         | 0.138       | 7.2M    | 1.6% |
-| Post internal telemetry       | 0.137       | 7.3M    | 7.2% |
-| Multicast command (4 targets) | 0.501       | 2.0M    | 1.0% |
-| Broadcast command (8 targets) | 1.258       | 795K    | 0.4% |
+Each row is a post, the delivery and the buffer's release.
+
+| Operation                                       | Time    | Lowest and highest run | Rate   |
+| ----------------------------------------------- | ------- | ---------------------- | ------ |
+| Command of 64 bytes to one component            | 57.1 ns | 56.9 to 71.8 ns        | 18M/s  |
+| Telemetry of 128 bytes, encoded at the boundary | 80.1 ns | 74.6 to 81.7 ns        | 12M/s  |
+| Command of 32 bytes shared by four recipients   | 201 ns  | 199 to 201 ns          | 5.0M/s |
+| Command of 16 bytes broadcast to eight          | 323 ns  | 323 to 323 ns          | 3.1M/s |
+
+### Protocol Codecs
+
+| Operation                                 | Time    | Lowest and highest run | Rate   |
+| ----------------------------------------- | ------- | ---------------------- | ------ |
+| APROTO header encode                      | 4.6 ns  | 4.5 to 5.4 ns          | 218M/s |
+| APROTO header decode                      | 21.6 ns | 21.4 to 22.9 ns        | 46M/s  |
+| APROTO encode and decode, 64-byte payload | 46.9 ns | 46.8 to 48.9 ns        | 21M/s  |
+| APROTO encode, 1 KiB payload              | 18.6 ns | 18.4 to 20.7 ns        | 54M/s  |
+| SLIP encode of a 22-byte packet           | 28.3 ns | 28.2 to 28.6 ns        | 35M/s  |
+| SLIP decode of that frame                 | 15.4 ns | 15.3 to 15.5 ns        | 65M/s  |
 
 ### Full Pipeline
 
-| Operation                    | Median (us) | Calls/s | CV%  |
-| ---------------------------- | ----------- | ------- | ---- |
-| RX pipeline (decode + route) | 0.195       | 5.1M    | 3.4% |
-| TX pipeline (encode + frame) | 0.847       | 1.2M    | 1.3% |
-| Internal bus round-trip      | 0.124       | 8.0M    | 0.6% |
+| Operation                                              | Time    | Lowest and highest run | Rate   |
+| ------------------------------------------------------ | ------- | ---------------------- | ------ |
+| RX: SLIP decode, APROTO parse, buffer acquire and copy | 64.4 ns | 64.0 to 64.5 ns        | 16M/s  |
+| TX: buffer read, APROTO encode, SLIP frame             | 137 ns  | 135 to 143 ns          | 7.3M/s |
+| Internal bus round trip: post, queue, drain, dispatch  | 46.6 ns | 46.5 to 47.0 ns        | 21M/s  |
 
 ### TX Wire and Chain
 
-Measured on x86_64 (clang-21, -O2), Docker container, 15 repeats, 10000 cycles.
+The frame is a SLIP-framed telemetry packet of 128 bytes, sent over
+loopback TCP to a thread that discards it.
 
-| Operation                                            | Median (us) | Rate           | CV%   |
-| ---------------------------------------------------- | ----------- | -------------- | ----- |
-| Wire write, one frame                                | 2.06        | 486K frames/s  | 2.5%  |
-| Wire write, batched x64 (per batch)                  | 2.63        | 24.4M frames/s | 13.7% |
-| Chain drain, 32 subscriptions (per drain)            | 113.3       | 282K frames/s  | 3.8%  |
-| Burst absorption, 8 ticks x 32 (zero drops asserted) | 922.8       | n/a            | 21.9% |
+| Operation                                    | Time    | Lowest and highest run | Frames/s |
+| -------------------------------------------- | ------- | ---------------------- | -------- |
+| Wire write, one frame a call                 | 3.50 us | 1.38 to 3.57 us        | 286K     |
+| Wire write, 64 frames a call                 | 4.43 us | 4.07 to 4.51 us        | 14M      |
+| Chain drain, 32 frames a tick                | 125 us  | 80 to 134 us           | 255K     |
+| Burst, 8 ticks of 32 frames before one flush | 892 us  | 584 us to 1.01 ms      | n/a      |
 
-The chain path (post -> outbox drain -> pipe -> flush -> SLIP -> wire) is
-syscall-bound: one `write()` per frame at 2.06 us sets the per-frame
-ceiling, and batching x64 amortizes it to 0.04 us/frame -- headroom held
-in reserve, not currently used. Live system (Raspberry Pi 4, aarch64,
-SCHED_FIFO): 32,000 telemetry frames/s sustained at 0.999 delivery
-(32 channels x 1 kHz), zero vehicle-side drops, zero steady-state RT
-overruns. Wire throughput scales as external-I/O poll cadence x TX pipe
-depth (1 ms x 256 messages by default); frames dropped at the TX boundary
-are counted per server and reported in the stats summary.
+The chain path (post, outbox drain, pipe, flush, SLIP, wire) is bound by
+the system call: one `send()` per frame at 3.5 us is most of the chain's
+3.9 us per frame, and 64 frames a call brings the write to 0.07 us per
+frame, headroom held in reserve and not used. These rows move more from
+run to run than the rest: one run of six wrote a frame in 1.38 us and
+drained a tick in 80 us. The burst case asserts that no frame is dropped.
+Wire throughput scales as external-I/O poll cadence x TX pipe depth (1 ms
+x 256 messages by default); frames dropped at the TX boundary are counted
+per server and reported in the stats summary.
 
-### Profiler Analysis (gperftools)
+A live run recorded on 2026-09-11 (Raspberry Pi 4, aarch64, SCHED_FIFO)
+sustained 32,000 telemetry frames/s at 0.999 delivery (32 channels x
+1 kHz) with zero vehicle-side drops and zero steady-state RT overruns. It
+has not been repeated on the current build.
 
-**TxPipeline (798 samples):**
+### Where the Time Goes
 
-| Function              | Self-Time | Type                               |
-| --------------------- | --------- | ---------------------------------- |
-| `slip::encode`        | 92.0%     | CPU-bound (SLIP framing dominates) |
-| `aproto::buildHeader` | 2.1%      | CPU-bound (header construction)    |
+Sampling profiles of two cases on the same host (`perf record`, about
+15,000 samples each, one core).
 
-**MulticastCommand4 (499 samples):**
+**TX pipeline:**
 
-| Function                          | Self-Time | Type                          |
-| --------------------------------- | --------- | ----------------------------- |
-| `_Mod_range_hashing::operator()`  | 7.2%      | CPU-bound (hash table lookup) |
-| `LockFreeQueue::tryPop`           | 5.4%      | CPU-bound (queue operations)  |
-| `_Hashtable::_M_find_before_node` | 4.2%      | CPU-bound (hash chain walk)   |
+| Function               | Self time |
+| ---------------------- | --------- |
+| `slip::encode`         | 82.4%     |
+| `aproto::encodePacket` | 7.1%      |
+| The benchmark's loop   | 4.9%      |
+| `aproto::buildHeader`  | 4.2%      |
+
+**Command shared by four recipients:**
+
+| Function                                    | Self time |
+| ------------------------------------------- | --------- |
+| `ApexInterface::postMulticastCommand`       | 32.3%     |
+| The compiler's atomic helpers, four of them | 23.0%     |
+| `ApexInterface::drainCommandsToComponents`  | 17.2%     |
+| `BufferPool::release`                       | 14.9%     |
+| `BufferPool::acquire`                       | 5.6%      |
+| `QueueManager::get`                         | 3.3%      |
+
+The atomic helpers are the out-of-line calls GCC emits for each atomic
+update on aarch64 unless the build names a CPU with the LSE instructions.
+The case ran at 172 ns under the profiler and reads 201 ns in the table
+above. This binary gave the lower figure in every run under the
+profiler; what sets the level is not established.
 
 ---
 
