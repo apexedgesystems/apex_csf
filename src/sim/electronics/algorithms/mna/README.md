@@ -547,22 +547,23 @@ allocation-free dense solve.
 
 Measured on an Intel Core Ultra 7 165H (x86_64, clang-21, release build) in
 the dev container: the median of 15 repeats, one thread pinned to a
-performance core. The multi-threaded table is not pinned.
+performance core. The multi-threaded table is not pinned, and its
+eight-thread figures vary by about a tenth between repeats.
 
 ### Sparse KLU Solver (MnaSystemSparse)
 
 | Operation                                        | Median (us) | Throughput    |
 | ------------------------------------------------ | ----------- | ------------- |
-| Construct, stamp, factorize and solve (150 nets) | 28.8        | 34.7K/s       |
-| Cached solve only (150 nets)                     | 1.16        | 861K/s        |
-| Construct, stamp 2000 conductances (150 nets)    | 10.7        | 186M stamps/s |
+| Construct, stamp, factorize and solve (150 nets) | 27.4        | 36.5K/s       |
+| Cached solve only (150 nets)                     | 1.20        | 835K/s        |
+| Construct, stamp 2000 conductances (150 nets)    | 10.3        | 194M stamps/s |
 
 ### Dense LAPACK Solver (MnaSystem)
 
 | Operation            | Median (us) | Throughput |
 | -------------------- | ----------- | ---------- |
-| Full solve (10 nets) | 0.8         | 1.33M/s    |
-| Full solve (50 nets) | 11.8        | 84.7K/s    |
+| Full solve (10 nets) | 0.75        | 1.34M/s    |
+| Full solve (50 nets) | 12.0        | 83.2K/s    |
 
 ### Sparse Scaling
 
@@ -570,12 +571,12 @@ A new system for every solve: construct, stamp, factorize, solve.
 
 | Nets | Factorize + Solve (us) |
 | ---- | ---------------------- |
-| 10   | 2.8                    |
-| 50   | 10.7                   |
-| 100  | 19.1                   |
-| 150  | 27.5                   |
-| 250  | 45.9                   |
-| 500  | 88.6                   |
+| 10   | 2.7                    |
+| 50   | 10.1                   |
+| 100  | 18.4                   |
+| 150  | 26.8                   |
+| 250  | 43.1                   |
+| 500  | 83.8                   |
 
 ### Assembly Routes on a Kept System
 
@@ -585,11 +586,11 @@ about three quarters of the ladder's conductances.
 
 | Pass                                      | 150 nets (us) | 1024 nets (us) |
 | ----------------------------------------- | ------------: | -------------: |
-| Stamped by nets                           |          5.92 |           39.2 |
-| Stamped through declared entries          |          4.80 |           32.6 |
-| Chain held as the start, the rest by nets |          5.33 |           35.8 |
-| Four factorizations, growth measured each |          19.0 |          131.3 |
-| Four factorizations, growth measured once |          16.8 |          116.0 |
+| Stamped by nets                           |          5.73 |           39.6 |
+| Stamped through declared entries          |          4.82 |           32.9 |
+| Chain held as the start, the rest by nets |          5.23 |           36.3 |
+| Four factorizations, growth measured each |          19.7 |          135.4 |
+| Four factorizations, growth measured once |          17.2 |          117.3 |
 
 ### Multi-threaded KLU (batched MC / parameter sweeps)
 
@@ -599,9 +600,9 @@ The threads are started for every batch, so small batches gain least.
 
 | K (circuits) | T=1 (us / circuit) | T=8 (us / circuit) | Speedup |
 | ------------ | -----------------: | -----------------: | ------: |
-| 8            |                178 |                 59 |    3.0x |
-| 16           |                176 |                 54 |    3.2x |
-| 64           |                182 |                 34 |    5.3x |
+| 8            |                171 |                 58 |    3.0x |
+| 16           |                172 |                 45 |    3.8x |
+| 64           |                174 |                 35 |    4.9x |
 
 ### Dense vs Sparse Crossover
 
@@ -614,7 +615,7 @@ The threads are started for every batch, so small batches gain least.
 ### Factorization Caching
 
 On a kept system of 150 nets, a pass that finds its matrix unchanged
-(stamp, `updateRhs()`, solve) takes 2.6 us against 5.8 us for one whose
+(stamp, `updateRhs()`, solve) takes 2.5 us against 5.7 us for one whose
 values changed and which factorizes; the back-substitution alone is 1.2 us.
 When the stamps are those of the matrix already factorized, only the
 right-hand side is rebuilt:
@@ -623,9 +624,9 @@ right-hand side is rebuilt:
 mna.clearStamps();
 mna.addConductance(...);
 if (mna.tripletsMatch()) {
-  mna.updateRhs();   // RT-safe path: 2.6 us/pass (right-hand side only)
+  mna.updateRhs();   // RT-safe path: 2.5 us/pass (right-hand side only)
 } else {
-  mna.factorize();   // Values changed: 5.8 us/pass
+  mna.factorize();   // Values changed: 5.7 us/pass
 }
 mna.solveInto(nodeV, branchI);
 ```
