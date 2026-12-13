@@ -195,6 +195,9 @@ any such change is called out explicitly in its entry.
 - Breaking: the thread pools' `collectErrors()` returns `TaskErrors` (the
   first sixteen failures and a count of the rest) and allocates nothing.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- Performance tests allocate with the C library's allocator, as the shipped
+  executables do; `-DAPEX_PTEST_TCMALLOC=ON` links gperftools' tcmalloc.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Removed
 

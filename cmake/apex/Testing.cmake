@@ -24,6 +24,8 @@
 
 include_guard(GLOBAL)
 
+option(APEX_PTEST_TCMALLOC "Link gperftools tcmalloc into performance tests" OFF)
+
 # ------------------------------------------------------------------------------
 # _apex_test_executable(TARGET <t> OUTDIR <subdir> SOURCES <src...>
 #                       [INC <dir>] [CUDA <cu...>] [LINK <libs...>]
@@ -335,7 +337,8 @@ endfunction ()
 # Features:
 #   - Output to bin/ptests/
 #   - Auto-links benchmarking library (Vernier) if available
-#   - Auto-links gperftools if available
+#   - Auto-links gperftools' sampling profiler if available; its tcmalloc only
+#     with APEX_PTEST_TCMALLOC=ON
 #   - RPATH fixup so the binary finds project shared libs from bin/ptests/
 #
 # Arguments:
@@ -356,14 +359,24 @@ function (apex_add_ptest)
   apex_require(PT_TARGET PT_SOURCES)
 
   # Perf-test extra links: gperftools (optional) + Vernier bench (if present).
+  # The sampling profiler library is linked when found. tcmalloc is linked only
+  # on request: it replaces malloc and operator new for the whole process, so a
+  # benchmark linked with it times an allocator the shipped executables do not
+  # use, and a heap profiler that hooks malloc sees none of its allocations.
   set(_perf_link "")
   find_library(GPERF_PROFILER_LIB NAMES profiler)
-  find_library(GPERF_TCMALLOC_LIB NAMES tcmalloc)
   if (GPERF_PROFILER_LIB)
     list(APPEND _perf_link "${GPERF_PROFILER_LIB}")
   endif ()
-  if (GPERF_TCMALLOC_LIB)
-    list(APPEND _perf_link "${GPERF_TCMALLOC_LIB}")
+  set(_tcmalloc "off")
+  if (APEX_PTEST_TCMALLOC)
+    find_library(GPERF_TCMALLOC_LIB NAMES tcmalloc)
+    if (GPERF_TCMALLOC_LIB)
+      list(APPEND _perf_link "${GPERF_TCMALLOC_LIB}")
+      set(_tcmalloc "on")
+    else ()
+      message(FATAL_ERROR "[Perf] APEX_PTEST_TCMALLOC is ON and tcmalloc was not found")
+    endif ()
   endif ()
   list(APPEND _perf_link $<$<TARGET_EXISTS:vernier::bench>:vernier::bench>)
 
@@ -417,7 +430,7 @@ function (apex_add_ptest)
 
   # Summary
   set(_gperf "off")
-  if (GPERF_PROFILER_LIB OR GPERF_TCMALLOC_LIB)
+  if (GPERF_PROFILER_LIB)
     set(_gperf "on")
   endif ()
   set(_bench "off")
@@ -426,7 +439,7 @@ function (apex_add_ptest)
   endif ()
   message(
     STATUS
-      "[Perf] target=${PT_TARGET} out=ptests/ benchlib=${_bench} gperftools=${_gperf} (manual execution only)"
+      "[Perf] target=${PT_TARGET} out=ptests/ benchlib=${_bench} gperftools=${_gperf} tcmalloc=${_tcmalloc} (manual execution only)"
   )
 endfunction ()
 
