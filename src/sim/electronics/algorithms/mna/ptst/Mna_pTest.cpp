@@ -674,9 +674,10 @@ PERF_TEST(MnaSparse, StampThroughput) {
  * Reports per-circuit cost both serial and parallel for the same K,
  * giving the practical batched-MC throughput on the host machine.
  *
- * One measured body is one batch of K circuits, whatever `--cycles` says.
- * The harness divides a body's time by the cycle count, which the printed
- * figures undo; the CSV row is a batch's time only at `--cycles 1`.
+ * A cycle is one batch of K circuits, and a measured body runs `--cycles`
+ * batches: the harness's time per cycle, printed and in the CSV row, is a
+ * batch's time. A batch of 64 circuits takes milliseconds, so a run asks
+ * for a small count (`--cycles 20`) and not the harness's default.
  */
 static void runParallelKluCase(std::size_t numCircuits, unsigned numThreads, const char* label) {
   UB_PERF_GUARD(perf);
@@ -712,7 +713,7 @@ static void runParallelKluCase(std::size_t numCircuits, unsigned numThreads, con
     sinkBits.fetch_add(bits, std::memory_order_relaxed);
   };
 
-  auto runFn = [&] {
+  auto runBatch = [&] {
     if (numThreads <= 1) {
       for (std::size_t k = 0; k < numCircuits; ++k)
         solveOne(k);
@@ -734,11 +735,16 @@ static void runParallelKluCase(std::size_t numCircuits, unsigned numThreads, con
     for (auto& w : workers)
       w.join();
   };
+  auto runFn = [&] {
+    for (int batch = 0; batch < perf.cycles(); ++batch) {
+      runBatch();
+    }
+  };
 
   perf.warmup(runFn);
   auto result = perf.measured(runFn, "parallel_klu");
 
-  const double TOTAL_US = result.stats.median * static_cast<double>(perf.cycles());
+  const double TOTAL_US = result.stats.median;
   const double PER_CIRCUIT_US = TOTAL_US / static_cast<double>(numCircuits);
   std::printf("  total wall: %.1f us  (%.1f us / circuit); CV %.1f%%\n", TOTAL_US, PER_CIRCUIT_US,
               result.stats.cv * 100.0);
