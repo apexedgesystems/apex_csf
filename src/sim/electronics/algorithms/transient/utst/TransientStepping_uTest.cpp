@@ -826,3 +826,30 @@ TEST(TransientSteppingTest, PreBatchCallbackChangesAreInTheStepItPrecedes) {
   ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
   EXPECT_NEAR(state.nodeVoltages[2], 1.25, 1e-9);
 }
+
+/**
+ * @test A circuit whose one reactive element is an inductor has it in the
+ *       equations of a Newton step.
+ *
+ * 5 V through 1 kOhm onto 1 mH to ground, at rest. Over a backward Euler
+ * step of 1 us the inductor is dt / L = 1 mS with no source: the net comes
+ * to 2.5 V. Left out, the net would sit at the supply's 5 V.
+ */
+TEST(TransientSteppingTest, InductorAloneIsStampedForANewtonStep) {
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  solver.companions().addInductor(2, 0, 1.0e-3);
+  solver.setStatefulStampCallbackSparse(
+      [](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        mna.addVoltageSource(1, 0, 5.0);
+        mna.addConductance(1, 2, 1.0e-3);
+      });
+  solver.prevVoltages().assign(3, 0.0);
+  TransientState state;
+  state.resize(3, 1);
+  state.nodeVoltages.assign(3, 0.0);
+
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.nodeVoltages[2], 2.5, 1e-9);
+}

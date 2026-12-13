@@ -173,14 +173,26 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
       // The reactive elements' stamps depend on the step's length and on
       // the last accepted state, not on the iterate: they are stamped once,
       // after the pre-batch callback, and every iteration starts from them.
+      // The first iteration finds them in place; a later one clears to them.
+      // A circuit without reactive elements holds nothing and clears to
+      // nothing.
+      const bool REACTIVE = companions_.capacitorCount() + companions_.inductorCount() != 0;
       sparseMna_->clear();
-      companions_.stampAll(*sparseMna_, dt, method_);
-      sparseMna_->holdStampsAsStart();
+      if (REACTIVE) {
+        companions_.stampAll(*sparseMna_, dt, method_);
+        sparseMna_->holdStampsAsStart();
+      }
 
       bool converged = false;
       for (std::size_t iter = 0; iter < nrMaxIterations_; ++iter) {
         ++newtonIterationCount_;
-        sparseMna_->clearToStart();
+        if (iter > 0) {
+          if (REACTIVE) {
+            sparseMna_->clearToStart();
+          } else {
+            sparseMna_->clear();
+          }
+        }
 
         if (statefulStampCallbackSparse_) {
           statefulStampCallbackSparse_(*sparseMna_, time_ + dt, nrPrevIterV_);
