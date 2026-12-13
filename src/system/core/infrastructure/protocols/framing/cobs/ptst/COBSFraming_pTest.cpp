@@ -481,7 +481,7 @@ INSTANTIATE_TEST_SUITE_P(PayloadSizes, COBSPayloadSweep,
 PERF_TEST(COBSCache, EncodeCacheL1) {
   UB_PERF_GUARD(perf);
 
-  constexpr std::size_t PAYLOAD_SIZE = static_cast<const std::size_t>(16 * 1024);
+  constexpr std::size_t PAYLOAD_SIZE = static_cast<std::size_t>(16 * 1024);
   auto payload = generateRealisticPayload(PAYLOAD_SIZE);
   std::vector<std::uint8_t> encoded(PAYLOAD_SIZE * 3);
 
@@ -512,7 +512,7 @@ PERF_TEST(COBSCache, EncodeCacheL1) {
 PERF_TEST(COBSCache, EncodeCacheL3) {
   UB_PERF_GUARD(perf);
 
-  constexpr std::size_t PAYLOAD_SIZE = static_cast<const std::size_t>(1024 * 1024);
+  constexpr std::size_t PAYLOAD_SIZE = static_cast<std::size_t>(1024 * 1024);
   auto payload = generateRealisticPayload(PAYLOAD_SIZE);
   std::vector<std::uint8_t> encoded(PAYLOAD_SIZE * 3);
 
@@ -543,7 +543,7 @@ PERF_TEST(COBSCache, EncodeCacheL3) {
 PERF_TEST(COBSCache, EncodeCacheRAM) {
   UB_PERF_GUARD(perf);
 
-  constexpr std::size_t PAYLOAD_SIZE = static_cast<const std::size_t>(4 * 1024 * 1024);
+  constexpr std::size_t PAYLOAD_SIZE = static_cast<std::size_t>(4 * 1024 * 1024);
   auto payload = generateRealisticPayload(PAYLOAD_SIZE);
   std::vector<std::uint8_t> encoded(PAYLOAD_SIZE * 3);
 

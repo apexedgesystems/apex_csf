@@ -152,7 +152,9 @@ template <std::size_t N> struct CanConfigFixed {
     cfg.bitrate = bitrate;
     cfg.listenOnly = listenOnly;
     cfg.loopback = loopback;
-    cfg.filters.assign(filters.begin(), filters.begin() + filterCount);
+    if constexpr (N > 0) {
+      cfg.filters.assign(filters.begin(), filters.begin() + filterCount);
+    }
     return cfg;
   }
 };

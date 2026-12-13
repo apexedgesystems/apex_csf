@@ -485,9 +485,10 @@ std::vector<double> bootstrapTransient(double cBoot, double kpDep, double kpEnh,
   std::vector<double> trace;
   trace.reserve(numSteps);
 
-  // Persistent state across sub-steps.
+  // Persistent state across sub-steps, and the cap's voltage (Nx minus
+  // output) at the end of the previous time step.
   std::vector<double> V = {0, VDD, vinitial_output, 0.0, VDD - 0.5};
-  std::vector<double> prevV = V;
+  double prevCap = V[4] - V[2];
 
   for (std::size_t step = 0; step < numSteps; ++step) {
     // NR sub-step: solve for V[curr] given V[prev].
@@ -509,7 +510,7 @@ std::vector<double> bootstrapTransient(double cBoot, double kpDep, double kpEnh,
         const double Geq = cBoot / dt;
         // Add conductance + RHS current using prev-TIMESTEP voltages
         mna.addConductance(4, 2, Geq);
-        mna.addCurrent(4, 2, Geq * (prevV[4] - prevV[2]));
+        mna.addCurrent(4, 2, Geq * prevCap);
       }
 
       // Tiny GMIN on output (no other path to ground when pull-down OFF).
@@ -533,7 +534,7 @@ std::vector<double> bootstrapTransient(double cBoot, double kpDep, double kpEnh,
       if (maxD < 1e-7)
         break;
     }
-    prevV = V;
+    prevCap = V[4] - V[2];
     trace.push_back(V[2]); // output voltage
   }
   return trace;
