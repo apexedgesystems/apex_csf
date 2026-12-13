@@ -137,9 +137,28 @@ auto result = mna.solve();  // Back-substitution
   measured or is below the square root of machine epsilon. Otherwise it
   analyses or pivots anew. The threshold is a heuristic against growth in
   U, not a bound on the error of a solution.
+- `factorize(GrowthCheck::LATER)` leaves that measurement to
+  `confirmFactors()`, for a caller that factorizes many times and relies on
+  the last solution only. Until it is confirmed, such a factorization is
+  not offered for reuse by `tripletsMatch()`.
 - `tripletsMatch()` tells whether the stamps are those of the factors in
   hand, after any factorization; `updateRhs()` then rebuilds the right-hand
   side alone.
+- `declareEntry()` and `declareConductance()` give handles to matrix
+  positions; `addToEntry()` stamps through one with an indexed add and
+  `addConductance(entries, g)` through the four of a conductance. A
+  declared entry is part of the pattern whether or not a pass stamps it,
+  entries declared for one position share a handle, and an entry on the
+  ground row or column takes stamps and discards them. Stamps by nets and
+  through entries on one position add up.
+- `holdStampsAsStart()` keeps the present stamps, and `clearToStart()`
+  clears to them in place of to nothing: for stamps that stay the same
+  over several assemblies while others change, as the reactive elements'
+  do over the Newton iterations of one step.
+- `setRowScaling()` chooses how KLU scales the rows before it factors (by
+  the row maximum unless set, by the row sum, or not at all), and
+  `factorStatistics()` gives the dimension, stored entries, factor entries
+  and block structure of the last factorization.
 
 ### AcMnaSystem (AC Frequency Domain)
 
@@ -526,45 +545,63 @@ allocation-free dense solve.
 
 ## 6. Performance
 
-Measured on x86_64 (clang-21, debug), Docker container, 15 repeats per data point.
+Measured on an Intel Core Ultra 7 165H (x86_64, clang-21, release build) in
+the dev container: the median of 15 repeats, one thread pinned to a
+performance core. The multi-threaded table is not pinned.
 
 ### Sparse KLU Solver (MnaSystemSparse)
 
-| Operation                     | Median (us) | Throughput   |
-| ----------------------------- | ----------- | ------------ |
-| Factorize + solve (150 nets)  | 104         | 9.6K/s       |
-| Cached solve only (150 nets)  | 1.5         | 689K/s       |
-| Stamp 2000 entries (150 nets) | 100         | 20M stamps/s |
+| Operation                                        | Median (us) | Throughput    |
+| ------------------------------------------------ | ----------- | ------------- |
+| Construct, stamp, factorize and solve (150 nets) | 28.8        | 34.7K/s       |
+| Cached solve only (150 nets)                     | 1.16        | 861K/s        |
+| Construct, stamp 2000 conductances (150 nets)    | 10.7        | 186M stamps/s |
 
 ### Dense LAPACK Solver (MnaSystem)
 
 | Operation            | Median (us) | Throughput |
 | -------------------- | ----------- | ---------- |
-| Full solve (10 nets) | 1.8         | 571K/s     |
-| Full solve (50 nets) | 18.3        | 55K/s      |
+| Full solve (10 nets) | 0.8         | 1.33M/s    |
+| Full solve (50 nets) | 11.8        | 84.7K/s    |
 
 ### Sparse Scaling
 
+A new system for every solve: construct, stamp, factorize, solve.
+
 | Nets | Factorize + Solve (us) |
 | ---- | ---------------------- |
-| 10   | 9.6                    |
-| 50   | 37.1                   |
-| 100  | 70.7                   |
-| 150  | 109                    |
-| 250  | 173                    |
-| 500  | 348                    |
+| 10   | 2.8                    |
+| 50   | 10.7                   |
+| 100  | 19.1                   |
+| 150  | 27.5                   |
+| 250  | 45.9                   |
+| 500  | 88.6                   |
+
+### Assembly Routes on a Kept System
+
+One pass of a caller that keeps its system: stamp a ladder whose
+cross-connections change value, factorize, solve into buffers. The chain is
+about three quarters of the ladder's conductances.
+
+| Pass                                      | 150 nets (us) | 1024 nets (us) |
+| ----------------------------------------- | ------------: | -------------: |
+| Stamped by nets                           |          5.92 |           39.2 |
+| Stamped through declared entries          |          4.80 |           32.6 |
+| Chain held as the start, the rest by nets |          5.33 |           35.8 |
+| Four factorizations, growth measured each |          19.0 |          131.3 |
+| Four factorizations, growth measured once |          16.8 |          116.0 |
 
 ### Multi-threaded KLU (batched MC / parameter sweeps)
 
-For independent K-circuit batched workloads, `std::thread` work-stealing
-scales near-linearly through 8 cores. Per-circuit time on the Intel 4004
-matrix size (Dim ~= 1081):
+K independent circuits of 1081 nets, each with its own system, solved by one
+thread and by eight `std::thread`s that take circuits from a shared counter.
+The threads are started for every batch, so small batches gain least.
 
-| K (circuits) | T=1 (us) | T=8 (us) | Speedup |
-| ------------ | -------: | -------: | ------: |
-| 8            |     1.13 |     0.24 |    4.7x |
-| 16           |     2.27 |     0.49 |    4.6x |
-| 64           |     9.09 |     1.58 |    5.8x |
+| K (circuits) | T=1 (us / circuit) | T=8 (us / circuit) | Speedup |
+| ------------ | -----------------: | -----------------: | ------: |
+| 8            |                178 |                 59 |    3.0x |
+| 16           |                176 |                 54 |    3.2x |
+| 64           |                182 |                 34 |    5.3x |
 
 ### Dense vs Sparse Crossover
 
@@ -576,17 +613,19 @@ matrix size (Dim ~= 1081):
 
 ### Factorization Caching
 
-Cached back-substitution is 45x faster than full factorize+solve at 150 nets
-(1.5 us vs 65.5 us). When the stamps are those of the matrix already
-factorized, only the right-hand side is rebuilt:
+On a kept system of 150 nets, a pass that finds its matrix unchanged
+(stamp, `updateRhs()`, solve) takes 2.6 us against 5.8 us for one whose
+values changed and which factorizes; the back-substitution alone is 1.2 us.
+When the stamps are those of the matrix already factorized, only the
+right-hand side is rebuilt:
 
 ```cpp
 mna.clearStamps();
 mna.addConductance(...);
 if (mna.tripletsMatch()) {
-  mna.updateRhs();   // RT-safe path: 1.5 us/solve (back-substitution only)
+  mna.updateRhs();   // RT-safe path: 2.6 us/pass (right-hand side only)
 } else {
-  mna.factorize();   // Full path: 65.5 us/solve
+  mna.factorize();   // Values changed: 5.8 us/pass
 }
 mna.solveInto(nodeV, branchI);
 ```
@@ -604,6 +643,15 @@ it pivots anew, which costs a full numeric factorization for that pass. The
 measure warns of growth in U under the kept order; it does not certify the
 accuracy of the solution.
 
+A Newton iteration relies on one of its solutions, the iterate that
+settles. `factorize(GrowthCheck::LATER)` skips the measurement and
+`confirmFactors()` makes it for the factors in hand: once for a step where
+the iteration would pay it at every pass. `confirmFactors()` returns false
+when the growth fails the measure; the factors are then given up, no solve
+succeeds, and the next `factorize()` pivots anew. A solution is relied on
+only after `confirmFactors()` has returned true for the factors it came
+from. `TransientSolver` does this in its Newton path.
+
 ---
 
 ## 7. RT-Safety
@@ -617,6 +665,9 @@ accuracy of the solution.
 | `addGEntry()`           | [OK] Yes | One asymmetric entry (dense)         |
 | `addTransconductance()` | [OK] Yes | Controlled current source (dense)    |
 | `clearStamps()`         | [OK] Yes | Sparse: clears stamps, keeps factors |
+| `addToEntry()`          | [OK] Yes | Sparse: one indexed add              |
+| `clearToStart()`        | [OK] Yes | Sparse: copies the held stamps       |
+| `holdStampsAsStart()`   | [OK] Yes | Sparse: once the copy has room       |
 | `tripletsMatch()`       | [OK] Yes | Sparse: compares, no allocations     |
 | `updateRhs()`           | [OK] Yes | Sparse: right-hand side only         |
 | Sparse `solveInto()`    | [OK] Yes | After a `factorize()`                |
@@ -630,6 +681,8 @@ accuracy of the solution.
 | `solve()`            | [X] No   | Allocates matrix and result       |
 | Resizing             | [X] No   | Reallocates matrices              |
 | Sparse `factorize()` | [X] No   | KLU analysis and factors allocate |
+| `declareEntry()`     | [X] No   | Grows the pattern                 |
+| `confirmFactors()`   | [X] No   | Frees factors it gives up         |
 | Dense, no LAPACKE    | [X] No   | Fallback elimination allocates    |
 | GPU batch solving    | [X] No   | Kernel launches, memory transfers |
 

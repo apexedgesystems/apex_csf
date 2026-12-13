@@ -160,6 +160,14 @@ companions and node voltages as before the step, and `run()` ends there.
 `setNewtonTolerances()` returns true and sets both tolerances, or returns
 false and changes neither when one of them is negative or not finite.
 
+A sparse Newton step stamps the reactive elements once, before its first
+iteration, and every iteration starts from those stamps. An element changed
+while the step is being solved, by a stamp callback for instance, is in the
+equations from the next step. The pivot growth of a kept pivot order is
+measured for the iterate that settles and for the last iterate allowed,
+not at every iteration; an iterate that stops moving on factors that fail
+the measure has not settled, and the next iteration pivots anew.
+
 The dense workspaces have room for sixteen voltage sources. A circuit with
 more is given the room at its first step, and the workspaces do not grow
 again. That is about the matrix and factor storage only: a dense step

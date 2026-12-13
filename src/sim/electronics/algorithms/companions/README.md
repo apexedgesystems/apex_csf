@@ -217,6 +217,7 @@ std::size_t addInductor(NetID posNet, NetID negNet, double inductance);
 void stampAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
 void stampConductanceAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
 void stampCurrentAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
+void stampAllDeclared(MnaSystemSparse& mna, double dt, IntegrationMethod method);
 
 void updateAll(const std::vector<double>& nodeVoltages, double dt, IntegrationMethod method);
 void reset() noexcept;
@@ -231,6 +232,12 @@ void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSi
 `addCapacitor` / `addInductor` are NOT RT-safe (they grow internal vectors).
 `stampAll`, `stampConductanceAll`, `stampCurrentAll`, `updateAll`, and `reset`
 are RT-safe once the set is populated.
+
+`stampAllDeclared` stamps a sparse system as `stampAll` does, through matrix
+entries the set declares in that system: on its first call for a system, and
+again when elements have been added since. That call allocates; the ones
+after it do not. The system then adds each conductance in place instead of
+sorting the set's triplets into its matrix at every assembly.
 
 `conductanceFactor` is the factor the method puts on C/dt for a step taken
 now: 1, 2, and for GEAR2 3/2 unless the step before had another length.
@@ -358,10 +365,13 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `InductorCompanion::geq`, `ieq`, `update`
 - `CompanionSet::stampAll`, `stampConductanceAll`, `stampCurrentAll`,
   `updateAll`, `reset`, `initializeFromDC`
+- `CompanionSet::stampAllDeclared` after its first call for a system
 
 ### NOT RT-Safe Functions
 
 - `CompanionSet::addCapacitor`, `addInductor` (grow internal vectors)
+- `CompanionSet::stampAllDeclared` on its first call for a system, and on
+  the first after elements were added (declares entries)
 - `cuda::evaluateCapacitorsCuda`, `evaluateInductorsCuda` (device alloc + copy)
 
 ### Recommended Configuration
