@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -284,6 +285,245 @@ PERF_TEST(MnaSparseReuse, SameMatrixFactorizedTwiceThenNewRhs_150net) {
         (void)mna.factorize();
       },
       [](std::size_t /*pass*/) { return 1.0; });
+}
+
+/* ----------------------------- Sparse KLU Assembly Routes ----------------------------- */
+
+namespace {
+
+/**
+ * @brief Whether a sparse system takes stamps through declared entries, holds
+ *        stamps as the start of later passes and leaves the pivot-growth
+ *        measurement for later.
+ *
+ * The cases below ask through this so that the file also builds against a
+ * library without those members: one source then measures a build with them
+ * against one without, and the cases that need them are skipped there.
+ */
+template <typename System>
+constexpr bool HAS_ASSEMBLY_ROUTES = requires(System& mna) {
+  mna.declareConductance(1, 0);
+  mna.holdStampsAsStart();
+  mna.confirmFactors();
+};
+
+/** @brief Conductance scales the passes of an assembly case cycle through. */
+constexpr std::array<double, 4> PASS_SCALES = {1.25, 0.8, 1.1, 0.9};
+
+/**
+ * @brief Measure passes of a caller that keeps one sparse system.
+ *
+ * `pass(scale, supply)` assembles the ladder with its cross-connections
+ * scaled and the source at `supply`, factorizes and solves into `nodeV`; it
+ * returns whether all of that succeeded. The scale and the supply differ
+ * from pass to pass. Every pass is checked: it succeeded and the source's
+ * net holds the supply it was given. The line printed last is one more pass
+ * at a fixed scale and supply, for a reader who compares routes or builds.
+ */
+template <typename Pass>
+void measurePasses(vernier::bench::PerfCase& perf, const char* label,
+                   const std::vector<double>& nodeV, Pass pass) {
+  const std::size_t SOURCE_NET = nodeV.size() - 1;
+  std::size_t count = 0;
+  std::size_t failed = 0;
+  double worst = 0.0;
+  const auto BODY = [&] {
+    const double SUPPLY = 5.0 + 0.001 * static_cast<double>(count % 1000);
+    failed += pass(PASS_SCALES[count % PASS_SCALES.size()], SUPPLY) ? 0U : 1U;
+    worst = std::max(worst, std::fabs(nodeV[SOURCE_NET] - SUPPLY));
+    ++count;
+  };
+
+  perf.warmup(BODY);
+  const auto RESULT = perf.throughputLoop(BODY, label);
+
+  EXPECT_EQ(failed, 0U);
+  EXPECT_LT(worst, 1e-9);
+  EXPECT_TRUE(pass(1.25, 5.0));
+  std::printf("  %s: %8.0f passes/s  (%.3f us/pass); %zu passes, %zu failed; "
+              "at scale 1.25 and 5 V: V(1) %.17g\n",
+              label, RESULT.callsPerSecond, 1e6 / RESULT.callsPerSecond, count, failed, nodeV[1]);
+}
+
+/**
+ * @brief Every conductance of the ladder stamped by its nets on every pass.
+ *
+ * buildLadder() gives the chain first: its `nets - 1` conductances keep
+ * their values and the cross-connections after them take the pass's scale,
+ * as the linear and the linearized parts of a circuit do from one Newton
+ * iteration to the next.
+ */
+template <typename System> void runTripletsCase(std::size_t nets, const char* label) {
+  UB_PERF_GUARD(perf);
+  const auto STAMPS = buildLadder(nets);
+  const std::size_t CHAIN = nets - 1;
+  const auto SOURCE_NET = static_cast<std::uint32_t>(nets - 1);
+  System mna(nets);
+  std::vector<double> nodeV(nets, 0.0);
+  std::vector<double> branchI(1, 0.0);
+  measurePasses(perf, label, nodeV, [&](double scale, double supply) {
+    mna.clear();
+    for (std::size_t i = 0; i < STAMPS.size(); ++i) {
+      mna.addConductance(STAMPS[i].a, STAMPS[i].b, i < CHAIN ? STAMPS[i].g : STAMPS[i].g * scale);
+    }
+    mna.addVoltageSource(SOURCE_NET, 0, supply);
+    return mna.factorize() && mna.solveInto(nodeV.data(), branchI.data());
+  });
+}
+
+/** @brief The same passes, every conductance stamped through entries declared once. */
+template <typename System> void runEntriesCase(std::size_t nets, const char* label) {
+  if constexpr (HAS_ASSEMBLY_ROUTES<System>) {
+    UB_PERF_GUARD(perf);
+    const auto STAMPS = buildLadder(nets);
+    const std::size_t CHAIN = nets - 1;
+    const auto SOURCE_NET = static_cast<std::uint32_t>(nets - 1);
+    System mna(nets);
+    std::vector<double> nodeV(nets, 0.0);
+    std::vector<double> branchI(1, 0.0);
+    std::vector<typename System::ConductanceEntries> entries;
+    entries.reserve(STAMPS.size());
+    for (const auto& s : STAMPS) {
+      entries.push_back(mna.declareConductance(s.a, s.b));
+    }
+    measurePasses(perf, label, nodeV, [&](double scale, double supply) {
+      mna.clear();
+      for (std::size_t i = 0; i < STAMPS.size(); ++i) {
+        mna.addConductance(entries[i], i < CHAIN ? STAMPS[i].g : STAMPS[i].g * scale);
+      }
+      mna.addVoltageSource(SOURCE_NET, 0, supply);
+      return mna.factorize() && mna.solveInto(nodeV.data(), branchI.data());
+    });
+  } else {
+    GTEST_SKIP() << "This sparse system has no declared entries.";
+  }
+}
+
+/** @brief The same passes, the chain held as their start and only the rest stamped. */
+template <typename System> void runHeldCase(std::size_t nets, const char* label) {
+  if constexpr (HAS_ASSEMBLY_ROUTES<System>) {
+    UB_PERF_GUARD(perf);
+    const auto STAMPS = buildLadder(nets);
+    const std::size_t CHAIN = nets - 1;
+    const auto SOURCE_NET = static_cast<std::uint32_t>(nets - 1);
+    System mna(nets);
+    std::vector<double> nodeV(nets, 0.0);
+    std::vector<double> branchI(1, 0.0);
+    for (std::size_t i = 0; i < CHAIN; ++i) {
+      mna.addConductance(STAMPS[i].a, STAMPS[i].b, STAMPS[i].g);
+    }
+    mna.holdStampsAsStart();
+    measurePasses(perf, label, nodeV, [&](double scale, double supply) {
+      mna.clearToStart();
+      for (std::size_t i = CHAIN; i < STAMPS.size(); ++i) {
+        mna.addConductance(STAMPS[i].a, STAMPS[i].b, STAMPS[i].g * scale);
+      }
+      mna.addVoltageSource(SOURCE_NET, 0, supply);
+      return mna.factorize() && mna.solveInto(nodeV.data(), branchI.data());
+    });
+  } else {
+    GTEST_SKIP() << "This sparse system does not hold stamps as a start.";
+  }
+}
+
+/**
+ * @brief Four assemblies and factorizations to a pass, one solve after the
+ *        last: the factorizations of one Newton step.
+ *
+ * `once`: the growth of the kept pivot order is left for later at each
+ * factorization and measured once, for the factors the solve relies on.
+ * Otherwise every factorization measures it.
+ */
+template <typename System> void runGrowthCase(std::size_t nets, bool once, const char* label) {
+  if constexpr (!HAS_ASSEMBLY_ROUTES<System>) {
+    if (once) {
+      GTEST_SKIP() << "This sparse system measures pivot growth at every factorization.";
+    }
+  }
+  UB_PERF_GUARD(perf);
+  const auto STAMPS = buildLadder(nets);
+  const std::size_t CHAIN = nets - 1;
+  const auto SOURCE_NET = static_cast<std::uint32_t>(nets - 1);
+  System mna(nets);
+  std::vector<double> nodeV(nets, 0.0);
+  std::vector<double> branchI(1, 0.0);
+  measurePasses(perf, label, nodeV, [&](double scale, double supply) {
+    bool factorized = true;
+    for (const double ITERATE : PASS_SCALES) {
+      mna.clear();
+      for (std::size_t i = 0; i < STAMPS.size(); ++i) {
+        mna.addConductance(STAMPS[i].a, STAMPS[i].b,
+                           i < CHAIN ? STAMPS[i].g : STAMPS[i].g * scale * ITERATE);
+      }
+      mna.addVoltageSource(SOURCE_NET, 0, supply);
+      if constexpr (HAS_ASSEMBLY_ROUTES<System>) {
+        factorized =
+            (once ? mna.factorize(System::GrowthCheck::LATER) : mna.factorize()) && factorized;
+      } else {
+        factorized = mna.factorize() && factorized;
+      }
+    }
+    if constexpr (HAS_ASSEMBLY_ROUTES<System>) {
+      factorized = mna.confirmFactors() && factorized;
+    }
+    return factorized && mna.solveInto(nodeV.data(), branchI.data());
+  });
+}
+
+using SparseSystem = sim::electronics::algorithms::mna::MnaSystemSparse;
+
+} // namespace
+
+/** @brief Assembly by nets, 150 nets: the triplets are sorted into the matrix on every pass. */
+PERF_TEST(MnaSparseAssembly, Triplets_150net) {
+  std::printf("\n=== Sparse KLU assembly routes: stamp, factorize, solve ===\n");
+  runTripletsCase<SparseSystem>(150, "assembly_triplets_150");
+}
+
+/** @brief Assembly through declared entries, 150 nets: a stamp is an indexed add. */
+PERF_TEST(MnaSparseAssembly, DeclaredEntries_150net) {
+  runEntriesCase<SparseSystem>(150, "assembly_entries_150");
+}
+
+/** @brief Assembly from held stamps, 150 nets: the chain is copied in, not stamped. */
+PERF_TEST(MnaSparseAssembly, HeldStart_150net) {
+  runHeldCase<SparseSystem>(150, "assembly_held_150");
+}
+
+/** @brief Assembly by nets, 1024 nets. */
+PERF_TEST(MnaSparseAssembly, Triplets_1024net) {
+  runTripletsCase<SparseSystem>(1024, "assembly_triplets_1024");
+}
+
+/** @brief Assembly through declared entries, 1024 nets. */
+PERF_TEST(MnaSparseAssembly, DeclaredEntries_1024net) {
+  runEntriesCase<SparseSystem>(1024, "assembly_entries_1024");
+}
+
+/** @brief Assembly from held stamps, 1024 nets. */
+PERF_TEST(MnaSparseAssembly, HeldStart_1024net) {
+  runHeldCase<SparseSystem>(1024, "assembly_held_1024");
+}
+
+/** @brief Four factorizations to a pass, pivot growth measured at each, 150 nets. */
+PERF_TEST(MnaSparseGrowth, MeasuredAtEach_150net) {
+  std::printf("\n=== Sparse KLU pivot growth: four factorizations to a pass ===\n");
+  runGrowthCase<SparseSystem>(150, /*once=*/false, "growth_each_150");
+}
+
+/** @brief Four factorizations to a pass, pivot growth measured once, 150 nets. */
+PERF_TEST(MnaSparseGrowth, MeasuredOnce_150net) {
+  runGrowthCase<SparseSystem>(150, /*once=*/true, "growth_once_150");
+}
+
+/** @brief Four factorizations to a pass, pivot growth measured at each, 1024 nets. */
+PERF_TEST(MnaSparseGrowth, MeasuredAtEach_1024net) {
+  runGrowthCase<SparseSystem>(1024, /*once=*/false, "growth_each_1024");
+}
+
+/** @brief Four factorizations to a pass, pivot growth measured once, 1024 nets. */
+PERF_TEST(MnaSparseGrowth, MeasuredOnce_1024net) {
+  runGrowthCase<SparseSystem>(1024, /*once=*/true, "growth_once_1024");
 }
 
 /* ----------------------------- Dense LAPACK Solve ----------------------------- */
