@@ -4,9 +4,8 @@
  * @file MnaSystemSparse.hpp
  * @brief Sparse MNA solver using KLU (SuiteSparse).
  *
- * For circuit matrices with low fill ratio (< 5%), sparse LU gives 10-50x
- * speedup over dense LAPACK. The 150-net Apex4Grid has ~2% fill (450 non-zeros
- * in 22,500 entries).
+ * Sparse LU works on the stored matrix entries only, which suits circuit
+ * matrices: most of their entries are empty.
  *
  * KLU is the SPICE industry-standard sparse LU solver, optimized for circuit
  * matrices (near-diagonal, symmetric pattern, low fill-in).
@@ -68,8 +67,7 @@ struct CooEntry {
  * Maintains conductance matrix in COO (triplet) format during stamping,
  * converts to CSC (compressed sparse column) for factorization and solve.
  *
- * For circuits with predictable sparsity patterns (2-5% filled), this gives
- * 10-50x speedup over dense LAPACK by only processing non-zero entries.
+ * Factorization and solve work on the stored entries only.
  */
 class MnaSystemSparse {
 public:

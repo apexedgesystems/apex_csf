@@ -4,7 +4,7 @@
 **Platform:** Linux (CUDA optional)
 **C++ Standard:** C++23
 
-High-performance Modified Nodal Analysis solvers for circuit simulation. Provides DC transient, AC frequency domain, dense/sparse, and GPU-accelerated batch solving with 25-31x performance over baseline.
+Modified Nodal Analysis solvers for circuit simulation: DC and transient, AC frequency domain, dense and sparse systems, and CUDA batch solving.
 
 ---
 
@@ -72,10 +72,9 @@ make compose-testp  # Verify tests pass
 
 **Performance:**
 
-- Dense DC: 31x speedup over baseline (104.7ms -> 3.33ms)
-- Dense AC: 5-10x speedup from LAPACK zgesv vs naive complex Gaussian
-- Sparse DC: 25x speedup over baseline (138.2ms -> 5.57ms)
-- Cached LU: O(n^2) back-substitution vs O(n^3) full solve (massive win for sweeps)
+- Measured costs of the operations and of the sparse assembly routes are
+  in [section 6](#6-performance)
+- Cached LU: O(n^2) back-substitution vs O(n^3) full solve, for sweeps
 - RT-safe solves into a pre-allocated workspace, DC and AC, in a build with
   LAPACKE ([section 7](#7-rt-safety))
 
@@ -107,7 +106,7 @@ auto result = mna.solve();  // O(n^3) first solve, O(n^2) cached
 
 **Key features:**
 
-- Cached LU factorization (10x faster on repeated solves)
+- Cached LU factorization for repeated solves
 - Voltage source augmentation
 - Direct LAPACK integration
 
@@ -116,7 +115,7 @@ auto result = mna.solve();  // O(n^3) first solve, O(n^2) cached
 **RT-safe:** `updateRhs()` and `solveInto()` on factors in hand; `factorize()` allocates ([section 7](#7-rt-safety))
 **Best for:** Large circuits (200+ nets), sparse connectivity
 
-Sparse MNA solver using KLU (SuiteSparse). Direct CSC construction, counting sort assembly. Within 1.6x of dense performance at 150 nets, scales better for larger circuits.
+Sparse MNA solver using KLU (SuiteSparse). Direct CSC construction, counting sort assembly.
 
 ```cpp
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
@@ -352,7 +351,7 @@ for (std::size_t i = 0; i < points; ++i) {
   // Input voltage source (1V reference)
   mna.addVoltageSource(input, 0, Complex(1.0, 0.0));
 
-  auto result = mna.solve();  // LAPACK zgesv (5-10x faster than naive)
+  auto result = mna.solve();  // LAPACK zgesv
 
   // Extract Bode plot data
   Complex vOut = result.nodeVoltages[output];
@@ -416,7 +415,7 @@ for (std::size_t i = 0; i < points; ++i) {
 
 **Option C: Cached LU for resistive-dominant circuits**
 
-When circuit has mostly resistors (topology unchanged across frequency), cache the LU factorization for massive speedup:
+When circuit has mostly resistors (topology unchanged across frequency), cache the LU factorization:
 
 ```cpp
 // Setup (NOT RT-safe)

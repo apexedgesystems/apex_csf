@@ -110,7 +110,7 @@ using StatefulStampCallbackSparse =
  *
  * Performance optimizations:
  * - Cached LU factorization for constant-topology circuits
- * - Sparse LU solver (Eigen::SparseLU or KLU) for low-fill matrices
+ * - Sparse LU solver (KLU) for low-fill matrices
  * - CUDA acceleration via MnaSystemCuda
  */
 class TransientSolver {
@@ -382,8 +382,8 @@ public:
    * @brief Enable or disable cached LU optimization.
    * @param enable True to enable (default), false to use full solve each step.
    *
-   * Cached LU provides ~6-8x speedup when circuit topology is constant.
-   * Disable if topology changes dynamically during simulation.
+   * Cached LU applies while the circuit's topology is constant. Disable
+   * it if topology changes dynamically during simulation.
    * @note RT-safe: sets boolean flag.
    */
   void setCachedLU(bool enable) noexcept { useCachedLU_ = enable; }
@@ -423,12 +423,11 @@ public:
   }
 
   /**
-   * @brief Enable sparse LU solver via Eigen::SparseLU.
+   * @brief Enable the sparse KLU solve path.
    * @param enable True to enable sparse solve path.
    *
-   * For circuits with low fill ratio (< 5%), sparse LU provides 10-50x
-   * speedup over dense LAPACK by only processing non-zero matrix entries.
-   * The 150-net Apex4Grid has ~2% fill (450 non-zeros in 22,500 entries).
+   * The sparse path factorizes and solves on the stored matrix entries
+   * only, which suits circuits whose matrices are mostly empty.
    * @note RT-safe: sets boolean flag (allocation deferred to first solve).
    */
   void setSparse(bool enable) noexcept { useSparse_ = enable; }
