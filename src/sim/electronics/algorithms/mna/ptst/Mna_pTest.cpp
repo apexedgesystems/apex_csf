@@ -673,6 +673,10 @@ PERF_TEST(MnaSparse, StampThroughput) {
  *
  * Reports per-circuit cost both serial and parallel for the same K,
  * giving the practical batched-MC throughput on the host machine.
+ *
+ * One measured body is one batch of K circuits, whatever `--cycles` says.
+ * The harness divides a body's time by the cycle count, which the printed
+ * figures undo; the CSV row is a batch's time only at `--cycles 1`.
  */
 static void runParallelKluCase(std::size_t numCircuits, unsigned numThreads, const char* label) {
   UB_PERF_GUARD(perf);
@@ -734,13 +738,10 @@ static void runParallelKluCase(std::size_t numCircuits, unsigned numThreads, con
   perf.warmup(runFn);
   auto result = perf.measured(runFn, "parallel_klu");
 
-  const double TOTAL_US = result.stats.median;
+  const double TOTAL_US = result.stats.median * static_cast<double>(perf.cycles());
   const double PER_CIRCUIT_US = TOTAL_US / static_cast<double>(numCircuits);
-  std::printf("  total wall: %.1f us  (%.1f us / circuit)\n", TOTAL_US, PER_CIRCUIT_US);
-  if (numThreads > 1) {
-    std::printf("  CV: %.1f%%  (lower is better; see RESULTS_REPORT for serial baseline)\n",
-                result.stats.cv * 100.0);
-  }
+  std::printf("  total wall: %.1f us  (%.1f us / circuit); CV %.1f%%\n", TOTAL_US, PER_CIRCUIT_US,
+              result.stats.cv * 100.0);
 }
 
 PERF_TEST(MnaParallelKlu, K8_T1) { runParallelKluCase(8, 1, "K8_T1"); }
