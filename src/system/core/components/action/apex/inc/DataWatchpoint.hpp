@@ -400,7 +400,8 @@ namespace detail {
  */
 inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, std::size_t dataLen,
                                  double dtSeconds = 0.01) noexcept {
-  if (data == nullptr || dataLen == 0) {
+  // The typed read takes the type's width: a shorter datum gives no value.
+  if (data == nullptr || dataLen == 0 || dataLen < dataTypeSize(wp.dataType)) {
     return 0.0;
   }
 
@@ -608,7 +609,11 @@ template <typename T>
     return std::memcmp(data, wp.lastValue.data(), CMP_LEN) != 0;
   }
 
-  // Typed comparison (GT, LT, GE, LE, EQ, NE)
+  // Typed comparison (GT, LT, GE, LE, EQ, NE). It reads the type's width:
+  // a shorter datum is not compared.
+  if (dataLen < dataTypeSize(wp.dataType)) {
+    return false;
+  }
   switch (wp.dataType) {
   case WatchDataType::UINT8:
     return detail::compareTyped<std::uint8_t>(data, wp.threshold.data(), PRED);

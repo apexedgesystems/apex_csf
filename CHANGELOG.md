@@ -384,6 +384,10 @@ any such change is called out explicitly in its entry.
 - `InertiaTensor::solve()` returns NaN in every component for a tensor its
   inverse refuses as singular; it returned uninitialized values.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A watchpoint or step wait condition whose data type is wider than its
+  target reads nothing past it: its comparison is false and its watch
+  function takes no value. It read up to seven bytes past the target.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Security
 

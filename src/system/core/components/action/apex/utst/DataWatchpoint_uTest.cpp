@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstring>
 
 using system_core::data::applyWatchFunction;
@@ -1122,6 +1123,37 @@ TEST(DataWatchpoint, DebounceFiresOnceAfterHeld) {
   EXPECT_FALSE(evaluateEdge(wp, &high, 1));
   EXPECT_TRUE(evaluateEdge(wp, &high, 1));
   EXPECT_EQ(wp.fireCount, 2U);
+}
+
+/** @test A typed comparison reads no further than the datum: a shorter datum is not compared. */
+TEST(DataWatchpoint, TypedComparisonStopsAtTheDatumsLength) {
+  DataWatchpoint wp{};
+  wp.predicate = WatchPredicate::GT;
+  wp.dataType = WatchDataType::UINT64;
+  wp.armed = true;
+
+  const std::uint64_t THRESHOLD = 0xFF;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  // One byte of datum; the seven after it would carry the value past the threshold if read.
+  const std::array<std::uint8_t, 8> BYTES{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  EXPECT_FALSE(evaluatePredicate(wp, BYTES.data(), 1));
+  EXPECT_FALSE(evaluateEdge(wp, BYTES.data(), 1));
+  EXPECT_TRUE(evaluatePredicate(wp, BYTES.data(), 8));
+}
+
+/** @test A watch function reads no further than the datum either. */
+TEST(DataWatchpoint, WatchFunctionStopsAtTheDatumsLength) {
+  DataWatchpoint wp{};
+  wp.predicate = WatchPredicate::GT;
+  wp.dataType = WatchDataType::UINT64;
+  wp.function = WatchFunction::DELTA;
+  wp.armed = true;
+
+  const std::array<std::uint8_t, 8> BYTES{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  EXPECT_EQ(applyWatchFunction(wp, BYTES.data(), 1), 0.0);
+  EXPECT_EQ(wp.previousValue, 0.0);
+  EXPECT_GT(applyWatchFunction(wp, BYTES.data(), 8), 0.0);
 }
 
 /** @test A flicker shorter than the debounce never dispatches: each false restarts the run. */
