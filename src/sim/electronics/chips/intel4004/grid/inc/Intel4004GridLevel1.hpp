@@ -1177,8 +1177,6 @@ struct Intel4004GridLevel1 : Intel4004Grid {
         bool newCy = CY_VAL;
         bool writeAcc = false;
         bool writeCy = false;
-        bool writeReg = false;
-        std::uint8_t newReg = 0;
 
         if (OPR == 0x8) { // ADD r: ACC = ACC + R[r] + CY
           algorithms::mna::NetID rNets[4];
@@ -1208,9 +1206,8 @@ struct Intel4004GridLevel1 : Intel4004Grid {
           regNets(OPA, rNets);
           const std::uint8_t REG_VAL = readNibbleAt(rNets);
           newAcc = REG_VAL;
-          newReg = ACC_VAL;
-          writeAcc = writeReg = true;
-          writeNibbleAt(rNets, newReg);
+          writeAcc = true;
+          writeNibbleAt(rNets, ACC_VAL);
         } else if (OPR == 0xF) {
           switch (OPA) {
           case 0x0: // CLB
