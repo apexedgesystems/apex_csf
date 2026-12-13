@@ -29,6 +29,7 @@
 #include "src/utilities/helpers/inc/Fd.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -126,10 +127,14 @@ public:
   ssize_t write(int clientfd, apex::compat::bytes_span bytes,
                 std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 
+  /// How many clients writeAll() lists on its own stack. Above this a call allocates the list.
+  static constexpr std::size_t WRITE_ALL_STACK_CLIENTS = 64;
+
   /**
-   * @brief Enqueue a buffer to all connected clients (nonblocking).
+   * @brief Send a buffer to every connected client (nonblocking).
    * Each connection will flush on its next EPOLLOUT opportunity.
-   * @note NOT RT-safe: Iterates client set under lock.
+   * @note NOT RT-safe: takes the client mutex to list the clients, then sends without it.
+   *       No allocation for up to WRITE_ALL_STACK_CLIENTS clients; one per call above that.
    */
   void writeAll(apex::compat::bytes_span bytes);
 

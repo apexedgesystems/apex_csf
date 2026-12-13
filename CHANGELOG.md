@@ -378,6 +378,9 @@ any such change is called out explicitly in its entry.
   `Semaphore::acquire()` make no system call before they sleep; through
   `std::atomic::wait` each made 16 `sched_yield` calls on aarch64, and 4 on x86.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `TcpSocketServer::writeAll()` no longer copies its client set to the heap
+  on every call; it allocates only above 64 clients.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Security
 

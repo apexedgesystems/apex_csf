@@ -107,7 +107,7 @@ Latency is stable for typical RT control message sizes (64-1024 bytes).
 ### Zero-Allocation I/O
 
 - All read/write paths use caller-provided buffers
-- No internal heap allocation after `init()`
+- `read()` and `write()` allocate nothing, and `writeAll()` nothing up to 64 clients; accepting a connection adds to the client set, which allocates
 - Callbacks use `Delegate` (no `std::function` heap allocation)
 
 ### Epoll-Driven Event Loop
@@ -154,7 +154,7 @@ ssize_t read(int clientfd, apex::compat::bytes_span bytes,
              std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 ssize_t write(int clientfd, apex::compat::bytes_span bytes,
               std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
-void writeAll(apex::compat::bytes_span bytes);  // NOT RT-safe: iterates client set under lock
+void writeAll(apex::compat::bytes_span bytes);  // NOT RT-safe: lists the clients under a lock; no allocation up to 64 clients
 void closeConnection(int clientfd);              // NOT RT-safe: modifies client set under lock
 
 // Event loop

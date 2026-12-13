@@ -7,6 +7,7 @@
 
 #include "src/utilities/helpers/inc/Net.hpp" // FD + socket option helpers
 
+#include <algorithm>
 #include <array>
 #include <arpa/inet.h>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace std::chrono;
 
@@ -214,14 +216,26 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
 }
 
 void TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
-  std::unordered_set<int> copy;
+  // The clients are listed under the mutex and sent to without it. The list
+  // is on the stack, so the call allocates nothing; a set too large for it
+  // is listed in a vector for that call.
+  std::array<int, WRITE_ALL_STACK_CLIENTS> onStack;
+  std::vector<int> spilled;
+  const int* fds = onStack.data();
+  std::size_t count = 0;
   {
     std::lock_guard<std::mutex> lock(clientsMutex_);
-    copy = clientsSockfds_;
+    count = clientsSockfds_.size();
+    if (count > onStack.size()) {
+      spilled.assign(clientsSockfds_.begin(), clientsSockfds_.end());
+      fds = spilled.data();
+    } else {
+      std::copy(clientsSockfds_.begin(), clientsSockfds_.end(), onStack.begin());
+    }
   }
-  for (int fd : copy) {
+  for (std::size_t i = 0; i < count; ++i) {
     std::optional<std::reference_wrapper<std::string>> errOpt = std::nullopt;
-    (void)write(fd, bytes, errOpt); // nonblocking; may request EPOLLOUT
+    (void)write(fds[i], bytes, errOpt); // nonblocking; may request EPOLLOUT
   }
 }
 
