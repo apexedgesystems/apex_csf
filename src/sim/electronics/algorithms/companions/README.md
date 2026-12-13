@@ -234,10 +234,12 @@ void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSi
 are RT-safe once the set is populated.
 
 `stampAllDeclared` stamps a sparse system as `stampAll` does, through matrix
-entries the set declares in that system: on its first call for a system, and
-again when elements have been added since. That call allocates; the ones
-after it do not. The system then adds each conductance in place instead of
-sorting the set's triplets into its matrix at every assembly.
+entries the set declares in that system: on its first call for a system,
+again when elements have been added since, and for an element whose nets
+have been changed since. A call that declares allocates; the others do not.
+The system then adds each conductance in place instead of sorting the set's
+triplets into its matrix at every assembly. An element that is moved leaves
+the entries of its old nets in the system's pattern, without a value.
 
 `conductanceFactor` is the factor the method puts on C/dt for a step taken
 now: 1, 2, and for GEAR2 3/2 unless the step before had another length.
@@ -365,13 +367,16 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `InductorCompanion::geq`, `ieq`, `update`
 - `CompanionSet::stampAll`, `stampConductanceAll`, `stampCurrentAll`,
   `updateAll`, `reset`, `initializeFromDC`
-- `CompanionSet::stampAllDeclared` after its first call for a system
+- `CompanionSet::stampAllDeclared` on a call that declares nothing: after
+  its first for a system, with no element added and none moved to other
+  nets since
 
 ### NOT RT-Safe Functions
 
 - `CompanionSet::addCapacitor`, `addInductor` (grow internal vectors)
-- `CompanionSet::stampAllDeclared` on its first call for a system, and on
-  the first after elements were added (declares entries)
+- `CompanionSet::stampAllDeclared` on its first call for a system, on the
+  first after elements were added and on the first after an element's nets
+  were changed (declares entries)
 - `cuda::evaluateCapacitorsCuda`, `evaluateInductorsCuda` (device alloc + copy)
 
 ### Recommended Configuration

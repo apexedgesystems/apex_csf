@@ -571,6 +571,83 @@ TEST(CompanionSetTest, DeclaredEntriesFollowAddedCompanions) {
 }
 
 /**
+ * @test A companion moved to another net after its entries were declared is
+ *       stamped at the net it is on.
+ *
+ * Nets 1 and 2 each have 1 S to ground and 1 A driven into them. A
+ * capacitor of 1 F over a backward Euler step of 1 s is 1 S more, with no
+ * source from rest. On net 1 it leaves 1 / 2 V there and 1 V on net 2;
+ * moved to net 2, 1 V on net 1 and 1 / 2 V on net 2.
+ */
+TEST(CompanionSetTest, DeclaredEntriesFollowACompanionMovedToAnotherNet) {
+  CompanionSet set;
+  set.addCapacitor(1, 0, 1.0);
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(3);
+  const auto SOLVE_DECLARED = [&] {
+    mna.clear();
+    for (const std::uint32_t NET : {1U, 2U}) {
+      mna.addConductance(NET, 0, 1.0);
+      mna.addCurrent(NET, 0, 1.0);
+    }
+    set.stampAllDeclared(mna, 1.0);
+    EXPECT_TRUE(mna.factorize());
+    return mna.solve().nodeVoltages;
+  };
+  const auto BEFORE = SOLVE_DECLARED();
+  EXPECT_NEAR(BEFORE[1], 0.5, 1e-12);
+  EXPECT_NEAR(BEFORE[2], 1.0, 1e-12);
+
+  set.capacitor(0).posNet = 2;
+  const auto MOVED = SOLVE_DECLARED();
+  EXPECT_NEAR(MOVED[1], 1.0, 1e-12);
+  EXPECT_NEAR(MOVED[2], 0.5, 1e-12);
+}
+
+/**
+ * @test Each end of a capacitor and of an inductor is followed by itself:
+ *       with one end of each of four companions moved, declared entries
+ *       stamp what direct stamps do.
+ */
+TEST(CompanionSetTest, DeclaredEntriesFollowEitherEndOfEitherKind) {
+  CompanionSet set;
+  set.addCapacitor(2, 0, 1e-9);
+  set.addCapacitor(2, 3, 2e-9);
+  set.addInductor(3, 0, 1e-3);
+  set.addInductor(2, 3, 2e-3);
+  set.capacitor(0).prevVoltage = 2.0;
+  set.capacitor(1).prevVoltage = -1.0;
+  set.inductor(0).prevCurrent = 1e-3;
+  set.inductor(1).prevCurrent = -2e-3;
+  const double DT = 1e-6;
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  const auto SOLVE_DECLARED = [&] {
+    mna.clear();
+    mna.addVoltageSource(1, 0, 10.0);
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(2, 3, 1e-3);
+    set.stampAllDeclared(mna, DT);
+    EXPECT_TRUE(mna.factorize());
+    return mna.solve().nodeVoltages;
+  };
+  const auto BEFORE = SOLVE_DECLARED();
+
+  set.capacitor(0).posNet = 3;
+  set.capacitor(1).negNet = 0;
+  set.inductor(0).posNet = 2;
+  set.inductor(1).negNet = 0;
+  const auto DECLARED = SOLVE_DECLARED();
+  const auto DIRECT = solveDivider(
+      [&](sim::electronics::algorithms::mna::MnaSystemSparse& other) { set.stampAll(other, DT); });
+  ASSERT_EQ(DIRECT.size(), DECLARED.size());
+  for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+    EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
+  }
+  // The moves matter: the nets are elsewhere than before them.
+  EXPECT_GT(std::abs(DECLARED[2] - BEFORE[2]), 1e-3);
+  EXPECT_GT(std::abs(DECLARED[3] - BEFORE[3]), 1e-3);
+}
+
+/**
  * @test A set that declared its entries in one system declares them anew in
  *       another, where the same positions have other handles.
  *

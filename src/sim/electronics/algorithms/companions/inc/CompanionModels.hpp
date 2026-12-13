@@ -526,10 +526,14 @@ public:
    * The same stamp as stampAll(): each companion's conductance goes into
    * matrix entries declared once for this system, instead of the list of
    * triplets the system sorts into its matrix on every assembly. The
-   * entries are declared on the first call for a system and again when
-   * companions have been added since.
+   * entries are declared on the first call for a system, again when
+   * companions have been added since, and for a companion whose nets have
+   * been changed since. A companion that is moved leaves the entries of its
+   * old nets in the system's pattern, without a value.
    *
-   * @note RT-safe after the first call for a system, which allocates.
+   * @note RT-safe on a call that declares nothing: after the first for a
+   *       system, with no companion added and none moved to other nets
+   *       since. Declaring allocates.
    */
   void stampAllDeclared(MnaSystemSparse& mna, double dt,
                         IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) {
@@ -538,10 +542,12 @@ public:
       declared_.clear();
       declared_.reserve(COUNT);
       for (const auto& cap : capacitors_) {
-        declared_.push_back(mna.declareConductance(cap.posNet, cap.negNet));
+        declared_.push_back(
+            {cap.posNet, cap.negNet, mna.declareConductance(cap.posNet, cap.negNet)});
       }
       for (const auto& ind : inductors_) {
-        declared_.push_back(mna.declareConductance(ind.posNet, ind.negNet));
+        declared_.push_back(
+            {ind.posNet, ind.negNet, mna.declareConductance(ind.posNet, ind.negNet)});
       }
       declaredFor_ = mna.serial();
     }
@@ -549,12 +555,14 @@ public:
     std::size_t index = 0;
     for (const auto& cap : capacitors_) {
       const CompanionTerms TERMS = cap.terms(dt, method, gear.of(cap.prevStep));
-      mna.addConductance(declared_[index++], TERMS.geq);
+      mna.addConductance(entriesBetween(mna, declared_[index++], cap.posNet, cap.negNet),
+                         TERMS.geq);
       mna.addCurrent(cap.posNet, cap.negNet, TERMS.ieq);
     }
     for (const auto& ind : inductors_) {
       const CompanionTerms TERMS = ind.terms(dt, method, gear.of(ind.prevStep));
-      mna.addConductance(declared_[index++], TERMS.geq);
+      mna.addConductance(entriesBetween(mna, declared_[index++], ind.posNet, ind.negNet),
+                         TERMS.geq);
       mna.addCurrent(ind.negNet, ind.posNet, TERMS.ieq);
     }
   }
@@ -739,6 +747,23 @@ private:
     Gear2Weights weights_{1.0, 1.0, 0.0};
   };
 
+  /// What stampAllDeclared() declared for one companion: its entries and the nets they are between.
+  struct DeclaredStamp {
+    NetID posNet;
+    NetID negNet;
+    MnaSystemSparse::ConductanceEntries entries;
+  };
+
+  /** @brief A companion's declared entries, declared again when it is no longer between the nets
+   * they are for. */
+  static const MnaSystemSparse::ConductanceEntries&
+  entriesBetween(MnaSystemSparse& mna, DeclaredStamp& declared, NetID posNet, NetID negNet) {
+    if (declared.posNet != posNet || declared.negNet != negNet) {
+      declared = {posNet, negNet, mna.declareConductance(posNet, negNet)};
+    }
+    return declared.entries;
+  }
+
   /** @brief Stamp every element's conductance and source into a dense or a sparse system. */
   template <typename Mna> void stampAllInto(Mna& mna, double dt, IntegrationMethod method) const {
     GearWeightsOfPass gear(dt);
@@ -760,7 +785,7 @@ private:
   /// Entries of stampAllDeclared(), one set per companion in stamping
   /// order, and the serial of the system they were declared in: 0 for none.
   /// An address would not do, since a later system can be built at it.
-  std::vector<MnaSystemSparse::ConductanceEntries> declared_;
+  std::vector<DeclaredStamp> declared_;
   std::uint64_t declaredFor_ = 0;
 };
 
