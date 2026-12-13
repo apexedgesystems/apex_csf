@@ -795,3 +795,34 @@ TEST(TransientSteppingTest, ReactiveElementsAreStampedOnceForANewtonStep) {
   ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
   EXPECT_NEAR(state.nodeVoltages[2], 3.125, 1e-9);
 }
+
+/**
+ * @test The pre-batch callback runs before the reactive elements are
+ *       stamped: what it changes in them is in the equations of the step
+ *       it precedes.
+ *
+ * The circuit of ReactiveElementsAreStampedOnceForANewtonStep. The callback
+ * makes the capacitor 3 nF before the first step, which ends where 3 nF
+ * takes it from 0 V, 5 G / (G + C / dt) = 1.25 V, and not at the 2.5 V of
+ * 1 nF.
+ */
+TEST(TransientSteppingTest, PreBatchCallbackChangesAreInTheStepItPrecedes) {
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  const std::size_t CAPACITOR = solver.companions().addCapacitor(2, 0, 1.0e-9);
+  solver.setNrPreBatchCallback(
+      [&](double /*dt*/) { solver.companions().capacitor(CAPACITOR).capacitance = 3.0e-9; });
+  solver.setStatefulStampCallbackSparse(
+      [](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        mna.addVoltageSource(1, 0, 5.0);
+        mna.addConductance(1, 2, 1.0e-3);
+      });
+  solver.prevVoltages().assign(3, 0.0);
+  TransientState state;
+  state.resize(3, 1);
+  state.nodeVoltages.assign(3, 0.0);
+
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.nodeVoltages[2], 1.25, 1e-9);
+}

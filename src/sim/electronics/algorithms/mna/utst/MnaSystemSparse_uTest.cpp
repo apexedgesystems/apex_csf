@@ -1106,6 +1106,107 @@ TEST(MnaSystemSparseTest, TripletsMatchSeesDeclaredEntryValues) {
 }
 
 /**
+ * @test A conductance declared from a net to itself is that net's diagonal
+ *       entry, as the same conductance stamped by its nets is.
+ */
+TEST(MnaSystemSparseTest, ConductanceDeclaredFromANetToItselfIsItsDiagonal) {
+  const auto TAP = [](bool declared) {
+    MnaSystemSparse mna(3);
+    mna.addVoltageSource(1, 0, 10.0);
+    mna.addConductance(1, 2, 1e-3);
+    if (declared) {
+      mna.addConductance(mna.declareConductance(2, 2), 1e-3);
+    } else {
+      mna.addConductance(2, 2, 1e-3);
+    }
+    EXPECT_TRUE(mna.factorize());
+    return mna.solve().nodeVoltages[2];
+  };
+  // The diagonal entry alone loads the tap as 1 kohm to ground would.
+  EXPECT_NEAR(TAP(false), 5.0, TOL);
+  EXPECT_NEAR(TAP(true), 5.0, TOL);
+}
+
+/**
+ * @test The matrix-vector product takes declared entries with the stamps:
+ *       a divider whose lower resistor is declared multiplies as one
+ *       stamped by its nets does.
+ */
+TEST(MnaSystemSparseTest, MatvecIncludesDeclaredEntries) {
+  const auto PRODUCT = [](bool declared) {
+    MnaSystemSparse mna(3);
+    mna.addConductance(1, 2, 1e-3);
+    if (declared) {
+      mna.addConductance(mna.declareConductance(2, 0), 3e-3);
+    } else {
+      mna.addConductance(2, 0, 3e-3);
+    }
+    mna.addVoltageSource(1, 0, 10.0);
+    const std::vector<double> X = {0.0, 10.0, 2.5, -7.5e-3};
+    std::vector<double> ax(4, 0.0);
+    mna.computeMatvec(X.data(), ax.data(), ax.size());
+    return ax;
+  };
+  const auto BY_NETS = PRODUCT(false);
+  const auto DECLARED = PRODUCT(true);
+  ASSERT_EQ(BY_NETS.size(), DECLARED.size());
+  for (std::size_t i = 0; i < BY_NETS.size(); ++i) {
+    EXPECT_DOUBLE_EQ(DECLARED[i], BY_NETS[i]) << "row " << i;
+  }
+  // Net 2's row: -1 mS * 10 V + (1 mS + 3 mS) * 2.5 V.
+  EXPECT_NEAR(DECLARED[2], 0.0, 1e-15);
+  EXPECT_NEAR(BY_NETS[2], 0.0, 1e-15);
+}
+
+/**
+ * @test After a factorization that kept its pivot order, stamps equal to
+ *       those of the full factorization before it do not match: the factors
+ *       in hand are of the values between.
+ */
+TEST(MnaSystemSparseTest, KeptOrderFactorsDoNotMatchEarlierEntryValues) {
+  MnaSystemSparse mna(3);
+  const auto LOWER = mna.declareConductance(2, 0);
+  const auto STAMP = [&](double g) {
+    mna.clearStamps();
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(LOWER, g);
+    mna.addVoltageSource(1, 0, 10.0);
+  };
+  STAMP(1e-3);
+  ASSERT_TRUE(mna.factorize());
+  STAMP(3e-3);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 2.5, TOL);
+
+  STAMP(1e-3);
+  EXPECT_FALSE(mna.tripletsMatch());
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 5.0, TOL);
+}
+
+/**
+ * @test An entry declared after stamps were held starts each pass from
+ *       zero: what one pass stamped through it is not in the next.
+ */
+TEST(MnaSystemSparseTest, EntryDeclaredSinceTheHoldStartsFromZero) {
+  MnaSystemSparse mna(3);
+  mna.addConductance(1, 2, 1e-3);
+  mna.addVoltageSource(1, 0, 10.0);
+  mna.holdStampsAsStart();
+  const auto LOWER = mna.declareConductance(2, 0);
+
+  mna.clearToStart();
+  mna.addConductance(LOWER, 1e-3);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 5.0, TOL);
+
+  mna.clearToStart();
+  mna.addConductance(LOWER, 3e-3);
+  ASSERT_TRUE(mna.factorize());
+  EXPECT_NEAR(mna.solve().nodeVoltages[2], 2.5, TOL);
+}
+
+/**
  * @test Every system has a serial of its own, one built where another was
  *       destroyed included, and none has 0.
  */
@@ -1185,18 +1286,39 @@ TEST(MnaSystemSparseTest, RowScalingKeepsASmallRowBesideALargeOne) {
   EXPECT_NEAR(UNSCALED[2], 1.0, 1e-12);
 }
 
-/** @test Changing the scaling after a factorization takes effect on the next one. */
+/**
+ * @test Changing the scaling after a factorization takes effect on the next
+ *       one, which pivots under the new setting.
+ *
+ * The matrix of RowScalingKeepsASmallRowBesideALargeOne, factorized scaled
+ * and then unscaled in one system. The second factorization gives the
+ * unscaled answer [0, 1], as a system that never scaled does; the pivot
+ * order chosen under scaling would have given [1, 1] again. The unscaled
+ * result is asserted because it tells the two apart.
+ */
 TEST(MnaSystemSparseTest, RowScalingChangedBetweenFactorizations) {
   MnaSystemSparse mna(3);
-  stampDivider(mna, 1000.0, 1000.0);
+  const auto STAMP = [&mna] {
+    mna.clearStamps();
+    mna.addMatrixEntry(1, 1, 1.0);
+    mna.addMatrixEntry(1, 2, 1e20);
+    mna.addMatrixEntry(2, 1, 1.0);
+    mna.addMatrixEntry(2, 2, 1.0);
+    mna.addCurrent(1, 0, 1e20 + 1.0);
+    mna.addCurrent(2, 0, 2.0);
+  };
+  STAMP();
   ASSERT_TRUE(mna.factorize());
-  EXPECT_NEAR(mna.solve().nodeVoltages[2], 5.0, TOL);
+  const auto SCALED = mna.solve().nodeVoltages;
+  EXPECT_NEAR(SCALED[1], 1.0, 1e-12);
+  EXPECT_NEAR(SCALED[2], 1.0, 1e-12);
 
   mna.setRowScaling(MnaSystemSparse::RowScaling::NONE);
-  mna.clearStamps();
-  stampDivider(mna, 1000.0, 3000.0);
+  STAMP();
   ASSERT_TRUE(mna.factorize());
-  EXPECT_NEAR(mna.solve().nodeVoltages[2], 7.5, TOL);
+  const auto UNSCALED = mna.solve().nodeVoltages;
+  EXPECT_NEAR(UNSCALED[1], 0.0, 1e-12);
+  EXPECT_NEAR(UNSCALED[2], 1.0, 1e-12);
 }
 
 /**
@@ -1219,4 +1341,31 @@ TEST(MnaSystemSparseTest, FactorStatisticsDescribeTheFactoredMatrix) {
   EXPECT_GE(STATS.factorEntries, STATS.dimension);
   EXPECT_GE(STATS.blocks, 1U);
   EXPECT_LE(STATS.largestBlock, STATS.dimension);
+}
+
+/**
+ * @test The factor entries count what lies between the diagonal blocks.
+ *
+ * Two nets with a unit diagonal each are three blocks of one row with
+ * ground's. An entry from net 2 into net 1's row joins no block: it is one
+ * more factor entry and nothing else changes.
+ */
+TEST(MnaSystemSparseTest, FactorStatisticsCountEntriesBetweenBlocks) {
+  const auto STATISTICS = [](bool coupled) {
+    MnaSystemSparse mna(3);
+    mna.addMatrixEntry(1, 1, 1.0);
+    mna.addMatrixEntry(2, 2, 1.0);
+    if (coupled) {
+      mna.addMatrixEntry(1, 2, 1.0);
+    }
+    EXPECT_TRUE(mna.factorize());
+    return mna.factorStatistics();
+  };
+  const auto APART = STATISTICS(false);
+  const auto COUPLED = STATISTICS(true);
+  EXPECT_EQ(APART.blocks, 3U);
+  EXPECT_EQ(COUPLED.blocks, 3U);
+  EXPECT_EQ(COUPLED.largestBlock, 1U);
+  EXPECT_EQ(COUPLED.matrixEntries, APART.matrixEntries + 1);
+  EXPECT_EQ(COUPLED.factorEntries, APART.factorEntries + 1);
 }

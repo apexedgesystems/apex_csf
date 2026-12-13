@@ -473,16 +473,19 @@ template <typename Stamp> std::vector<double> solveDivider(Stamp stamp) {
 /**
  * @test Stamping through declared entries solves to the same voltages as stamping directly.
  *
- * A capacitor to ground, one between two nets, and an inductor to ground,
- * each with a history, at one step length.
+ * A capacitor to ground and one between two nets, an inductor to ground
+ * and one between two nets, each with a history, at one step length.
  */
 TEST(CompanionSetTest, DeclaredEntriesStampLikeDirectStamps) {
   CompanionSet set;
   set.addCapacitor(2, 0, 1e-9);
   set.addCapacitor(2, 3, 2e-9);
   set.addInductor(3, 0, 1e-3);
+  set.addInductor(2, 3, 2e-3);
   set.capacitor(0).prevVoltage = 2.0;
   set.capacitor(1).prevVoltage = -1.0;
+  set.inductor(0).prevCurrent = 1e-3;
+  set.inductor(1).prevCurrent = -2e-3;
   const double DT = 1e-6;
 
   const auto DIRECT = solveDivider(
@@ -515,6 +518,7 @@ TEST(CompanionSetTest, DeclaredEntriesStampLikeDirectStampsByEveryMethod) {
     set.addCapacitor(2, 0, 1e-9);
     set.addCapacitor(2, 3, 2e-9);
     set.addInductor(3, 0, 1e-3);
+    set.addInductor(2, 3, 2e-3);
     set.updateAll({0.0, 5.0, 2.0, -1.0}, 1e-6, METHOD);
     set.updateAll({0.0, 5.0, 2.5, -0.5}, 1e-6, METHOD);
     const double DT = 2.5e-7;
@@ -534,26 +538,36 @@ TEST(CompanionSetTest, DeclaredEntriesStampLikeDirectStampsByEveryMethod) {
   }
 }
 
-/** @test A companion added after the entries were declared is stamped from the next call on,
- * and a second system gets its own entries. */
-TEST(CompanionSetTest, DeclaredEntriesFollowAddedCompanionsAndNewSystems) {
+/**
+ * @test A companion added after the entries were declared is stamped from
+ *       the next call on, in the system the set already stamped.
+ */
+TEST(CompanionSetTest, DeclaredEntriesFollowAddedCompanions) {
   CompanionSet set;
   set.addCapacitor(2, 0, 1e-9);
   const double DT = 1e-6;
-  (void)solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  const auto SOLVE_DECLARED = [&] {
+    mna.clear();
+    mna.addVoltageSource(1, 0, 10.0);
+    mna.addConductance(1, 2, 1e-3);
+    mna.addConductance(2, 3, 1e-3);
     set.stampAllDeclared(mna, DT);
-  });
+    EXPECT_TRUE(mna.factorize());
+    return mna.solve().nodeVoltages;
+  };
+  (void)SOLVE_DECLARED();
 
   set.addCapacitor(3, 0, 5e-9);
   set.capacitor(1).prevVoltage = 4.0;
+  const auto DECLARED = SOLVE_DECLARED();
   const auto DIRECT = solveDivider(
-      [&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) { set.stampAll(mna, DT); });
-  const auto DECLARED = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
-    set.stampAllDeclared(mna, DT);
-  });
+      [&](sim::electronics::algorithms::mna::MnaSystemSparse& other) { set.stampAll(other, DT); });
+  ASSERT_EQ(DIRECT.size(), DECLARED.size());
   for (std::size_t n = 0; n < DIRECT.size(); ++n) {
     EXPECT_NEAR(DECLARED[n], DIRECT[n], 1e-12) << "net " << n;
   }
+  EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
 }
 
 /**

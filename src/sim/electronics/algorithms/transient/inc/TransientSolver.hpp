@@ -512,6 +512,8 @@ public:
   void setNrLimitCallback(NrLimitCallback cb) { nrLimitCallback_ = std::move(cb); }
 
   /// Set pre-batch callback (called once before each NR iteration batch).
+  /// It runs before the reactive elements are stamped for the step: what it
+  /// changes in them is in that step's equations.
   /// @note NOT RT-safe: moves std::function (may allocate).
   void setNrPreBatchCallback(std::function<void(double)> cb) {
     nrPreBatchCallback_ = std::move(cb);
