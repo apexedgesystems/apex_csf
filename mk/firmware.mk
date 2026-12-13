@@ -14,7 +14,7 @@
 #   ESP32:   ESP32_PORT     (serial port, e.g. "/dev/esp32_0")
 #
 # Run through Docker compose:
-#   make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor
+#   make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor_demo
 #   make compose-arduino-flash ARDUINO_FIRMWARE=arduino_encryptor ARDUINO_PORT=/dev/ttyACM1
 #   make compose-pico-flash PICO_FIRMWARE=pico_encryptor
 #   make compose-esp32-flash ESP32_FIRMWARE=esp32_encryptor ESP32_PORT=/dev/esp32_0
