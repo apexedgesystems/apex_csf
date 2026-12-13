@@ -14,48 +14,54 @@ include = [
 exclude = ["**/.auto/**", "**/compile_commands.json"]
 
 [tiers]
+commit  = "at each commit, on the staged files"
 format  = "formatters and linters that read files: what `make format-check` runs"
 gate    = "every pull request"
 nightly = "07:00 UTC on main"
 manual  = "run by hand"
 
+# The git hooks `toolkeeper install-hooks` writes, and the tier each runs.
+[hooks]
+pre-commit = "commit"
+
 [image]
 name = "apex-tools"
+dir  = "docker"
 
 # --- Formatters and linters (catalogue tools, run on files) --------------
 
 [tool.clang-format]
 version = "21"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 # The Rust tools' workspace; the version is the toolchain's.
 [tool.cargo-fmt]
 version = "1.98"
 args    = ["--manifest-path", "tools/Cargo.toml"]
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.cmake-format]
 version = "0.6.13"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.cmake-lint]
 version = "0.6.13"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.black]
 version = "24.8.0"
 args    = ["--line-length=100"]
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.isort]
 version = "7.0.0"
 args    = ["--profile=black", "--line-length=100"]
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.flake8]
 version = "7.1.1"
 with    = ["flake8-bugbear", "flake8-comprehensions"]
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.mypy]
 version = "1.14.1"
@@ -69,51 +75,67 @@ tiers   = ["format", "gate"]
 
 [tool.prettier]
 version = "3.1.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.markdownlint]
 version = "0.42.0"
 config  = ".markdownlint.yaml"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.shfmt]
 version = "3.12.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.shellcheck]
 version = "0.10.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.hadolint]
 version = "2.14.0"
 config  = ".hadolint.yaml"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.check-json]
 version = "5.0.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.check-toml]
 version = "5.0.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.check-xml]
 version = "5.0.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.check-yaml]
 version = "5.0.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.check-docstring-first]
 version = "5.0.0"
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format", "gate"]
 
 [tool.trailing-whitespace]
-tiers = ["format", "gate"]
+tiers = ["commit", "format", "gate"]
 
 [tool.mixed-line-ending]
-tiers = ["format", "gate"]
+tiers = ["commit", "format", "gate"]
+
+# What git's index says about the tree.
+[tool.check-added-large-files]
+tiers = ["commit", "format", "gate"]
+
+[tool.check-merge-conflict]
+tiers = ["commit", "format", "gate"]
+
+[tool.check-symlinks]
+tiers = ["commit", "format", "gate"]
+
+[tool.forbid-submodules]
+tiers = ["commit", "format", "gate"]
+
+[tool.forbid-new-submodules]
+tiers = ["commit", "format", "gate"]
 
 [tool.cppcheck]
 args       = ["--std=c++23", "--language=c++", "--suppress=missingInclude", "--suppress=missingIncludeSystem", "--suppress=unmatchedSuppression", "--suppress=syntaxError"]
@@ -130,7 +152,7 @@ tiers   = ["gate", "nightly"]
 
 [tool.pinned-deps]
 run   = "bash scripts/check-pinned-deps.sh"
-tiers = ["format", "gate"]
+tiers = ["commit", "format", "gate"]
 
 [tool.static]
 run   = "make static"

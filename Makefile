@@ -29,6 +29,7 @@ include mk/size.mk
 include mk/profile.mk
 include mk/clean.mk
 include mk/verify.mk
+include mk/toolkeeper.mk
 
 # ==============================================================================
 # Configuration
