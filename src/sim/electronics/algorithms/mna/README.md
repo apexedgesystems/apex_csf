@@ -659,20 +659,33 @@ from. `TransientSolver` does this in its Newton path.
 
 ### RT-Safe Operations
 
-| Operation               | RT-Safe? | Notes                                |
-| ----------------------- | -------- | ------------------------------------ |
-| `addConductance()`      | [OK] Yes | Pure stamping, no allocations        |
-| `addCurrent()`          | [OK] Yes | Pure stamping, no allocations        |
-| `addGEntry()`           | [OK] Yes | One asymmetric entry (dense)         |
-| `addTransconductance()` | [OK] Yes | Controlled current source (dense)    |
-| `clearStamps()`         | [OK] Yes | Sparse: clears stamps, keeps factors |
-| `addToEntry()`          | [OK] Yes | Sparse: one indexed add              |
-| `clearToStart()`        | [OK] Yes | Sparse: copies the held stamps       |
-| `holdStampsAsStart()`   | [OK] Yes | Sparse: once the copy has room       |
-| `tripletsMatch()`       | [OK] Yes | Sparse: compares, no allocations     |
-| `updateRhs()`           | [OK] Yes | Sparse: right-hand side only         |
-| Sparse `solveInto()`    | [OK] Yes | After a `factorize()`                |
-| Dense `solveInto()`     | [OK] Yes | Prepared workspace, LAPACKE build    |
+| Operation               | RT-Safe? | Notes                                 |
+| ----------------------- | -------- | ------------------------------------- |
+| `addConductance()`      | [OK] Yes | Dense, and sparse by declared entries |
+| Sparse stamps by net    | [OK] Yes | Within prepared capacity, see below   |
+| `addCurrent()`          | [OK] Yes | Pure stamping, no allocations         |
+| `addGEntry()`           | [OK] Yes | One asymmetric entry (dense)          |
+| `addTransconductance()` | [OK] Yes | Controlled current source (dense)     |
+| `clearStamps()`         | [OK] Yes | Sparse: clears stamps, keeps factors  |
+| `addToEntry()`          | [OK] Yes | Sparse: one indexed add               |
+| `clearToStart()`        | [OK] Yes | Sparse: copies the held stamps        |
+| `holdStampsAsStart()`   | [OK] Yes | Sparse: once the copy has room        |
+| `tripletsMatch()`       | [OK] Yes | Sparse: compares, no allocations      |
+| `updateRhs()`           | [OK] Yes | Sparse: right-hand side only          |
+| Sparse `solveInto()`    | [OK] Yes | After a `factorize()`                 |
+| Dense `solveInto()`     | [OK] Yes | Prepared workspace, LAPACKE build     |
+
+A sparse stamp by net (`addConductance(a, b, g)`, `addMatrixEntry()`)
+appends to the system's list of triplets: four for a conductance between two
+nets, one for an entry. The constructor reserves room for four triplets a
+net, and the list keeps the room it has grown to when it is cleared. An
+assembly that appends more than the list has room for allocates, in the
+caller whose stamp crosses the limit. Stamping by net is therefore
+allocation-free only where the whole assembly, every caller's stamps
+counted, fits room the list was given outside the loop; one full assembly
+during setup gives it that room. A stamp through a declared entry
+(`addToEntry()`, `addConductance(entries, g)`) adds to a value that already
+exists and has no such condition.
 
 ### NOT RT-Safe
 

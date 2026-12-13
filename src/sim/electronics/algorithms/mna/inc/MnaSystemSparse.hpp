@@ -97,7 +97,11 @@ public:
    * @param b Second net ID.
    * @param g Conductance value (1/R).
    *
-   * @note RT-safe: appends to triplet list (pre-allocated with reserve).
+   * @note RT-safe within the room of the triplet list: appends four triplets,
+   *       one where a == b. The constructor reserves four a net and the list
+   *       keeps the room it has grown to across clear(); an assembly that
+   *       appends more allocates. One full assembly outside the loop, every
+   *       caller's stamps counted, gives the list its room.
    */
   void addConductance(NetID a, NetID b, double g);
 
@@ -133,7 +137,8 @@ public:
    * @param col Column index (controlling net voltage).
    * @param value Conductance value to add.
    *
-   * @note RT-safe: appends to triplet list.
+   * @note RT-safe within the room of the triplet list, as addConductance():
+   *       appends one triplet.
    */
   void addMatrixEntry(NetID row, NetID col, double value);
 

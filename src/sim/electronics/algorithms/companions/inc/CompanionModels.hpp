@@ -513,7 +513,8 @@ public:
    * @param mna Sparse MNA system.
    * @param dt Time step.
    * @param method Integration method.
-   * @note RT-safe: no allocations, iterates pre-sized vectors.
+   * @note RT-safe within the room of the system's triplet list, which the
+   *       stamps append to by net: see MnaSystemSparse::addConductance().
    */
   void stampAll(MnaSystemSparse& mna, double dt,
                 IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) const {

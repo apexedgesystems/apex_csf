@@ -233,7 +233,9 @@ void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSi
 
 `addCapacitor` / `addInductor` are NOT RT-safe (they grow internal vectors).
 `stampAll`, `stampConductanceAll`, `stampCurrentAll`, `updateAll`, and `reset`
-are RT-safe once the set is populated.
+are RT-safe once the set is populated; into a sparse system `stampAll`
+stamps by net, which allocates nothing only within the room that system's
+triplet list was given outside the loop ([MNA README, section 7](../mna/README.md#7-rt-safety)).
 
 `stampAllDeclared` stamps a sparse system as `stampAll` does, through matrix
 entries the set declares in that system: on its first call for a system,
@@ -380,12 +382,14 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `CapacitorCompanion::geq`, `ieq`, `update`
 - `InductorCompanion::geq`, `ieq`, `update`
 - `CompanionSet::stampAll`, `stampConductanceAll`, `stampCurrentAll`,
-  `updateAll`, `updateAllHeld`, `reset`, `initializeFromDC`
+  `updateAll`, `updateAllHeld`, `reset`, `initializeFromDC`. Into a sparse
+  system `stampAll` appends to that system's triplet list and allocates
+  nothing only within the room the list was given outside the loop
 - `CompanionSet::stampAllDeclared` on a call that declares nothing: after
   its first for a system, with no element added and none moved to other
   nets since
 - `CompanionSet::stampAllHeld` after its first call and until elements are
-  added
+  added, under `stampAll`'s condition for a sparse system
 
 ### NOT RT-Safe Functions
 
