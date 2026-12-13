@@ -388,6 +388,10 @@ any such change is called out explicitly in its entry.
   target reads nothing past it: its comparison is false and its watch
   function takes no value. It read up to seven bytes past the target.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- The on-board parameter constraint check refuses a constraint entry whose
+  size its kind cannot have (a float not 4 or 8 bytes, an integer of 0 or
+  over 8); it read or wrote past the field.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Security
 
