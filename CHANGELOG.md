@@ -381,6 +381,9 @@ any such change is called out explicitly in its entry.
 - `TcpSocketServer::writeAll()` no longer copies its client set to the heap
   on every call; it allocates only above 64 clients.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `InertiaTensor::solve()` returns NaN in every component for a tensor its
+  inverse refuses as singular; it returned uninitialized values.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Security
 

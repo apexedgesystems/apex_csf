@@ -295,6 +295,15 @@ TEST(InertiaTensorTest, SolveInvertsMultiply) {
   }
 }
 
+/** @test A tensor with no inverse solves to NaN in every component. */
+TEST(InertiaTensorTest, SolveOfSingularTensorIsNaN) {
+  const InertiaTensor I{0.0, 0.0, 0.0};
+  const Vec3 W = I.solve(Vec3{1.0, 2.0, 3.0});
+  EXPECT_TRUE(std::isnan(W.x));
+  EXPECT_TRUE(std::isnan(W.y));
+  EXPECT_TRUE(std::isnan(W.z));
+}
+
 /* ----------------------------- force-free symmetric top ----------------------------- */
 
 /**
