@@ -71,10 +71,9 @@ any such change is called out explicitly in its entry.
 - `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
   network of on/off transistors by events, with no matrix and no time step.
   ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
-- `MnaSystemSparse` stamps through declared matrix entries, holds stamps as
-  the start of later assemblies, can leave the pivot-growth measurement to
-  `confirmFactors()`, and offers `setRowScaling()` and `factorStatistics()`;
-  `CompanionSet::stampAllDeclared` stamps through the entries
+- `MnaSystemSparse` assembles through declared matrix entries and from held
+  stamps, and can leave the pivot-growth measurement to the solution that is
+  relied on; `CompanionSet` stamps through declared entries
   ([#222](https://github.com/apexedgesystems/apex_csf/pull/222)).
 
 ### Changed
@@ -160,10 +159,9 @@ any such change is called out explicitly in its entry.
   per-platform); containers run as a non-root user.
 - GitHub Actions pinned to commit SHAs with an automated pin guard.
 - A sparse Newton step of `TransientSolver` stamps the reactive elements
-  once and measures pivot growth for the iterate that settles. Breaking: an
-  element a stamp callback changes during a step takes effect from the next
-  step, and `MnaSystemSparse::addCurrent` is defined in the header; rebuild
-  what links the sparse solver
+  once and measures pivot growth for the iterate it accepts. Breaking: what
+  a stamp callback changes in a reactive element during a step takes effect
+  from the next step; rebuild what links the sparse solver
   ([#222](https://github.com/apexedgesystems/apex_csf/pull/222)).
 
 ### Removed
