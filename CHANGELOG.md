@@ -82,6 +82,9 @@ any such change is called out explicitly in its entry.
 - `COMPAT_ALWAYS_INLINE` in `compat_attributes.hpp` builds a function into
   each of its callers; the lock-free queue's push uses it for its claim step.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `apex::compat::atom::parkIfEq()`, `unparkOne()` and `unparkAll()`: one
+  futex wait on a 32-bit word with no polling before it, and its wakes.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Changed
 
@@ -197,6 +200,10 @@ any such change is called out explicitly in its entry.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Performance tests allocate with the C library's allocator, as the shipped
   executables do; `-DAPEX_PTEST_TCMALLOC=ON` links gperftools' tcmalloc.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- At C++17, `apex::compat::atom::waitEq()` uses the futex only for a 32-bit
+  word and spins for a narrower one, which it used to hand to the futex
+  together with the bytes beside it.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Removed
@@ -366,6 +373,10 @@ any such change is called out explicitly in its entry.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `apex_add_gtest()` stops the configure when a `TIMING_TESTS` name is not
   a test of its target; it used to ignore the name.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- An idle `ThreadPoolLockFree` worker and a thread blocked in
+  `Semaphore::acquire()` make no system call before they sleep; through
+  `std::atomic::wait` each made 16 `sched_yield` calls on aarch64, and 4 on x86.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Security

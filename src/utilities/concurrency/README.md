@@ -2,7 +2,7 @@
 
 **Namespace:** `apex::concurrency`
 **Platform:** Linux. Standard C++ and POSIX threads; built and tested on Linux only
-**C++ Standard:** C++20 for the built library (`Semaphore` parks on `std::atomic::wait`); declared in `lib.manifest` as `posix_cpp 20 23`. The build compiles the manifest's probe (`probe/Probe.cpp`, the API in use) and one generated TU per public header, each header first and alone, at C++20 and C++23 with `-Werror`. The `mcu/` subset keeps its own C++17 contract.
+**C++ Standard:** C++20 for the built library; declared in `lib.manifest` as `posix_cpp 20 23`. The build compiles the manifest's probe (`probe/Probe.cpp`, the API in use) and one generated TU per public header, each header first and alone, at C++20 and C++23 with `-Werror`. The `mcu/` subset keeps its own C++17 contract.
 
 Thread pools, bounded queues and synchronization primitives for real-time and embedded systems.
 
@@ -659,7 +659,7 @@ public:
 | Method            | RT-Safe | Reason                                                           |
 | ----------------- | ------- | ---------------------------------------------------------------- |
 | `Semaphore()`     | Yes     | No allocation                                                    |
-| `acquire()`       | No      | May block (futex wait)                                           |
+| `acquire()`       | No      | May block: bounded looks at the count, then a futex wait         |
 | `tryAcquire()`    | Depends | Compare-and-swap loop, no per-caller retry bound                 |
 | `tryAcquireFor()` | No      | Timed wait                                                       |
 | `release()`       | Depends | One atomic add and a load; a futex wake while a thread is parked |
@@ -1369,7 +1369,7 @@ docker compose run --rm -T dev-cuda ./build/hosted-x86_64-release/bin/ptests/Con
 | -------------------- | ------------------------------ | ----- | --------------------------------------------------- |
 | Both pools           | `PoolContract_uTest.cpp`       | 44    | Lifecycle, task execution, errors, worker identity  |
 | PoolBase             | `PoolBase_uTest.cpp`           | 4     | In-flight sweep, one tally per worker, error record |
-| ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | 11    | Capacity, producers, close, wake and shutdown       |
+| ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | 12    | Capacity, producers, close, sleep, wake, shutdown   |
 | ThreadConfig         | `ThreadConfig_uTest.cpp`       | 5     | Affinity, name, refused settings, timer slack       |
 | LockFreeQueue        | `LockFreeQueue_uTest.cpp`      | 30    | Push/pop, capacity, index wrap, close, MPMC         |
 | SPSCQueue            | `SPSCQueue_uTest.cpp`          | 12    | Push/pop, capacity, index wrap, size, copy and move |
@@ -1377,14 +1377,14 @@ docker compose run --rm -T dev-cuda ./build/hosted-x86_64-release/bin/ptests/Con
 | ringOccupancy        | `RingIndex_uTest.cpp`          | 3     | Cursor distance across index wrap, split snapshots  |
 | RingStorage          | `RingStorage_uTest.cpp`        | 6     | Slot construction and destruction order, alignment  |
 | deadlineAfter        | `Deadline_uTest.cpp`           | 4     | Ordinary, zero and negative timeouts, saturation    |
-| Semaphore            | `Semaphore_uTest.cpp`          | 15    | Acquire/release, timeout, wake-all, count bound     |
+| Semaphore            | `Semaphore_uTest.cpp`          | 16    | Acquire/release, timeout, sleep, wake-all, bound    |
 | SpinLock             | `SpinLock_uTest.cpp`           | 6     | Lock/unlock, mutual exclusion, std::lock_guard      |
 | Latch                | `Latch_uTest.cpp`              | 21    | Countdown, wait, arrive-and-wait, lifetime          |
 | Barrier              | `Barrier_uTest.cpp`            | 10    | Phases, generations, drop, blocking until the last  |
 | DelegateU8, Delegate | `Delegate_uTest.cpp`           | 6     | Construction, invocation, null and void forms       |
 | AlignCl              | `Cache_uTest.cpp`              | 1     | Alignment verification                              |
 
-The 190 cases include each `PoolContract` case once per pool. Nine of them
+The 192 cases include each `PoolContract` case once per pool. Nine of them
 interpose `pthread_create` or the allocation functions, which a sanitizer
 runtime owns, and are skipped under the sanitizer presets.
 
@@ -1392,7 +1392,8 @@ Threaded cases share helpers under `utst/support/`: bounded waits
 (`Waiting.hpp`), a thread owner that ends a case in bounded time (`Crew.hpp`),
 thread identity and sleep checks (`ThreadProbe.hpp`), task bodies for the
 pools (`PoolTasks.hpp`), a staged thread-start or allocation failure
-(`ThreadStartFault.hpp`), and the queues' probes: a producer held between
+(`ThreadStartFault.hpp`), a count of the process's `sched_yield` calls
+(`YieldCount.hpp`), and the queues' probes: a producer held between
 claiming a cell and storing into it (`QueueAccess.hpp`), a third thread
 reading the size (`SizeReader.hpp`), an element that counts its copies and
 moves (`MoveTracking.hpp`) and one that checks its alignment

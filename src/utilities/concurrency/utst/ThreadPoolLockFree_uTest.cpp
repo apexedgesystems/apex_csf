@@ -11,6 +11,7 @@
 #include "src/utilities/concurrency/utst/support/QueueAccess.hpp"
 #include "src/utilities/concurrency/utst/support/ThreadProbe.hpp"
 #include "src/utilities/concurrency/utst/support/Waiting.hpp"
+#include "src/utilities/concurrency/utst/support/YieldCount.hpp"
 
 #include <gtest/gtest.h>
 
@@ -510,6 +511,25 @@ TEST_F(ThreadPoolLockFreeTest, EnqueueMovesTheWakeWordOnlyForAnIdleWorker) {
   GATE->open.store(true, std::memory_order_release);
   ASSERT_TRUE(settles([&]() { return scenario->executed.load() == 2; }, BOUND))
       << "the tasks queued behind the busy worker did not run";
+  Stopper stopper(scenario.share());
+  ASSERT_TRUE(stopper.returnsWithin(BOUND));
+  scenario.settled();
+}
+
+/** @test A worker that finds the ring empty goes to sleep without offering the CPU first: two
+ * workers sleep after starting, one wakes for a task and sleeps again, and between the pool's
+ * construction and that second sleep the process makes no sched_yield call. */
+TEST_F(ThreadPoolLockFreeTest, WorkersGoToSleepWithoutYieldingFirst) {
+  const std::uint64_t BEFORE = apex::concurrency::test::yieldCalls();
+  Held<ShutdownScenario> scenario(2U, 8U);
+  ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  ASSERT_EQ(scenario->pool.tryEnqueue("one", {&countRun, &scenario->executed}),
+            PoolStatus::SUCCESS);
+  ASSERT_TRUE(settles([&]() { return scenario->executed.load() == 1; }, BOUND));
+  ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  EXPECT_EQ(apex::concurrency::test::yieldCalls() - BEFORE, 0U)
+      << "a worker offered the CPU on its way to sleep";
+
   Stopper stopper(scenario.share());
   ASSERT_TRUE(stopper.returnsWithin(BOUND));
   scenario.settled();

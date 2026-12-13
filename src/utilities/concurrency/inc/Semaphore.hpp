@@ -5,7 +5,8 @@
  * @brief Counting semaphore for resource limiting and synchronization.
  *
  * Design goals:
- *  - C++20: the slow path parks on std::atomic::wait.
+ *  - A blocked acquire looks at the count a bounded number of times, then
+ *    sleeps in one futex wait; it makes no system call before the sleep.
  *  - Blocking acquire with optional timeout.
  *  - tryAcquire never parks.
  *  - Release can be called from any thread.
@@ -70,7 +71,9 @@ public:
   /**
    * @brief Acquire the semaphore (blocking).
    *
-   * Blocks until count > 0, then decrements count.
+   * Blocks until count > 0, then decrements count. Without a permit it looks
+   * at the count a bounded number of times with a CPU relax hint between
+   * looks, so a permit released straight away is taken without a sleep.
    *
    * @note NOT RT-safe: May block indefinitely.
    */
@@ -115,14 +118,14 @@ public:
   [[nodiscard]] std::size_t count() const;
 
 private:
-  // 32-bit so wait()/notify() use the native futex directly (a 64-bit counter
-  // would route through libstdc++'s slower proxy waiter-pool). The count is
-  // the caller's to bound: releases that outrun acquires by 2^32 wrap it.
+  // 32-bit: the width a futex compares, so acquire() parks on the count
+  // itself. The count is the caller's to bound: releases that outrun
+  // acquires by 2^32 wrap it.
   std::atomic<std::uint32_t> count_;
 
   // Number of threads parked in acquire(). release() only issues a futex
   // wake when this is non-zero, so a release with no waiter pays just an
-  // atomic add + load -- no notify call. seq_cst on count_/waiters_
+  // atomic add + load -- no system call. seq_cst on count_/waiters_
   // forms a Dekker handshake that keeps the wakeup from being lost.
   std::atomic<std::uint32_t> waiters_{0};
 };
@@ -137,8 +140,7 @@ bool Semaphore::tryAcquireFor(const std::chrono::duration<Rep, Period>& timeout)
   }
 
   // Slow path: poll with bounded exponential backoff until the deadline.
-  // atomic::wait has no timed overload, so a timed acquire polls rather than
-  // parks.
+  // A timed acquire polls rather than parks.
   const auto deadline = deadlineAfter(timeout);
   std::chrono::nanoseconds backoff{500};
   const std::chrono::nanoseconds maxBackoff{std::chrono::microseconds(100)};

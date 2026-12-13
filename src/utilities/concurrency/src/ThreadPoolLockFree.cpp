@@ -5,6 +5,8 @@
 
 #include "src/utilities/concurrency/inc/ThreadPoolLockFree.hpp"
 
+#include "src/utilities/compatibility/inc/compat_concurrency.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -65,7 +67,7 @@ void ThreadPoolLockFree::signalWork() noexcept {
   // read and it does not park.
   if (wake_.value.idle.load(std::memory_order_seq_cst) != 0) {
     wake_.value.generation.fetch_add(ADVANCE, std::memory_order_seq_cst);
-    wake_.value.generation.notify_one();
+    apex::compat::atom::unparkOne(wake_.value.generation);
   }
 }
 
@@ -83,7 +85,7 @@ void ThreadPoolLockFree::shutdown() noexcept {
   // finds the word changed; one that reads the mark exits once every
   // claimed cell has been taken.
   wake_.value.generation.fetch_or(QUIESCENT, std::memory_order_seq_cst);
-  wake_.value.generation.notify_all();
+  apex::compat::atom::unparkAll(wake_.value.generation);
   joinWorkers();
 }
 
@@ -128,7 +130,10 @@ void ThreadPoolLockFree::workerLoop(WorkerTally& tally) {
       continue;
     }
 
-    wake_.value.generation.wait(SEEN, std::memory_order_seq_cst);
+    // One kernel wait and nothing before it: the kernel compares the word
+    // with SEEN again as it queues the thread. A return without a wake (a
+    // signal) goes round the loop and parks again.
+    apex::compat::atom::parkIfEq(wake_.value.generation, SEEN);
     wake_.value.idle.fetch_sub(1, std::memory_order_release);
   }
 }

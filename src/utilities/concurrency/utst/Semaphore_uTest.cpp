@@ -11,6 +11,7 @@
 #include "src/utilities/concurrency/utst/support/Crew.hpp"
 #include "src/utilities/concurrency/utst/support/ThreadProbe.hpp"
 #include "src/utilities/concurrency/utst/support/Waiting.hpp"
+#include "src/utilities/concurrency/utst/support/YieldCount.hpp"
 
 #include <gtest/gtest.h>
 
@@ -200,6 +201,20 @@ TEST_F(SemaphoreTest, AcquireBlocksUntilRelease) {
   ASSERT_TRUE(crew.finish()) << "a release did not wake the blocked acquirer";
   EXPECT_EQ(crew->acquired.load(), 1);
   EXPECT_EQ(crew->sem.count(), 0U);
+}
+
+/** @test acquire() on an empty semaphore goes to sleep without offering the CPU first: from the
+ * acquirer's start to its return after a release, the process makes no sched_yield call. */
+TEST_F(SemaphoreTest, AcquireGoesToSleepWithoutYieldingFirst) {
+  const std::uint64_t BEFORE = apex::concurrency::test::yieldCalls();
+  Crew<Acquirers> crew;
+  startAcquirers(crew, 1);
+  ASSERT_TRUE(settles([&]() { return crew->asleep(1); }))
+      << "the acquirer did not block on an empty semaphore";
+  crew->sem.release();
+  ASSERT_TRUE(crew.finish()) << "a release did not wake the blocked acquirer";
+  EXPECT_EQ(apex::concurrency::test::yieldCalls() - BEFORE, 0U)
+      << "acquire() offered the CPU on its way to sleep";
 }
 
 /** @test release(n) wakes n blocked acquirers, not one: four threads asleep in acquire() all
