@@ -14,9 +14,10 @@
  * RT-Safety:
  *   - Acquiring from and releasing to the pool: as BufferPool states for acquire() and
  *     release() (BufferPool.hpp, RT-Safety)
- *   - Buffer access is RT-safe (no locks, single-owner)
- *   - addRef() and decRef() are one atomic update each, bounded where the target bounds
- *     it (BufferPool.hpp, Atomic updates)
+ *   - Reading and writing a held buffer's fields takes no lock: one holder writes it, and the
+ *     recipients of a multicast buffer only read it
+ *   - addRef() is one atomic update, bounded where the target bounds it (BufferPool.hpp,
+ *     Atomic updates)
  */
 
 #include <cstddef>
@@ -45,8 +46,10 @@ namespace interface {
  *   5. Receiver releases back to pool
  *
  * Ownership Rules:
- *   - At any time, exactly ONE owner (pool, queue, or component)
- *   - Owner is responsible for release (except during transfer)
+ *   - One holder at a time (pool, queue, or component), except a multicast buffer: each
+ *     recipient holds a reference to the one buffer and only reads it
+ *   - Owner is responsible for release (except during transfer): BufferPool::release() is
+ *     how a holder gives up its reference, the last one included
  *   - Never access buffer after releasing
  *
  * Safety:
@@ -54,12 +57,15 @@ namespace interface {
  *   - Never write past capacity
  *   - Always release when done (or leak!)
  *
+ * Each buffer is one 64-byte unit: a holder's updates of its buffer's count and metadata do not
+ * move a line another holder's buffer lives on, and the pool finds a buffer's index from its
+ * address with a shift.
+ *
  * @note NOT RT-safe: Construction (the pool creates this struct at startup)
  * @note RT-safe: field access, clear(), canFit(), isValid(), setRefCount(), getRefCount()
- * @note RT-DEPENDS: addRef(), decRef() (one atomic update each; BufferPool.hpp, Atomic
- *       updates)
+ * @note RT-DEPENDS: addRef() (one atomic update; BufferPool.hpp, Atomic updates)
  */
-struct MessageBuffer {
+struct alignas(64) MessageBuffer {
   /* ----------------------------- Data Members ----------------------------- */
 
   std::uint8_t* data{nullptr}; ///< Allocated buffer (actual message data).
@@ -78,7 +84,10 @@ struct MessageBuffer {
 
   /* ----------------------------- Reference Counting ----------------------------- */
 
-  std::atomic<std::uint32_t> refCount{1}; ///< Reference count for multicast.
+  /// References held: one when acquire() hands the buffer out. A holder raises it to share
+  /// the buffer, and every holder gives its reference up with BufferPool::release(), which
+  /// leaves it at one for the next acquire().
+  std::atomic<std::uint32_t> refCount{1};
 
   /* ----------------------------- Debug/Safety ----------------------------- */
 
@@ -132,15 +141,6 @@ struct MessageBuffer {
    * @note RT-DEPENDS: one atomic update (BufferPool.hpp, Atomic updates).
    */
   void addRef() noexcept { refCount.fetch_add(1, std::memory_order_relaxed); }
-
-  /**
-   * @brief Decrement reference count.
-   * @return true if this was the last reference (caller should return to pool).
-   * @note RT-DEPENDS: one atomic update (BufferPool.hpp, Atomic updates).
-   */
-  [[nodiscard]] bool decRef() noexcept {
-    return refCount.fetch_sub(1, std::memory_order_acq_rel) == 1;
-  }
 
   /**
    * @brief Set reference count for multicast.

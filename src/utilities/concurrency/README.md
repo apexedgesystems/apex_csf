@@ -1,10 +1,10 @@
 # Concurrency
 
 **Namespace:** `apex::concurrency`
-**Platform:** Linux (POSIX), cross-platform compatible
+**Platform:** Linux. Standard C++ and POSIX threads; built and tested on Linux only
 **C++ Standard:** C++20 for the built library (`Semaphore` parks on `std::atomic::wait`); declared in `lib.manifest` as `posix_cpp 20 23`. The build compiles the manifest's probe (`probe/Probe.cpp`, the API in use) and one generated TU per public header, each header first and alone, at C++20 and C++23 with `-Werror`. The `mcu/` subset keeps its own C++17 contract.
 
-Thread-safe concurrency primitives optimized for real-time and embedded systems.
+Thread pools, bounded queues and synchronization primitives for real-time and embedded systems.
 
 ---
 
@@ -26,43 +26,46 @@ Thread-safe concurrency primitives optimized for real-time and embedded systems.
 ## 1. Quick Start
 
 ```cpp
-#include "src/utilities/concurrency/inc/ThreadPool.hpp"
-#include "src/utilities/concurrency/inc/ThreadPoolLockFree.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
-#include "src/utilities/concurrency/inc/SPSCQueue.hpp"
-#include "src/utilities/concurrency/inc/RingBuffer.hpp"
-#include "src/utilities/concurrency/inc/Semaphore.hpp"
-#include "src/utilities/concurrency/inc/SpinLock.hpp"
-#include "src/utilities/concurrency/inc/Latch.hpp"
-#include "src/utilities/concurrency/inc/Barrier.hpp"
+#include "src/utilities/concurrency/inc/ThreadPool.hpp"
+
+#include <cstdint>
 
 using namespace apex::concurrency;
 
-// Create a thread pool with 4 workers
-ThreadPool pool(4);
+// A task is a function pointer and a context pointer. Zero is success.
+std::uint8_t doubleValue(void* ctx) noexcept {
+  *static_cast<int*>(ctx) *= 2;
+  return 0;
+}
 
-// Define a task using DelegateU8
-auto task = DelegateU8{
-  [](void* ctx) noexcept -> std::uint8_t {
-    auto* value = static_cast<int*>(ctx);
-    *value *= 2;
-    return 0; // success
-  },
-  &myValue
-};
+int main() {
+  int value = 21;
 
-// Enqueue the task
-pool.enqueueTask("double-value", task);
+  ThreadPool pool(4); // four workers
+  if (!pool.isValid()) {
+    return 1; // a worker could not start
+  }
+  pool.enqueueTask("double-value", DelegateU8{doubleValue, &value});
+  pool.shutdown(); // runs what is queued and joins the workers: value is 42
 
-// Lock-free queue for inter-thread communication
-LockFreeQueue<int> queue(1024);
-queue.tryPush(42);
-
-int result;
-if (queue.tryPop(result)) {
-  // result == 42
+  // A bounded queue for any number of producers and consumers
+  LockFreeQueue<int> queue(1024);
+  if (!queue.tryPush(value)) {
+    return 1; // full
+  }
+  int result = 0;
+  if (!queue.tryPop(result)) {
+    return 1; // empty
+  }
+  return result == 42 ? 0 : 1;
 }
 ```
+
+Every header is included by its repository path, as above. The others are
+`ThreadPoolLockFree.hpp`, `SPSCQueue.hpp`, `RingBuffer.hpp`, `Semaphore.hpp`,
+`SpinLock.hpp`, `Latch.hpp`, `Barrier.hpp`, `ThreadConfig.hpp`, `Delegate.hpp`
+and `Cache.hpp`.
 
 ---
 
@@ -72,13 +75,14 @@ if (queue.tryPop(result)) {
 
 - `DelegateU8` callable wrapper avoids heap allocation
 - Function pointer + context pattern for RT-safe dispatch
-- No `std::function` overhead or type erasure
+- No `std::function`: a task is two pointers, with nothing to allocate, copy or destroy
 
-### Lock-Free Queues
+### Bounded Queues
 
-- **LockFreeQueue** - Bounded MPMC queue (Vyukov algorithm)
-- **SPSCQueue** - Optimized single-producer/single-consumer queue
-- Non-blocking `tryPush`/`tryPop` API
+- **LockFreeQueue** - Bounded MPMC queue without locks (Vyukov algorithm)
+- **SPSCQueue** - Single-producer/single-consumer queue; neither side loops or waits
+- **RingBuffer** - Single-thread queue with no atomics
+- Non-blocking `tryPush`/`tryPop` API; storage is allocated once, at construction
 
 ### Synchronization Primitives
 
@@ -95,10 +99,16 @@ Two thread pool implementations for different use cases:
   - Condition-variable wake (no busy spin)
   - Growable queue, handles bursts
   - Best for variable workloads
-- **ThreadPoolLockFree** - Lock-free with bounded queue
-  - LockFreeQueue with futex-parked workers (lock-free enqueue)
+- **ThreadPoolLockFree** - Bounded queue, no lock on the enqueue path
+  - LockFreeQueue with futex-parked workers
   - Bounded queue with QUEUE_FULL feedback
   - Best for predictable workloads, backpressure-aware systems
+
+### Thread Settings
+
+- `ThreadConfig` - a thread's scheduling policy, priority and CPU affinity
+- `applyThreadConfig()` applies one to the calling thread; both pools apply
+  one to every worker at start-up, so no task pays for those system calls
 
 ### False Sharing Prevention
 
@@ -125,78 +135,57 @@ Choose the right module based on your use case, threading model, and target hard
 | ----------------- | ----------------------- | -------------------------------------------- |
 | **RingBuffer**    | Single-thread only      | Processing pipelines, event buffers, parsing |
 | **SPSCQueue**     | 1 producer, 1 consumer  | Audio/video streaming, sensor data           |
-| **LockFreeQueue** | Multi-producer/consumer | Work stealing, task queues, general MPMC     |
+| **LockFreeQueue** | Multi-producer/consumer | Task queues, work distribution, general MPMC |
 
 Measured costs are in [Performance](#6-performance).
 
 ### Synchronization Selection
 
-| Need                                    | Use                    | Why                       |
-| --------------------------------------- | ---------------------- | ------------------------- |
-| Protect short critical section (<1uss)  | **SpinLock**           | Lower latency than mutex  |
-| Protect longer critical section (>1uss) | `std::mutex`           | Don't waste CPU spinning  |
-| Limit concurrent resource access        | **Semaphore**          | Counting permits          |
-| Wait for N threads to complete          | **Latch**              | One-shot countdown        |
-| Sync threads at phase boundaries        | **Barrier**            | Reusable synchronization  |
-| Dispatch tasks, handle bursts           | **ThreadPool**         | CV-based, unbounded queue |
-| Dispatch tasks, need backpressure       | **ThreadPoolLockFree** | Lock-free, bounded queue  |
+| Need                                                             | Use                    | Why                               |
+| ---------------------------------------------------------------- | ---------------------- | --------------------------------- |
+| Protect a few instructions, holders never descheduled            | **SpinLock**           | No system call on either side     |
+| Protect a longer section, or one whose holder may be descheduled | `std::mutex`           | Waiters sleep instead of spinning |
+| Limit concurrent resource access                                 | **Semaphore**          | Counting permits                  |
+| Wait for N threads to complete                                   | **Latch**              | One-shot countdown                |
+| Sync threads at phase boundaries                                 | **Barrier**            | Reusable synchronization          |
+| Dispatch tasks, handle bursts                                    | **ThreadPool**         | CV-based, unbounded queue         |
+| Dispatch tasks, need backpressure                                | **ThreadPoolLockFree** | No lock on enqueue, bounded queue |
+| Give a thread its policy, priority and affinity                  | **applyThreadConfig**  | One call at thread start          |
 
-### Hardware Considerations
+### Target Considerations
 
-#### High-Performance Workstations (Many Cores, Fast Memory)
+#### Real-time paths
 
-```
-Scenario: AMD Ryzen 9 / Intel Core i9, 16+ cores, DDR5
-```
+- **RingBuffer** within one thread, **SPSCQueue** between two: loads and
+  stores only, no retry loop
+- **SpinLock::tryLock** and **Semaphore::tryAcquire**, never `lock()` or
+  `acquire()`: a `try` call returns instead of waiting
+- **ThreadPoolLockFree::tryEnqueue**, not the mutex pool's: no lock and no
+  allocation, and a full queue is reported instead of grown
+- Construct pools and queues before the real-time loop starts: construction
+  allocates and starts threads, and the queues allocate nothing afterwards
 
-- **Use LockFreeQueue** for MPMC - CAS contention is low with fast caches
-- **Use ThreadPool** with many workers - CV wake latency hidden by parallelism
-- **Prefer SPSCQueue** over RingBuffer when producer/consumer are separate threads
-- SpinLock works well - short spins complete before cache miss
+#### AArch64 without LSE (Cortex-A53 and A72: Raspberry Pi 3 and 4)
 
-#### Embedded / Constrained Systems (Few Cores, Limited Memory)
+Every atomic read-modify-write is a retry loop there (see
+[Atomic updates](#atomic-updates)), so the calls labelled RT-DEPENDS on the
+target have no per-caller bound while other threads write the same word.
+`RingBuffer` and `SPSCQueue` make no such update.
 
-```
-Scenario: ARM Cortex-A53/A72, 4 cores, limited cache
-```
+#### Threads that outnumber or share cores
 
-- **Use RingBuffer** when single-threaded - avoid atomic overhead entirely
-- **Avoid LockFreeQueue** - CAS loops expensive on slower cores
-- **SPSCQueue for inter-core communication** - minimal atomic overhead
-- **Prefer Semaphore over SpinLock** - don't burn CPU spinning
-- **Pre-allocate all queues at startup** - avoid runtime allocation
-
-#### RT-Critical Paths
-
-```
-Scenario: Hard real-time control loops, audio processing
-```
-
-- **RingBuffer for single-thread data buffering** - zero synchronization
-- **SPSCQueue for producer/consumer** - predictable single-atomic ops
-- **SpinLock::tryLock** only - never block in RT path
-- **Semaphore::tryAcquire** only - never block in `acquire()`
-- **Avoid ThreadPool::enqueueTask** - mutex contention
-
-#### Multi-Tenant / Cloud (Variable Load, Shared Resources)
-
-```
-Scenario: Containerized services, variable CPU allocation
-```
-
-- **LockFreeQueue for work distribution** - handles variable contention
-- **ThreadPool for background tasks** - CV-based saves CPU quota
-- **Avoid SpinLock** - spinning wastes shared CPU time
-- **Use Semaphore for rate limiting** - control concurrent access
+A `SpinLock` waiter spins for as long as the holder is descheduled. Where
+threads outnumber the cores they may run on, or a CPU quota throttles them,
+use `std::mutex` or a `Semaphore` unless the holders cannot be preempted.
 
 ### Application Examples
 
 | Application              | Recommended Modules        | Rationale                                         |
 | ------------------------ | -------------------------- | ------------------------------------------------- |
-| Audio DSP pipeline       | RingBuffer + SpinLock      | Single-thread processing, short critical sections |
+| Audio DSP pipeline       | RingBuffer                 | Single-thread block processing                    |
 | Video encoder            | SPSCQueue per stage        | Pipeline stages are producer/consumer pairs       |
 | Game engine job system   | LockFreeQueue + ThreadPool | Many workers, dynamic task submission             |
-| Network packet processor | SPSCQueue + Latch          | Per-core queues, barrier at epoch boundaries      |
+| Network packet processor | SPSCQueue + Barrier        | Per-core queues, a barrier at each epoch boundary |
 | Database connection pool | Semaphore                  | Limit concurrent connections                      |
 | Map-reduce framework     | Barrier + LockFreeQueue    | Phase sync + work distribution                    |
 | Sensor data logger       | RingBuffer                 | Single thread reads and writes                    |
@@ -209,9 +198,9 @@ Scenario: Containerized services, variable CPU allocation
 and to nothing elsewhere. A `-fsanitize=realtime` build (`make rtsan`) then
 verifies at runtime that nothing reached from those methods allocates, locks, or
 makes a blocking syscall -- so a regression that sneaks a blocking call into a
-spin path fails a test rather than a deadline. The annotation is opt-in per
-primitive; more RT paths gain it as their `T`-independent nonblocking-ness is
-established.
+spin path fails a test rather than a deadline. The annotation is part of the
+method's type under Clang, and `SpinLock` is the one class of this library
+that carries it.
 
 ---
 
@@ -220,22 +209,28 @@ established.
 ### ThreadPool
 
 **Header:** `ThreadPool.hpp`
-**Purpose:** Real-time friendly thread pool for concurrent task execution.
+**Purpose:** Thread pool with an unbounded task queue behind a mutex.
 
 #### Key Types
 
 ```cpp
 enum class PoolStatus : std::uint8_t {
   SUCCESS = 0,      ///< Operation completed successfully.
-  TASK_FAILED = 1,  ///< Task returned non-zero error code.
   POOL_STOPPED = 2, ///< Pool is shutting down, task rejected.
   QUEUE_FULL = 3    ///< Queue is full, task rejected (lock-free pool only).
 };
 
 struct TaskError {
   const char* label;      ///< Task identifier (non-owning).
-  std::uint8_t errorCode; ///< Task return code (0 = success).
-  PoolStatus status;      ///< Categorized error status.
+  std::uint8_t errorCode; ///< The task's non-zero return code.
+};
+
+struct TaskErrors {
+  static constexpr std::size_t CAPACITY = 16;
+
+  std::array<TaskError, CAPACITY> errors{}; ///< The first `count` failures, in the order recorded.
+  std::size_t count{0};                     ///< Entries of `errors` that hold a failure.
+  std::size_t dropped{0};                   ///< Failures after those: counted, not kept.
 };
 
 class ThreadPool : public PoolBase {
@@ -246,31 +241,61 @@ public:
   ~ThreadPool() noexcept;
 
   void enqueueTask(const char* label, TaskFn task);
-  PoolStatus tryEnqueue(const char* label, TaskFn task);
+  [[nodiscard]] PoolStatus tryEnqueue(const char* label, TaskFn task);
   void shutdown() noexcept;
 
   // From PoolBase, the same for both pools:
-  bool isValid() const noexcept;
-  std::size_t workerCount() const noexcept;
-  std::size_t workerConfigFailures() const noexcept;
-  bool threadsRunning() const noexcept;
-  bool hasErrors() const noexcept;
-  std::queue<TaskError> collectErrors();
+  [[nodiscard]] bool isValid() const noexcept;
+  [[nodiscard]] std::size_t workerCount() const noexcept;
+  [[nodiscard]] std::size_t workerConfigFailures() const noexcept;
+  [[nodiscard]] bool threadsRunning() const noexcept;
+  [[nodiscard]] bool hasErrors() const noexcept;
+  [[nodiscard]] TaskErrors collectErrors();
 };
 ```
+
+`PoolConfig` is `ThreadConfig` (see [ThreadConfig](#threadconfig)): one
+configuration that every worker applies to itself, so all workers of a pool
+share one policy, priority and affinity set. Workers are named `pool_w<i>`
+(`lf_pool_w<i>` in the lock-free pool). `enqueueTask()` is `tryEnqueue()`
+with the status dropped: use it where a refused task needs no handling.
+
+A task's `label` is kept as a pointer, in the queue and in any `TaskError`
+it produces: it must outlive both, as a string literal does. A task that
+returns non-zero is recorded for `collectErrors()`, which hands over the
+record made so far and starts the pool's record again. The record is a
+fixed part of the pool: it keeps the first sixteen failures since the last
+collection with their label and code and counts the ones after them, so a
+failing task allocates nothing and a pool nobody collects from does not
+grow.
 
 #### Start-up
 
 The constructor returns once every worker has applied its configuration,
 or with an invalid pool (`isValid()` false, `workerCount()` 0) when a worker
 could not start: the workers that had started are joined first, and the
-thread-start failure is reported through invalid state.
+thread-start failure is reported through invalid state, whatever exception
+the start raised. A pool given no workers is invalid too. An invalid pool
+refuses every task with `POOL_STOPPED`. An allocation that fails before any
+worker has started (the worker list, the tallies) leaves the constructor as
+`std::bad_alloc` with nothing running.
 `workerConfigFailures()` counts the workers for which a requested setting
 (name, affinity, policy with priority) did not apply; the settings are
 applied one by one and a failure leaves the others as they are, so a counted
 worker may run with part of its configuration, and the count does not say
 which setting failed. The constructing thread's signal mask is as it was
-when the constructor returns; the workers block SIGINT, SIGTERM and SIGPIPE.
+when the constructor returns; the workers block SIGINT, SIGTERM, SIGQUIT,
+SIGHUP and SIGPIPE, and are created with them blocked (`WorkerSignalScope`,
+which any code starting a worker-like thread can hold around the creation).
+
+#### Shutdown
+
+`shutdown()` stops the pool taking work, runs every task still queued and
+joins the workers; the destructor is a `shutdown()` call. A second
+`shutdown()` call returns at once, whether or not the first has finished:
+only the first caller may take its return as the workers having stopped.
+`isValid()` and `workerCount()` may be read from another thread while the
+pool stops; they turn false and 0 once the workers are joined.
 
 #### RT-Safety
 
@@ -278,22 +303,22 @@ when the constructor returns; the workers block SIGINT, SIGTERM and SIGPIPE.
 | ------------------------ | ------- | ------------------------------ |
 | `ThreadPool()`           | No      | Spawns threads                 |
 | `~ThreadPool()`          | No      | Joins threads                  |
-| `isValid()`              | Yes     | Checks stored size             |
-| `workerCount()`          | Yes     | Returns stored size            |
+| `isValid()`              | Yes     | Atomic load                    |
+| `workerCount()`          | Yes     | Atomic load                    |
 | `workerConfigFailures()` | Yes     | Atomic load                    |
 | `enqueueTask()`          | No      | Mutex lock, queue may allocate |
 | `tryEnqueue()`           | No      | Mutex lock, queue may allocate |
 | `threadsRunning()`       | Yes     | Two atomic loads per worker    |
 | `hasErrors()`            | Yes     | Atomic load                    |
 | `shutdown()`             | No      | Joins threads                  |
-| `collectErrors()`        | No      | Mutex lock                     |
+| `collectErrors()`        | No      | Error mutex, no allocation     |
 
 ---
 
 ### ThreadPoolLockFree
 
 **Header:** `ThreadPoolLockFree.hpp`
-**Purpose:** High-performance lock-free thread pool with bounded queue and backpressure.
+**Purpose:** Thread pool with a bounded task queue, no lock on the enqueue path, and backpressure.
 
 Uses `LockFreeQueue` for task storage; a worker that finds the ring empty parks on a futex until a producer publishes. Provides immediate `QUEUE_FULL` feedback when the bounded queue is at capacity. `QUEUE_FULL` is also the answer while a worker descheduled inside a dequeue holds the ring cell the producers have come round to (see `LockFreeQueue`): a caller that must not drop the task tries again.
 
@@ -304,12 +329,14 @@ class ThreadPoolLockFree : public PoolBase {
 public:
   using TaskFn = DelegateU8;
 
+  static constexpr std::size_t MAX_QUEUE_CAPACITY = std::size_t{1} << 30;
+
   explicit ThreadPoolLockFree(std::size_t numThreads, std::size_t queueCapacity = 1024,
                               const PoolConfig& config = {});
   ~ThreadPoolLockFree() noexcept;
 
-  std::size_t capacity() const noexcept;
-  PoolStatus tryEnqueue(const char* label, TaskFn task) noexcept;
+  [[nodiscard]] std::size_t capacity() const noexcept;
+  [[nodiscard]] PoolStatus tryEnqueue(const char* label, TaskFn task) noexcept;
   void enqueueTask(const char* label, TaskFn task) noexcept;
   void shutdown() noexcept;
 
@@ -321,30 +348,50 @@ public:
 Start-up is as for `ThreadPool` above: the constructor waits for the
 workers' configuration, returns an invalid pool instead of throwing when a
 worker cannot start, and `workerConfigFailures()` counts the workers with a
-setting that did not apply.
+setting that did not apply. `queueCapacity` is rounded up to a power of two,
+never below two and never above `MAX_QUEUE_CAPACITY`; `capacity()` reports
+the result. The ring is allocated in the constructor, which throws as
+`LockFreeQueue`'s does when it cannot be.
 
 #### Shutdown
 
-`shutdown()` has two stages. It closes admission, so `tryEnqueue()` returns
-`POOL_STOPPED`; then it parks until the producers admitted before the close
-have published, marks the pool quiescent and wakes the workers. A worker
-exits only when it finds the ring empty after seeing that mark, so every
-task reported as `SUCCESS` has run when `shutdown()` returns.
+The ring's claim step is the pool's admission: the producers are not
+counted. `shutdown()` has two stages. It closes the ring
+(`LockFreeQueue::close()`), so `tryEnqueue()` returns `POOL_STOPPED`, while
+a producer that claimed its cell before the close still stores its task.
+Then it marks the pool quiescent and wakes the workers. A worker exits only
+once the ring is drained, that is once every cell claimed before the close
+has been taken, so every task reported as `SUCCESS` has run when
+`shutdown()` returns. A worker that finds a claimed cell not stored yet
+sleeps 50 microseconds and looks again.
+
+A second `shutdown()` call returns at once, whether or not the first has
+finished: only the first caller may take its return as the workers having
+stopped. The destructor is a `shutdown()` call.
+
+The pool must outlive every `tryEnqueue()` call. A producer reads the
+pool's wake word after its task is published, and `shutdown()` waits for
+tasks, not for producers to have returned: stop or join the producers
+before the pool is destroyed.
 
 #### Worker wake
 
-A producer advances a wake generation after it publishes and issues a futex
-wake only while a worker is parked or about to park. A worker drains the
+A producer publishes its task and then reads the count of idle workers;
+only when one is parked or about to park does it advance the wake
+generation and issue a futex wake. With every worker busy an enqueue writes
+no word the producers share except the ring's cursor. A worker drains the
 ring until a pop fails, reads the generation, announces itself idle, looks
-at the ring once more and parks only if the generation has not moved. A pop
-can fail while a producer ahead of a published task is still publishing its
-own cell; that producer's signal brings a worker back to drain both. The
-generation is not a count of tasks: nothing is stored per task, so a worker
-that wakes to an empty ring parks again after two failed pops however many
-tasks it delivered before.
+at the ring once more and parks only if the generation has not moved. The
+publication, the announcement and the two reads are sequentially
+consistent, so either the producer sees the announcement or the worker's
+last look finds the task. A pop can fail while a producer ahead of a
+published task is still publishing its own cell; that producer's signal
+brings a worker back to drain both. The generation is not a count of tasks:
+nothing is stored per task, so a worker that wakes to an empty ring parks
+again after two failed pops however many tasks it delivered before.
 
 The word a worker waits on carries the quiescent mark in a bit of its own,
-beside a 31-bit publication counter. `shutdown()` sets the mark once and the
+beside a 31-bit counter of the publications made while a worker was idle. `shutdown()` sets the mark once and the
 counter never touches it, so the word after shutdown differs from every
 value a worker saved before it, a full turn of the counter included.
 
@@ -361,23 +408,23 @@ calls in progress at once.
 | ------------------------ | ------- | ------------------------------------------------------------------------------------------------- |
 | `ThreadPoolLockFree()`   | No      | Spawns threads, allocates queue                                                                   |
 | `~ThreadPoolLockFree()`  | No      | Joins threads                                                                                     |
-| `isValid()`              | Yes     | Checks stored size                                                                                |
-| `workerCount()`          | Yes     | Returns stored size                                                                               |
+| `isValid()`              | Yes     | Atomic load                                                                                       |
+| `workerCount()`          | Yes     | Atomic load                                                                                       |
 | `capacity()`             | Yes     | Returns queue capacity                                                                            |
 | `workerConfigFailures()` | Yes     | Atomic load                                                                                       |
 | `tryEnqueue()`           | Depends | No allocation or pool mutex; may issue a futex wake for an idle worker; no per-caller retry bound |
 | `enqueueTask()`          | Depends | As `tryEnqueue()`                                                                                 |
 | `threadsRunning()`       | Yes     | Two atomic loads per worker                                                                       |
 | `hasErrors()`            | Yes     | Atomic load                                                                                       |
-| `shutdown()`             | No      | Parks on producers, joins threads                                                                 |
-| `collectErrors()`        | No      | Mutex lock                                                                                        |
+| `shutdown()`             | No      | Joins threads; a worker sleeps between looks at a cell a producer has not stored                  |
+| `collectErrors()`        | No      | Error mutex, no allocation                                                                        |
 
 #### ThreadPool vs ThreadPoolLockFree
 
 | Aspect       | ThreadPool                 | ThreadPoolLockFree           |
 | ------------ | -------------------------- | ---------------------------- |
 | Queue type   | `std::queue` (unbounded)   | `LockFreeQueue` (bounded)    |
-| Enqueue path | Mutex lock                 | No lock; may wake a worker   |
+| Enqueue path | Mutex lock; may allocate   | No lock; may wake a worker   |
 | Backpressure | No (queue grows)           | Yes (QUEUE_FULL status)      |
 | Memory       | Grows with load            | Fixed at construction        |
 | Best for     | Variable workloads, bursts | Predictable load, RT systems |
@@ -391,7 +438,7 @@ fixtures measure it for a given build. No figure here is a budget.
 ### LockFreeQueue
 
 **Header:** `LockFreeQueue.hpp`
-**Purpose:** Bounded lock-free MPMC queue using Vyukov's algorithm.
+**Purpose:** Bounded MPMC queue without locks, using Vyukov's algorithm.
 
 #### Key Types
 
@@ -399,32 +446,48 @@ fixtures measure it for a given build. No figure here is a budget.
 template <class T>
 class LockFreeQueue {
 public:
-  explicit LockFreeQueue(std::size_t capacity) noexcept;
+  explicit LockFreeQueue(std::size_t capacity);
   ~LockFreeQueue();
 
-  bool tryPush(const T& value) noexcept;
-  bool tryPush(T&& value) noexcept;
-  bool tryPop(T& out) noexcept;
-  std::size_t sizeApprox() const noexcept;
-  std::size_t capacity() const noexcept;
+  [[nodiscard]] bool tryPush(const T& value) noexcept;
+  [[nodiscard]] bool tryPush(T&& value) noexcept;
+  [[nodiscard]] bool tryPushOrdered(T&& value) noexcept;
+  [[nodiscard]] bool tryPop(T& out) noexcept;
+  [[nodiscard]] bool tryPopSoleConsumer(T& out) noexcept;
+  bool close() noexcept;
+  [[nodiscard]] bool closed() const noexcept;
+  [[nodiscard]] bool drained() const noexcept;
+  [[nodiscard]] std::size_t sizeApprox() const noexcept;
+  [[nodiscard]] std::size_t capacity() const noexcept;
 };
 ```
 
 #### RT-Safety
 
-| Method             | RT-Safe | Reason                                                                                |
-| ------------------ | ------- | ------------------------------------------------------------------------------------- |
-| `LockFreeQueue()`  | No      | Allocates buffer                                                                      |
-| `~LockFreeQueue()` | No      | Deallocates buffer                                                                    |
-| `tryPush()`        | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
-| `tryPop()`         | Depends | Lock-free, no allocation or syscall; no per-caller retry bound; runs `T`'s assignment |
-| `sizeApprox()`     | Yes     | Atomic loads                                                                          |
-| `capacity()`       | Yes     | Returns stored value                                                                  |
+| Method                 | RT-Safe | Reason                                                                           |
+| ---------------------- | ------- | -------------------------------------------------------------------------------- |
+| `LockFreeQueue()`      | No      | Allocates buffer                                                                 |
+| `~LockFreeQueue()`     | No      | Deallocates buffer                                                               |
+| `tryPush()`            | Depends | No allocation, lock or syscall; no per-caller retry bound; runs `T`'s assignment |
+| `tryPop()`             | Depends | No allocation, lock or syscall; no per-caller retry bound; runs `T`'s assignment |
+| `tryPushOrdered()`     | Depends | As `tryPush()`, the publication sequentially consistent                          |
+| `tryPopSoleConsumer()` | Yes     | No loop and no exchange; runs `T`'s move assignment                              |
+| `close()`              | Depends | Two atomic read-modify-writes, no loop in the source                             |
+| `closed()`             | Yes     | Atomic load                                                                      |
+| `drained()`            | Yes     | Two atomic loads                                                                 |
+| `sizeApprox()`         | Yes     | Atomic loads                                                                     |
+| `capacity()`           | Yes     | Returns stored value                                                             |
 
 #### Requirements
 
-- `T` must be move-constructible and move-assignable
-- Capacity >= 2 (rounded up to a power of two); the cells are 64-byte aligned, one per cache line
+- `T` must be default-constructible and move-assignable: every slot holds a `T` from
+  construction, and a push assigns into it
+- The constructor throws when the ring cannot be built: `std::bad_array_new_length` for a
+  capacity whose storage does not fit the address space, `std::bad_alloc` when the allocation
+  fails, and whatever `T`'s default constructor throws. Nothing is left allocated
+- The capacity is the request rounded up to a power of two, and at least two. Each cell is
+  64-byte aligned and a whole number of cache lines: one line for a `T` of up to 56 bytes
+  aligned to 8 or less
 - `sizeApprox()` may be read from any thread and never exceeds `capacity()`. It is the
   distance between the two cursors, which counts pushes and pops in flight: the element count
   when the queue is quiescent, and no promise that a pop succeeds
@@ -434,13 +497,25 @@ public:
   calls never wait, but a thread descheduled inside one can stop the others at its cell, so the
   queue is not lock-free in the strict sense. A caller that must not lose an element on a false
   return tries again
+- `close()` ends the producers' side in one step on the producer cursor: a push that claimed its
+  cell first stores its element, any other is refused from then on, and the elements already
+  pushed stay for the consumers. `drained()` turns true when the consumers have claimed every
+  cell claimed before the close, so an owner that must hand over everything accepted needs no
+  count of producers in flight. The first `close()` call returns true; a queue is not reopened
+- `tryPopSoleConsumer()` is `tryPop()` for a queue that one thread at a time consumes: with no
+  rival it needs no exchange on the consumer cursor, so it has no retry loop. Any number of
+  threads may still push. Two consumers at once, of which one uses this call, can take the same
+  element
+- `tryPushOrdered()` is for a producer that publishes and then reads another atomic to decide
+  whether a consumer needs waking: with the consumer's announcement and its `tryPop()` in the
+  same order, one of the two sides sees the other
 
 ---
 
 ### SPSCQueue
 
 **Header:** `SPSCQueue.hpp`
-**Purpose:** Optimized single-producer/single-consumer lock-free queue.
+**Purpose:** Single-producer/single-consumer queue in which neither side loops or waits.
 
 #### Key Types
 
@@ -448,15 +523,15 @@ public:
 template <class T>
 class SPSCQueue {
 public:
-  explicit SPSCQueue(std::size_t capacity) noexcept;
+  explicit SPSCQueue(std::size_t capacity);
   ~SPSCQueue();
 
-  bool tryPush(const T& value) noexcept;
-  bool tryPush(T&& value) noexcept;
-  bool tryPop(T& out) noexcept;
-  bool empty() const noexcept;
-  std::size_t sizeApprox() const noexcept;
-  std::size_t capacity() const noexcept;
+  [[nodiscard]] bool tryPush(const T& value) noexcept;
+  [[nodiscard]] bool tryPush(T&& value) noexcept;
+  [[nodiscard]] bool tryPop(T& out) noexcept;
+  [[nodiscard]] bool empty() const noexcept;
+  [[nodiscard]] std::size_t sizeApprox() const noexcept;
+  [[nodiscard]] std::size_t capacity() const noexcept;
 };
 ```
 
@@ -466,17 +541,24 @@ public:
 | -------------- | ------- | ---------------------- |
 | `SPSCQueue()`  | No      | Allocates buffer       |
 | `~SPSCQueue()` | No      | Deallocates buffer     |
-| `tryPush()`    | Yes     | Single-producer atomic |
-| `tryPop()`     | Yes     | Single-consumer atomic |
+| `tryPush()`    | Yes\*   | Single-producer atomic |
+| `tryPop()`     | Yes\*   | Single-consumer atomic |
 | `empty()`      | Yes     | Atomic loads           |
 | `sizeApprox()` | Yes     | Atomic loads           |
 | `capacity()`   | Yes     | Returns stored value   |
 
+\*When `T`'s assignment is: it runs inside the call.
+
 #### Requirements
 
 - Single producer thread, single consumer thread only
-- `T` must be move-constructible and move-assignable
+- `T` must be default-constructible and move-assignable: every slot holds a `T` from
+  construction, and a push assigns into it
+- The constructor throws when the ring cannot be built: `std::bad_array_new_length` for a
+  capacity whose storage does not fit the address space, `std::bad_alloc` when the allocation
+  fails, and whatever `T`'s default constructor throws. Nothing is left allocated
 - Elements are stored at `alignof(T)`, over-aligned types included
+- The capacity is the request rounded up to a power of two, and at least two
 - `sizeApprox()` may be read from any thread and never exceeds `capacity()`
 
 Each side keeps its last view of the other side's index beside its own and
@@ -489,7 +571,7 @@ other's cache line.
 ### RingBuffer
 
 **Header:** `RingBuffer.hpp`
-**Purpose:** High-performance single-threaded bounded queue with zero atomic overhead.
+**Purpose:** Single-thread bounded queue with no atomics.
 
 #### Key Types
 
@@ -497,17 +579,17 @@ other's cache line.
 template <class T>
 class RingBuffer {
 public:
-  explicit RingBuffer(std::size_t capacity) noexcept;
+  explicit RingBuffer(std::size_t capacity);
   ~RingBuffer();
 
-  bool tryPush(const T& value) noexcept;
-  bool tryPush(T&& value) noexcept;
-  bool tryPop(T& out) noexcept;
-  bool tryPeek(T& out) const noexcept;
-  bool empty() const noexcept;
-  bool full() const noexcept;
-  std::size_t size() const noexcept;
-  std::size_t capacity() const noexcept;
+  [[nodiscard]] bool tryPush(const T& value) noexcept;
+  [[nodiscard]] bool tryPush(T&& value) noexcept;
+  [[nodiscard]] bool tryPop(T& out) noexcept;
+  [[nodiscard]] bool tryPeek(T& out) const noexcept;
+  [[nodiscard]] bool empty() const noexcept;
+  [[nodiscard]] bool full() const noexcept;
+  [[nodiscard]] std::size_t size() const noexcept;
+  [[nodiscard]] std::size_t capacity() const noexcept;
   void clear() noexcept;
 };
 ```
@@ -518,21 +600,29 @@ public:
 | --------------- | ------- | -------------------- |
 | `RingBuffer()`  | No      | Allocates buffer     |
 | `~RingBuffer()` | No      | Deallocates buffer   |
-| `tryPush()`     | Yes     | No atomics, O(1)     |
-| `tryPop()`      | Yes     | No atomics, O(1)     |
-| `tryPeek()`     | Yes     | No atomics, O(1)     |
+| `tryPush()`     | Yes\*   | No atomics, O(1)     |
+| `tryPop()`      | Yes\*   | No atomics, O(1)     |
+| `tryPeek()`     | Yes\*   | No atomics, O(1)     |
 | `empty()`       | Yes     | Simple comparison    |
 | `full()`        | Yes     | Simple comparison    |
 | `size()`        | Yes     | Simple arithmetic    |
 | `capacity()`    | Yes     | Returns stored value |
 | `clear()`       | Yes     | Resets pointers      |
 
+\*When `T`'s assignment is: it runs inside the call.
+
 #### Requirements
 
 - **NOT thread-safe** - Single-thread access only
-- `T` must be move-constructible and move-assignable
+- `T` must be default-constructible and move-assignable: every slot holds a `T` from
+  construction, and a push assigns into it
+- The constructor throws when the ring cannot be built: `std::bad_array_new_length` for a
+  capacity whose storage does not fit the address space, `std::bad_alloc` when the allocation
+  fails, and whatever `T`'s default constructor throws. Nothing is left allocated
 - Elements are stored at `alignof(T)`, over-aligned types included
-- Capacity rounded up to power-of-two internally
+- One slot of the ring stays empty, so the capacity is one less than a power of two: the
+  smallest such value that holds the request and is at least three. A request of 1023 gives
+  1023; a request of 1024 gives 2047
 
 #### When to Use
 
@@ -553,7 +643,7 @@ public:
 ```cpp
 class Semaphore {
 public:
-  explicit Semaphore(std::size_t initialCount = 0) noexcept;
+  explicit Semaphore(std::size_t initial = 0) noexcept;
 
   void acquire();
   [[nodiscard]] bool tryAcquire();
@@ -566,14 +656,14 @@ public:
 
 #### RT-Safety
 
-| Method            | RT-Safe | Reason                                        |
-| ----------------- | ------- | --------------------------------------------- |
-| `Semaphore()`     | Yes     | No allocation                                 |
-| `acquire()`       | No      | May block (futex wait)                        |
-| `tryAcquire()`    | Depends | Lock-free CAS loop, no per-caller retry bound |
-| `tryAcquireFor()` | No      | Timed wait                                    |
-| `release()`       | Yes     | Atomic fetch_add + notify                     |
-| `count()`         | Yes     | Atomic load                                   |
+| Method            | RT-Safe | Reason                                                           |
+| ----------------- | ------- | ---------------------------------------------------------------- |
+| `Semaphore()`     | Yes     | No allocation                                                    |
+| `acquire()`       | No      | May block (futex wait)                                           |
+| `tryAcquire()`    | Depends | Compare-and-swap loop, no per-caller retry bound                 |
+| `tryAcquireFor()` | No      | Timed wait                                                       |
+| `release()`       | Depends | One atomic add and a load; a futex wake while a thread is parked |
+| `count()`         | Yes     | Atomic load                                                      |
 
 #### Requirements
 
@@ -598,28 +688,37 @@ class SpinLock {
 public:
   constexpr SpinLock() noexcept = default;
 
-  void lock() noexcept;
-  [[nodiscard]] bool tryLock() noexcept;
-  void unlock() noexcept;
-  [[nodiscard]] bool isLocked() const noexcept;
+  void lock() noexcept APEX_NONBLOCKING;
+  [[nodiscard]] bool tryLock() noexcept APEX_NONBLOCKING;
+  void unlock() noexcept APEX_NONBLOCKING;
+  [[nodiscard]] bool isLocked() const noexcept APEX_NONBLOCKING;
 };
 ```
 
+The class meets BasicLockable, so `std::lock_guard<SpinLock>` holds it.
+`isLocked()` is a reading for diagnostics: the answer can be stale when it
+returns.
+
 #### RT-Safety
 
-| Method       | RT-Safe | Reason                               |
-| ------------ | ------- | ------------------------------------ |
-| `SpinLock()` | Yes     | No allocation                        |
-| `lock()`     | Yes\*   | Busy-wait, bounded if contention low |
-| `tryLock()`  | Yes     | Single atomic operation              |
-| `unlock()`   | Yes     | Atomic clear                         |
-| `isLocked()` | Yes     | Atomic load                          |
+| Method       | RT-Safe | Reason                                                         |
+| ------------ | ------- | -------------------------------------------------------------- |
+| `SpinLock()` | Yes     | No allocation                                                  |
+| `lock()`     | Depends | Busy-wait with no bound of its own (see below)                 |
+| `tryLock()`  | Depends | One exchange; bounded where the target bounds an atomic update |
+| `unlock()`   | Yes     | Atomic store                                                   |
+| `isLocked()` | Yes     | Atomic load                                                    |
 
-\*Note: `lock()` spins indefinitely under high contention.
+`lock()` makes no system call and allocates nothing, but nothing bounds its
+wait. A holder that is descheduled keeps every waiter spinning until it runs
+again, and the lock is not fair: with two or more threads asking, a waiter can
+lose any number of releases to the others. On a real-time path use
+`tryLock()`, or `lock()` only where every holder stays on its CPU for the
+whole hold.
 
 #### Platform Optimizations
 
-- **x86/x64**: Uses `_mm_pause()` intrinsic
+- **x86/x64**: Uses the `pause` instruction (`__builtin_ia32_pause()`)
 - **ARM64**: Uses `yield` instruction
 - **Other**: Falls back to spin-only loop
 
@@ -655,19 +754,19 @@ later callers, which must be known to be finished.
 
 #### RT-Safety
 
-| Method            | RT-Safe | Reason                                                                    |
-| ----------------- | ------- | ------------------------------------------------------------------------- |
-| `Latch()`         | Yes     | No allocation                                                             |
-| `countDown()`     | No      | Mutex lock, CV notify                                                     |
-| `tryWait()`       | No\*    | One atomic load while the count is nonzero; a true result takes the mutex |
-| `wait()`          | No      | May block on CV                                                           |
-| `waitFor()`       | No      | Mutex lock, timed wait                                                    |
-| `arriveAndWait()` | No      | Mutex lock, may block                                                     |
-| `count()`         | Yes     | Single atomic load                                                        |
+| Method            | RT-Safe | Reason                                                                      |
+| ----------------- | ------- | --------------------------------------------------------------------------- |
+| `Latch()`         | Depends | Member initialisation: no allocation or system call with libstdc++ on glibc |
+| `countDown()`     | No      | Mutex lock, CV notify                                                       |
+| `tryWait()`       | Depends | One atomic load while the count is nonzero; a true result takes the mutex   |
+| `wait()`          | No      | May block on CV                                                             |
+| `waitFor()`       | No      | Mutex lock, timed wait                                                      |
+| `arriveAndWait()` | No      | Mutex lock, may block                                                       |
+| `count()`         | Yes     | Single atomic load                                                          |
 
-\*Note: the not-ready path is one atomic load. The mutex a true result takes
-is shared with every other call on the latch, and acquiring it may block for
-as long as any holder is scheduled out; a true `tryWait()` is not RT-safe.
+The not-ready path of `tryWait()` is one atomic load. The mutex a true result
+takes is shared with every other call on the latch, and acquiring it may block
+for as long as any holder is scheduled out; a true `tryWait()` is not RT-safe.
 
 ---
 
@@ -698,30 +797,95 @@ lowers the participant count from the next phase on, and `expected()`
 reports that next-phase count. A timed-out `arriveAndWaitFor()` withdraws
 its arrival, so the barrier stays usable and a retry is one new arrival.
 
+Destroy a barrier only once every arrival call on it has returned: the
+arrival that completes a phase wakes the others after it has released the
+mutex, so a participant that has returned, or a reader of `generation()`,
+is not the last thread inside it. Join the participants first. A `Latch`
+is the primitive whose waiter may destroy it on return.
+
+The timed waits of `Semaphore`, `Latch` and `Barrier` take their deadline
+from `deadlineAfter()` (`Deadline.hpp`): a timeout too long to add to the
+steady clock, a duration's largest value for instance, waits until the
+clock's last instant instead of overflowing into the past.
+
 #### RT-Safety
 
-| Method               | RT-Safe | Reason                |
-| -------------------- | ------- | --------------------- |
-| `Barrier()`          | Yes     | No allocation         |
-| `arriveAndWait()`    | No      | Mutex lock, may block |
-| `arriveAndWaitFor()` | No      | Timed wait            |
-| `arriveAndDrop()`    | No      | Mutex lock            |
-| `expected()`         | Yes     | Atomic load           |
-| `generation()`       | Yes     | Atomic load           |
+| Method               | RT-Safe | Reason                                                                      |
+| -------------------- | ------- | --------------------------------------------------------------------------- |
+| `Barrier()`          | Depends | Member initialisation: no allocation or system call with libstdc++ on glibc |
+| `arriveAndWait()`    | No      | Mutex lock, may block                                                       |
+| `arriveAndWaitFor()` | No      | Timed wait                                                                  |
+| `arriveAndDrop()`    | No      | Mutex lock; wakes the waiters when it completes a phase                     |
+| `expected()`         | Yes     | Atomic load                                                                 |
+| `generation()`       | Yes     | Atomic load                                                                 |
+
+---
+
+### ThreadConfig
+
+**Header:** `ThreadConfig.hpp`
+**Purpose:** A thread's scheduling policy, priority and CPU affinity, applied once at its start.
+
+#### Key Types
+
+```cpp
+struct ThreadConfig {
+  std::int8_t policy{0};                ///< SCHED_OTHER (0), SCHED_FIFO (1) or SCHED_RR (2).
+  std::int8_t priority{0};              ///< 0 for SCHED_OTHER, 1 to 99 for the real-time policies.
+  std::vector<std::uint8_t> affinity{}; ///< CPUs the thread may run on; empty leaves it unpinned.
+};
+
+bool applyThreadConfig(const ThreadConfig& config, const char* threadName = nullptr) noexcept;
+long setThreadTimerSlackNs(unsigned long slackNs) noexcept;
+
+class WorkerSignalScope {
+public:
+  WorkerSignalScope() noexcept;
+  ~WorkerSignalScope() noexcept;
+};
+```
+
+`applyThreadConfig()` acts on the calling thread: it sets the name, then
+the affinity, then the policy with its priority, and returns false when any
+of them was refused. Each is applied on its own, so a false return leaves
+the others in force. A real-time policy needs `CAP_SYS_NICE`; a name is at
+most 15 characters on Linux; a default configuration (policy and priority
+zero, no affinity, no name) makes no system call.
+
+`setThreadTimerSlackNs()` sets how far the kernel may delay the calling
+thread's timed wakes to group them with others: 50 microseconds by default
+under an ordinary policy, nothing under a real-time one. One nanosecond is
+the smallest value; zero restores the default. It returns the previous
+value, or -1 where the platform has no such control (anything but Linux).
+
+A `WorkerSignalScope` blocks SIGINT, SIGTERM, SIGQUIT, SIGHUP and SIGPIPE
+on the calling thread while it lives and restores the earlier mask when it
+ends. A thread created inside the scope inherits the blocked set, so it
+never takes a shutdown signal the process handles elsewhere. Both pools
+create their workers this way.
+
+#### RT-Safety
+
+| Function                  | RT-Safe | Reason                                   |
+| ------------------------- | ------- | ---------------------------------------- |
+| `applyThreadConfig()`     | No      | One system call per setting it applies   |
+| `setThreadTimerSlackNs()` | No      | Two system calls                         |
+| `WorkerSignalScope`       | No      | One system call to block, one to restore |
 
 ---
 
 ### Shared parts
 
-Three headers hold what the pools and the queues have in common. They are
+These headers hold what the pools and the queues have in common. They are
 installed with the library and included by the headers above; a user of a
 pool or a queue does not include them directly.
 
-| Header            | Holds                                                                                                                              |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `PoolConfig` and `PoolBase`: worker start-up and joining, the in-flight tally, the error queue, queries |
-| `RingIndex.hpp`   | `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)      |
-| `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it               |
+| Header            | Holds                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `PoolBase.hpp`    | `PoolStatus`, `TaskError`, `TaskErrors`, `PoolConfig` (the workers' `ThreadConfig`) and `PoolBase`: worker start-up and joining, the record of failed tasks, queries; `WorkerTally` (one worker's started and finished counts) and `anyTaskInFlight()` (the sweep over them behind `threadsRunning()`) |
+| `RingIndex.hpp`   | `nextPowerOfTwo()`, `ringSlots()` (slot count for a requested capacity) and `ringOccupancy()` (bounded distance between two free-running cursors)                                                                                                                                                      |
+| `Deadline.hpp`    | `deadlineAfter()`: the steady-clock instant a timed wait ends at, saturating where the timeout does not fit the clock                                                                                                                                                                                  |
+| `RingStorage.hpp` | `RingStorage<Slot>`: the queues' slot array at the slot type's alignment, slots built up front and destroyed with it                                                                                                                                                                                   |
 
 `threadsRunning()` sums every worker's finished count and then every
 started count, and reports a task in flight when the sums differ. A task
@@ -729,7 +893,7 @@ that runs from before the first read to after the last is reported once its
 start is visible to the caller, however work hands over between workers
 during the call; a task queued and not yet taken by a worker is not in
 flight. It is an activity reading, not a completion handshake: closing
-admission and joining the workers is what ends a pool's work.
+the pool and joining the workers is what ends a pool's work.
 
 ---
 
@@ -753,7 +917,8 @@ template <typename Ret, typename... Args> struct Delegate; // Ret(void*, Args...
 // + void specialization and makeDelegate(fn, ctx)
 ```
 
-**RT-Safety:** Fully RT-safe. No allocation, constexpr-compatible.
+**RT-Safety:** RT-safe to hold, copy and test: no allocation, constexpr-compatible.
+A call is one indirect call, RT-safe when the function it points to is.
 
 **MCU subset:** the delegate types are the concurrency library's freestanding
 core, shipped as the `utilities_concurrency_mcu` interface library
@@ -788,6 +953,9 @@ struct alignas(CACHE_LINE_SIZE) AlignCl {
 
 ## 5. Common Patterns
 
+Each block compiles as shown after the library's headers and
+`using namespace apex::concurrency;`.
+
 ### Task with Context
 
 ```cpp
@@ -802,27 +970,36 @@ std::uint8_t processWork(void* ctx) noexcept {
   return 0;
 }
 
-WorkItem work{42, 0};
-pool.enqueueTask("process", DelegateU8{processWork, &work});
+int doubled(int input) {
+  WorkItem work{input, 0}; // outlives the task: the pool keeps only the pointer
+  ThreadPool pool(2);
+  pool.enqueueTask("process", DelegateU8{processWork, &work});
+  pool.shutdown(); // every queued task has run
+  return work.output;
+}
 ```
 
 ### Producer-Consumer with SPSCQueue
 
 ```cpp
+struct Message {
+  int id{0};
+};
+
 SPSCQueue<Message> queue(256);
+std::atomic<bool> running{true};
 
 // Producer thread (one only)
-void producer() {
-  Message msg{...};
-  while (!queue.tryPush(std::move(msg))) {
-    // Queue full, retry or handle backpressure
+void produce(const Message& msg) {
+  while (!queue.tryPush(msg)) {
+    // Full: retry, drop or count, as the producer's deadline allows
   }
 }
 
 // Consumer thread (one only)
-void consumer() {
+void consume(void (*process)(const Message&)) {
   Message msg;
-  while (running) {
+  while (running.load(std::memory_order_relaxed)) {
     if (queue.tryPop(msg)) {
       process(msg);
     }
@@ -833,59 +1010,72 @@ void consumer() {
 ### Resource Pool with Semaphore
 
 ```cpp
-Semaphore pool(4); // 4 resources available
+Semaphore permits(4); // four resources
 
 void useResource() {
-  pool.acquire();       // Wait for available resource
-  // ... use resource ...
-  pool.release();       // Return resource to pool
+  permits.acquire(); // blocks until one is free
+  // ... use the resource ...
+  permits.release();
 }
 
-// With timeout
-if (pool.tryAcquireFor(std::chrono::milliseconds(100))) {
-  // Got resource within timeout
-  pool.release();
-} else {
-  // Timeout, handle gracefully
+bool useResourceWithin(std::chrono::milliseconds limit) {
+  if (!permits.tryAcquireFor(limit)) {
+    return false; // none came free in time
+  }
+  // ... use the resource ...
+  permits.release();
+  return true;
 }
 ```
 
 ### Worker Coordination with Latch
 
 ```cpp
-Latch startGate(1);   // Signal for workers to start
-Latch doneGate(4);    // Wait for 4 workers to finish
+void runWorkers() {
+  Latch start(1); // opened once, by this thread
+  Latch done(4);  // counted down once by each worker
 
-void worker() {
-  startGate.wait();   // Wait for start signal
-  // ... do work ...
-  doneGate.countDown(); // Signal completion
-}
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&start, &done]() {
+      start.wait();
+      // ... do work ...
+      done.countDown();
+    });
+  }
 
-// Main thread
-for (int i = 0; i < 4; ++i) {
-  std::thread(worker).detach();
+  start.countDown(); // release the workers together
+  done.wait();       // all four have finished their work
+  for (auto& worker : workers) {
+    worker.join();
+  }
 }
-startGate.countDown();  // Release workers
-doneGate.wait();        // Wait for all to finish
 ```
 
 ### Phased Computation with Barrier
 
 ```cpp
-Barrier barrier(4); // 4 threads
+constexpr int WORKERS = 4;
+constexpr int PHASES = 3;
 
-void worker(int id, std::vector<int>& data) {
-  for (int phase = 0; phase < NUM_PHASES; ++phase) {
-    // Phase 1: Update local portion
-    data[id] = compute(phase);
+void runPhases(std::array<int, WORKERS>& data) {
+  Barrier barrier(WORKERS);
 
-    barrier.arriveAndWait(); // Sync: all threads updated
+  std::vector<std::thread> workers;
+  for (int id = 0; id < WORKERS; ++id) {
+    workers.emplace_back([&barrier, &data, id]() {
+      for (int phase = 0; phase < PHASES; ++phase) {
+        data[id] += phase;       // write this worker's own element
+        barrier.arriveAndWait(); // every element is written
 
-    // Phase 2: Read neighbors' data
-    int sum = data[(id + 1) % 4] + data[(id + 3) % 4];
-
-    barrier.arriveAndWait(); // Sync before next phase
+        const int SUM = data[(id + 1) % WORKERS] + data[(id + 3) % WORKERS];
+        static_cast<void>(SUM);  // read the neighbours: nobody writes now
+        barrier.arriveAndWait(); // every worker has read
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join(); // before the barrier is destroyed
   }
 }
 ```
@@ -897,7 +1087,7 @@ SpinLock lock;
 int counter = 0;
 
 void incrementCounter() {
-  std::lock_guard<SpinLock> guard(lock);
+  const std::lock_guard<SpinLock> GUARD(lock);
   ++counter;
 }
 ```
@@ -905,59 +1095,66 @@ void incrementCounter() {
 ### Lock-Free Pool with Backpressure
 
 ```cpp
-ThreadPoolLockFree pool(4, 256); // 4 workers, 256 task queue capacity
-std::atomic<int> counter{0};
-
-auto task = DelegateU8{
-  [](void* ctx) noexcept -> std::uint8_t {
-    auto* c = static_cast<std::atomic<int>*>(ctx);
-    c->fetch_add(1, std::memory_order_relaxed);
-    return 0;
-  },
-  &counter
-};
-
-// Enqueue with backpressure handling
-for (int i = 0; i < TASK_COUNT; ++i) {
-  PoolStatus status = pool.tryEnqueue("work", task);
-  if (status == PoolStatus::QUEUE_FULL) {
-    // Queue full - apply backpressure
-    // Option 1: Retry after brief wait
-    std::this_thread::yield();
-    --i;
-    // Option 2: Drop task and count
-    // Option 3: Block until space available
-  }
+std::uint8_t countOne(void* ctx) noexcept {
+  static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_relaxed);
+  return 0;
 }
 
-pool.shutdown();
+int runCounted(int tasks) {
+  std::atomic<int> counter{0};
+  ThreadPoolLockFree pool(4, 256); // four workers, 256 queued tasks at most
+
+  for (int i = 0; i < tasks; ++i) {
+    // QUEUE_FULL is the backpressure signal. This producer yields and tries
+    // again; one with a deadline drops the task and counts the drop instead.
+    while (pool.tryEnqueue("count", DelegateU8{countOne, &counter}) == PoolStatus::QUEUE_FULL) {
+      std::this_thread::yield();
+    }
+  }
+
+  pool.shutdown(); // every accepted task has run
+  return counter.load();
+}
+```
+
+### Real-Time Workers
+
+```cpp
+bool startControlPool() {
+  PoolConfig config;
+  config.policy = SCHED_FIFO;
+  config.priority = 80;
+  config.affinity = {2, 3}; // every worker may run on CPUs 2 and 3
+
+  ThreadPoolLockFree pool(2, 256, config);
+  if (!pool.isValid()) {
+    return false; // a worker could not start
+  }
+  // A refused setting does not stop a worker: it runs with the settings that
+  // did apply. SCHED_FIFO is refused without CAP_SYS_NICE.
+  return pool.workerConfigFailures() == 0;
+}
 ```
 
 ### Error Collection
 
 ```cpp
-ThreadPool pool(4);
+std::uint8_t failWithSeven(void*) noexcept { return 7; }
 
-// ... enqueue tasks ...
+void reportErrors() {
+  ThreadPool pool(4);
+  pool.enqueueTask("sensor-read", DelegateU8{failWithSeven, nullptr});
+  pool.shutdown(); // every task has run, so every failure is recorded
 
-// After tasks complete
-auto errors = pool.collectErrors();
-while (!errors.empty()) {
-  const auto& ERR = errors.front();
-  fmt::print("Task '{}' failed with code {}\n", ERR.label, ERR.errorCode);
-  errors.pop();
+  const TaskErrors ERRORS = pool.collectErrors();
+  for (std::size_t i = 0; i < ERRORS.count; ++i) {
+    const TaskError& ERR = ERRORS.errors[i];
+    fmt::print("Task '{}' failed with code {}\n", ERR.label, ERR.errorCode);
+  }
+  if (ERRORS.dropped != 0) {
+    fmt::print("{} more tasks failed\n", ERRORS.dropped);
+  }
 }
-```
-
-### Graceful Shutdown
-
-```cpp
-ThreadPool pool(4);
-
-// ... enqueue tasks ...
-
-// Wait for completion and shutdown
-pool.shutdown(); // Drains queue, joins workers
 ```
 
 ---
@@ -965,121 +1162,164 @@ pool.shutdown(); // Drains queue, joins workers
 ## 6. Performance
 
 Figures from the module's benchmark on a Jetson AGX Thor (14 aarch64 cores,
-Linux 6.8, release build), cores pinned and clocks locked, as of
-[#191](https://github.com/apexedgesystems/apex_csf/pull/191). Each is the
-median of six runs of 15 repeats; CV is the variation within a run. They
-describe that host and build. No figure here is a budget.
+Linux 6.8, GCC 13 release build), cores pinned and clocks locked, measured
+2026-12-06. Each is the median of six runs of 15 repeats. They describe
+that host and build. No figure here is a budget.
 
 ### One thread
 
-| Operation                               | Time    | Rate   | CV   |
-| --------------------------------------- | ------- | ------ | ---- |
-| `RingBuffer` push and pop               | 2.9 ns  | 346M/s | 0.1% |
-| `SPSCQueue` push and pop                | 8.5 ns  | 117M/s | 0.1% |
-| `LockFreeQueue` push and pop            | 26.6 ns | 38M/s  | 0.1% |
-| `SpinLock` lock and unlock              | 10.9 ns | 92M/s  | 0.1% |
-| `Semaphore` tryAcquire and release      | 23 ns   | 43M/s  | 0.4% |
-| `Latch::tryWait()` on a triggered latch | 8.6 ns  | 117M/s | 0.1% |
-| `Barrier::generation()`                 | 2.3 ns  | 433M/s | 0.1% |
+| Operation                               | Time    | Rate   | CV     |
+| --------------------------------------- | ------- | ------ | ------ |
+| `RingBuffer` push and pop               | 2.9 ns  | 342M/s | 0.1%   |
+| `SPSCQueue` push and pop                | 8.5 ns  | 118M/s | < 0.1% |
+| `LockFreeQueue` push and pop            | 27.2 ns | 37M/s  | 0.1%   |
+| `SpinLock` lock and unlock              | 10.7 ns | 93M/s  | < 0.1% |
+| `Semaphore` tryAcquire and release      | 19.1 ns | 52M/s  | < 0.1% |
+| `Latch::tryWait()` on a triggered latch | 8.3 ns  | 120M/s | 0.1%   |
 
-`Latch::tryWait()` on a triggered latch takes the mutex; on a latch that is
-still counting it is one atomic load.
+CV is the variation within a run. Each figure includes the benchmark's own
+call, 1.0 ns. `Latch::tryWait()` on a triggered latch takes the mutex; on a
+latch that is still counting it is one atomic load.
 
 ### Between threads
 
-| Operation                                                | Time   | CV   |
-| -------------------------------------------------------- | ------ | ---- |
-| `SPSCQueue`, one item from producer to consumer          | 11 ns  | 2.7% |
-| `LockFreeQueue` push and pop, four threads contending    | 285 ns | 3.4% |
-| `SpinLock` lock and unlock, four threads contending      | 87 ns  | 4.2% |
-| `Semaphore` with four permits, four threads contending   | 100 ns | 3.3% |
-| `Latch`, a round of four threads arriving and released   | 8.8 us | 0.2% |
-| `Barrier`, a phase of four threads arriving and released | 6.6 us | 1.8% |
+| Operation                                                     | Time    | Lowest and highest run |
+| ------------------------------------------------------------- | ------- | ---------------------- |
+| `SPSCQueue`, per item, a producer and a consumer              | 12.1 ns | 11.2 to 13.2 ns        |
+| `LockFreeQueue` push and pop, four threads                    | 974 ns  | 909 ns to 1.08 us      |
+| `SpinLock` lock and unlock, four threads                      | 157 ns  | 153 to 168 ns          |
+| `std::mutex` lock and unlock, four threads                    | 648 ns  | 504 ns to 1.01 us      |
+| `Semaphore` tryAcquire and release, two permits, four threads | 58.7 ns | 47.3 to 78.9 ns        |
+| `Semaphore` hand-off, there and back between two threads      | 558 ns  | 413 to 808 ns          |
+| `Latch`, a round of four threads arriving and released        | 8.9 us  | 8.5 to 8.9 us          |
+| `Barrier`, a phase of four threads arriving and released      | 7.1 us  | 6.7 to 7.9 us          |
 
-The `LockFreeQueue` row is the level of the runs in which the four threads
-overlap. In about a third of the runs they do not, and those read 20 to 30
-ns.
+The four-thread rows are one thread's time per operation while all four
+run it without pause; the threads are running before the measurement
+starts. The `SPSCQueue` row is the time per item with the items back to
+back, a rate and not the delay of one item. The `Semaphore` row with two
+permits is the time per try: a try that finds no permit returns at once.
+The `std::mutex` row is the lock a caller would use in the `SpinLock`'s
+place, around the same single increment. These rows move more from run to
+run than within one, so the table gives the runs' range.
 
 ### Task dispatch
 
 | Measure                                                   | ThreadPool | ThreadPoolLockFree |
 | --------------------------------------------------------- | ---------- | ------------------ |
-| Enqueue, every worker busy                                | 31 ns      | 37 ns              |
-| Enqueue to the task's first instruction, worker asleep    | 4.7 us     | 4.4 us             |
-| Wall time per queued task, one worker                     | 27 ns      | 15 ns              |
-| Wall time per queued task, four workers sharing the queue | 223 ns     | 84 ns              |
+| Enqueue, every worker busy                                | 28 ns      | 16 ns              |
+| Enqueue, one of four producers, every worker busy         | 1.0 us     | 622 ns             |
+| Enqueue the full ring refuses                             | n/a        | 2.9 ns             |
+| Enqueue to the task's first instruction, worker asleep    | 4.7 us     | 4.6 us             |
+| Wall time per queued task, one worker                     | 26 ns      | 15 ns              |
+| Wall time per queued task, four workers sharing the queue | 219 ns     | 82 ns              |
 
 The tasks do nothing, so the last two rows are the pool's own cost per
 task, in wall time from the first task taken to the last one finished.
 Four workers draining empty tasks contend for the queue and move fewer
 tasks per second than one; with tasks that do work, the queue is a small
-share of each. The mutex pool's enqueue is the cheaper of the two while it
-does not allocate or wait for the lock; the lock-free pool's enqueue never
-does either.
+share of each. The mutex pool's enqueue figures include its queue growing
+through the measurement: with libstdc++ the queue allocates a block for
+every 21 tasks. The lock-free pool's enqueue neither allocates nor waits
+for a lock.
 
 | `threadsRunning()`                                 | Time                  |
 | -------------------------------------------------- | --------------------- |
-| Workers parked: one, four, sixteen workers         | 2.3 ns, 5.4 ns, 15 ns |
-| Four task chains running on four workers meanwhile | 12 ns                 |
+| Workers parked: one, four, sixteen workers         | 2.3 ns, 4.6 ns, 14 ns |
+| Four task chains running on four workers meanwhile | 14 ns (10 to 18 ns)   |
 
 The query reads two counts per worker, so its cost grows with the worker
 count; that is the price of each task no longer writing a line all workers
 share. A caller pays it once per look, not per task.
 
-The benchmark also has an enqueue case with live workers
-(`EnqueueToLiveWorkers`). Its figure follows the relative speed of the
-producer and the workers, not the cost of an enqueue, and has no row here.
-
 ### Footprint
 
-| Object               | Size                                                                     |
-| -------------------- | ------------------------------------------------------------------------ |
-| `RingBuffer<T>`      | 48 bytes, 16-byte aligned, and one `T` per slot                          |
-| `SPSCQueue<T>`       | Three cache lines (192 bytes) and one `T` per slot                       |
-| `LockFreeQueue<T>`   | Three cache lines and one 64-byte cell per slot (for `T` up to 56 bytes) |
-| `ThreadPool`         | 512 bytes, 64 bytes per worker, and its `std::queue` as it grows         |
-| `ThreadPoolLockFree` | 576 bytes, 64 bytes per worker, and 64 bytes per slot of its ring        |
-| `SpinLock`           | 1 byte                                                                   |
-| `Semaphore`          | 8 bytes                                                                  |
-| `Latch`, `Barrier`   | 96 and 112 bytes (a mutex, a condition variable and their counts)        |
+| Object               | Size                                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------- |
+| `RingBuffer<T>`      | 48 bytes, 16-byte aligned, and one `T` per slot                                                     |
+| `SPSCQueue<T>`       | Three cache lines (192 bytes) and one `T` per slot                                                  |
+| `LockFreeQueue<T>`   | Three cache lines and one 64-byte cell per slot (for `T` up to 56 bytes aligned to 8 or less)       |
+| `ThreadPool`         | 640 bytes, 72 bytes and a thread stack per worker, and its `std::queue` as it grows                 |
+| `ThreadPoolLockFree` | 704 bytes, 72 bytes and a thread stack per worker, and 64 bytes per slot of its ring                |
+| `SpinLock`           | 1 byte                                                                                              |
+| `Semaphore`          | 8 bytes                                                                                             |
+| `Latch`, `Barrier`   | 96 and 112 bytes on x86-64, 104 and 120 on aarch64 (a mutex, a condition variable and their counts) |
 
 Slot counts are the requested capacity rounded up to a power of two;
-`RingBuffer` keeps one slot empty. Object sizes are for x86-64 and aarch64
-Linux with glibc.
+`RingBuffer` rounds up one more than the request, because it keeps one slot
+empty. Object sizes are for x86-64 and aarch64 Linux with glibc and
+libstdc++, and are the same on both except where the row says otherwise.
 
 ---
 
 ## 7. Real-Time Considerations
 
+### Labels
+
+Every function's header comment carries one of these labels:
+
+| Label           | Meaning                                                                                             |
+| --------------- | --------------------------------------------------------------------------------------------------- |
+| **RT-safe**     | No allocation, lock or system call, and a bound on its work that other threads cannot stretch       |
+| **RT-CAUTION**  | May make a system call on first use                                                                 |
+| **RT-DEPENDS**  | Bounded only under the condition the label states: the target, the build, the path or other threads |
+| **NOT RT-safe** | Allocates, blocks or makes a system call on its ordinary path                                       |
+
+"RT-safe when X is" marks a call that adds nothing unbounded of its own and
+runs X inside it: the element type's assignment in a queue, the function a
+delegate points to.
+
+### Atomic updates
+
+Several RT-DEPENDS labels say a call is as bounded as the target makes an
+atomic update. Such a call's own work is an atomic read-modify-write: an
+exchange (`SpinLock`), an add (`Semaphore::release()`, the lock-free pool's
+wake word) or a compare-exchange (`LockFreeQueue`,
+`Semaphore::tryAcquire()`). On x86-64, and on AArch64 with the LSE
+instructions (Armv8.1 and later), each is one instruction. On AArch64 without
+LSE, the Raspberry Pi 4 among them, each is an exclusive load and store
+repeated until the store succeeds, with no per-caller bound on the repeats
+while other threads write the same word. A build that does not fix the
+instruction set calls a helper that chooses between the two forms on the
+running CPU.
+
 ### RT-Safe Components
 
-- **RingBuffer::tryPush/tryPop/tryPeek** - No atomics, O(1) operations
-- **SPSCQueue::tryPush/tryPop** - Lock-free, single producer/consumer
-- **SpinLock::tryLock/unlock** - Atomic operations only
-- **Semaphore::release/count** - Atomic operations (`release()` then notifies any waiter)
-- **Latch::count** - Atomic load only; `tryWait()` is one load while the count is nonzero and takes the mutex once it is zero
+- **RingBuffer::tryPush/tryPop/tryPeek** - No atomics, O(1) operations, when `T`'s assignment is RT-safe
+- **SPSCQueue::tryPush/tryPop** - One atomic load and store, no read-modify-write, when `T`'s assignment is RT-safe
+- **LockFreeQueue::tryPopSoleConsumer** - Loads and stores only, when `T`'s move assignment is RT-safe
+- **SpinLock::unlock/isLocked** - One atomic store or load
+- **Semaphore::count** - Atomic load only
+- **Latch::count** - Atomic load only
 - **Barrier::expected/generation** - Atomic load only
-- **DelegateU8** - No allocation, direct function call
+- **DelegateU8 / Delegate** - No allocation; a call is one indirect call, RT-safe when its function is
 - **cache::AlignCl** - Compile-time alignment only
-- **ThreadPool / ThreadPoolLockFree::hasErrors** - Single atomic load
+- **ThreadPool / ThreadPoolLockFree::isValid/workerCount/workerConfigFailures/hasErrors** - Single atomic load
 - **ThreadPool / ThreadPoolLockFree::threadsRunning** - Two atomic loads per worker, no lock
 
 ### RT-Dependent Components
 
-- **LockFreeQueue::tryPush/tryPop** - Lock-free, with no allocation, lock or syscall. The compare-and-swap loop has no per-caller retry bound: a competing producer or consumer, or a spurious failure of the weak exchange, sends the call round again. The call runs `T`'s assignment and needs a lock-free `std::atomic<std::size_t>`
-- **Semaphore::tryAcquire** - Lock-free compare-and-swap loop with no per-caller retry bound while other threads take or return permits
-- **ThreadPoolLockFree::tryEnqueue/enqueueTask** - No allocation and no pool mutex: three atomic read-modify-writes (enter admission, advance the wake generation, leave) around a lock-free queue push. Waking an idle worker issues a futex syscall, and the push has no per-caller retry bound
+- **LockFreeQueue::tryPush/tryPop** - No allocation, lock or syscall, and no wait on another thread. The compare-and-swap loop has no per-caller retry bound: a competing producer or consumer, or a spurious failure of the weak exchange, sends the call round again. The call runs `T`'s assignment and needs a lock-free `std::atomic<std::size_t>`
+- **LockFreeQueue::close** - Two atomic updates, no loop in the source
+- **Semaphore::tryAcquire** - Compare-and-swap loop with no per-caller retry bound while other threads take or return permits
+- **Semaphore::release** - One atomic add and a load; a futex wake, a system call, while a thread is parked in `acquire()`
+- **SpinLock::lock** - No system call or allocation, and no bound of its own on the wait: not fair, and a descheduled holder keeps every waiter spinning
+- **SpinLock::tryLock** - One exchange, no loop in the source
+- **Latch::tryWait** - One atomic load while the count is nonzero; a true result takes the mutex
+- **Latch / Barrier construction** - Member initialisation only where the standard library builds its mutex and condition variable in place, as libstdc++ does on glibc
+- **ThreadPoolLockFree::tryEnqueue/enqueueTask** - No allocation and no pool mutex: a `LockFreeQueue` push and one atomic load while every worker is busy. For an idle worker the call also advances the wake generation and issues a futex syscall. The push has no per-caller retry bound
 
 ### NOT RT-Safe Components
 
-- **ThreadPool construction/destruction** - Thread creation/joining
+- **ThreadPool construction/destruction/shutdown** - Thread creation/joining
 - **ThreadPool::enqueueTask/tryEnqueue** - Mutex lock, std::queue allocation
-- **ThreadPoolLockFree construction/destruction** - Thread creation, queue allocation
-- **ThreadPoolLockFree::collectErrors** - Mutex lock
+- **ThreadPoolLockFree construction/destruction/shutdown** - Thread creation and joining, queue allocation
+- **ThreadPool / ThreadPoolLockFree::collectErrors** - Error mutex (a worker holds it while it records a failure); no allocation
 - **RingBuffer/LockFreeQueue/SPSCQueue construction/destruction** - Buffer allocation
 - **Semaphore::acquire/tryAcquireFor** - May block
-- **Latch::countDown/wait/arriveAndWait** - Mutex lock, may block
-- **Barrier::arriveAndWait/arriveAndDrop** - Mutex lock, may block
+- **Latch::countDown/wait/waitFor/arriveAndWait** - Mutex lock; the waits block, and the last count-down wakes the waiters
+- **Barrier::arriveAndWait/arriveAndWaitFor/arriveAndDrop** - Mutex lock; the waits block, and the arrival that completes a phase wakes the waiters
+- **applyThreadConfig / setThreadTimerSlackNs / WorkerSignalScope** - System calls
 
 ### Recommendations
 
@@ -1087,9 +1327,9 @@ Linux with glibc.
 2. **Use RingBuffer for single-threaded RT paths** - Zero synchronization overhead
 3. **Use SPSCQueue for dedicated producer/consumer** - Minimal atomic overhead
 4. **Use ThreadPoolLockFree for RT task dispatch** - No lock or allocation on enqueue, bounded queue; see its RT-safety table for the wake syscall
-5. **Use lock-free tryPush/tryPop for RT paths** - Avoid blocking operations
-6. **SpinLock for very short critical sections** - Only when contention is low
-7. **Size queues appropriately** - Prevent allocation during operation
+5. **Use the queues' `tryPush`/`tryPop` on RT paths** - They never block
+6. **SpinLock for very short critical sections** - Only where every holder stays on its CPU for the whole hold; `tryLock()` on a real-time path
+7. **Size the bounded queues for the worst burst** - A full queue refuses the push; nothing grows after construction
 8. **Profile under load** - Measure latency distributions
 
 ---
@@ -1097,11 +1337,15 @@ Linux with glibc.
 ## 8. Building
 
 ```bash
-# Build the library
+# The library is built with the rest of the tree
 docker compose run --rm -T dev-cuda make debug
-
-# The library is built as part of the utilities module
 ```
+
+A consumer names `utilities_concurrency` among its target's dependencies and
+includes the headers by repository path
+(`src/utilities/concurrency/inc/<Header>.hpp`). Code that must also build
+for a microcontroller and needs only the delegates depends on
+`utilities_concurrency_mcu` instead.
 
 ---
 
@@ -1113,31 +1357,51 @@ docker compose run --rm -T dev-cuda make debug
 
 # Run concurrency tests
 docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -L concurrency
+
+# Benchmarks are not part of ctest: build release, then run the binary
+docker compose run --rm -T dev-cuda make release
+docker compose run --rm -T dev-cuda ./build/hosted-x86_64-release/bin/ptests/Concurrency_PTEST --repeats 15 --csv results.csv
 ```
 
 ### Test Organization
 
-| Module               | Test File                      | Coverage                                            |
-| -------------------- | ------------------------------ | --------------------------------------------------- |
-| Both pools           | `PoolContract_uTest.cpp`       | Lifecycle, task execution, errors, worker identity  |
-| PoolBase             | `PoolBase_uTest.cpp`           | In-flight sweep, one tally per worker, error record |
-| ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | Capacity, producers, admission, wake and shutdown   |
-| ThreadConfig         | `ThreadConfig_uTest.cpp`       | Affinity, name, refused settings, timer slack       |
-| LockFreeQueue        | `LockFreeQueue_uTest.cpp`      | Push/pop, capacity, MPMC integrity, index wrap      |
-| SPSCQueue            | `SPSCQueue_uTest.cpp`          | Push/pop, capacity, index wrap, size, alignment     |
-| RingBuffer           | `RingBuffer_uTest.cpp`         | Push/pop, peek, clear, wraparound, alignment        |
-| ringOccupancy        | `RingIndex_uTest.cpp`          | Cursor distance across index wrap, split snapshots  |
-| RingStorage          | `RingStorage_uTest.cpp`        | Slot construction and destruction order, alignment  |
-| Semaphore            | `Semaphore_uTest.cpp`          | Acquire/release, timeout, wake-all, count bound     |
-| SpinLock             | `SpinLock_uTest.cpp`           | Lock/unlock, mutual exclusion, std::lock_guard      |
-| Latch                | `Latch_uTest.cpp`              | Countdown, wait, arrive-and-wait, lifetime          |
-| Barrier              | `Barrier_uTest.cpp`            | Phases, generations, drop, blocking until the last  |
-| DelegateU8, Delegate | `Delegate_uTest.cpp`           | Construction, invocation, null and void forms       |
-| AlignCl              | `Cache_uTest.cpp`              | Alignment verification                              |
+| Module               | Test File                      | Tests | Coverage                                            |
+| -------------------- | ------------------------------ | ----- | --------------------------------------------------- |
+| Both pools           | `PoolContract_uTest.cpp`       | 44    | Lifecycle, task execution, errors, worker identity  |
+| PoolBase             | `PoolBase_uTest.cpp`           | 4     | In-flight sweep, one tally per worker, error record |
+| ThreadPoolLockFree   | `ThreadPoolLockFree_uTest.cpp` | 11    | Capacity, producers, close, wake and shutdown       |
+| ThreadConfig         | `ThreadConfig_uTest.cpp`       | 5     | Affinity, name, refused settings, timer slack       |
+| LockFreeQueue        | `LockFreeQueue_uTest.cpp`      | 30    | Push/pop, capacity, index wrap, close, MPMC         |
+| SPSCQueue            | `SPSCQueue_uTest.cpp`          | 12    | Push/pop, capacity, index wrap, size, copy and move |
+| RingBuffer           | `RingBuffer_uTest.cpp`         | 12    | Push/pop, peek, clear, wraparound, copy and move    |
+| ringOccupancy        | `RingIndex_uTest.cpp`          | 3     | Cursor distance across index wrap, split snapshots  |
+| RingStorage          | `RingStorage_uTest.cpp`        | 6     | Slot construction and destruction order, alignment  |
+| deadlineAfter        | `Deadline_uTest.cpp`           | 4     | Ordinary, zero and negative timeouts, saturation    |
+| Semaphore            | `Semaphore_uTest.cpp`          | 15    | Acquire/release, timeout, wake-all, count bound     |
+| SpinLock             | `SpinLock_uTest.cpp`           | 6     | Lock/unlock, mutual exclusion, std::lock_guard      |
+| Latch                | `Latch_uTest.cpp`              | 21    | Countdown, wait, arrive-and-wait, lifetime          |
+| Barrier              | `Barrier_uTest.cpp`            | 10    | Phases, generations, drop, blocking until the last  |
+| DelegateU8, Delegate | `Delegate_uTest.cpp`           | 6     | Construction, invocation, null and void forms       |
+| AlignCl              | `Cache_uTest.cpp`              | 1     | Alignment verification                              |
 
-Threaded cases share three helpers under `utst/support/`: bounded waits
-(`Waiting.hpp`), a thread owner that ends a case in bounded time (`Crew.hpp`)
-and thread identity and sleep checks (`ThreadProbe.hpp`).
+The 190 cases include each `PoolContract` case once per pool. Nine of them
+interpose `pthread_create` or the allocation functions, which a sanitizer
+runtime owns, and are skipped under the sanitizer presets.
+
+Threaded cases share helpers under `utst/support/`: bounded waits
+(`Waiting.hpp`), a thread owner that ends a case in bounded time (`Crew.hpp`),
+thread identity and sleep checks (`ThreadProbe.hpp`), task bodies for the
+pools (`PoolTasks.hpp`), a staged thread-start or allocation failure
+(`ThreadStartFault.hpp`), and the queues' probes: a producer held between
+claiming a cell and storing into it (`QueueAccess.hpp`), a third thread
+reading the size (`SizeReader.hpp`), an element that counts its copies and
+moves (`MoveTracking.hpp`) and one that checks its alignment
+(`AlignProbe.hpp`).
+
+The benchmark's contended cases run through `ptst/support/Contended.hpp`:
+the threads start before the measurement, the figure is one thread's time
+per operation, and each thread reports how many of its operations succeeded.
+The interface library's benchmark uses the same header.
 
 ---
 

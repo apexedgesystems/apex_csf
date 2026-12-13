@@ -582,17 +582,18 @@ void ApexInterface::drainTelemetryOutboxes() noexcept {
 
   queueMgr_.forEach([this](std::uint32_t /*fullUid*/, ComponentQueues& q) {
     MessageBuffer* buf = nullptr;
-    while (q.tlmOutbox.tryPop(buf)) {
+    // The external I/O thread is the outboxes' one consumer.
+    while (q.tlmOutbox.tryPopSoleConsumer(buf)) {
       if (buf == nullptr) {
         continue;
       }
 
       // Wrap payload in APROTO at the external boundary.
-      const aproto::AprotoHeader HDR = aproto::buildHeader(buf->fullUid, buf->opcode, buf->sequence,
-                                                           static_cast<std::uint16_t>(buf->length),
-                                                           true,   // isResponse (telemetry).
-                                                           false,  // No ACK requested.
-                                                           false); // No CRC.
+      const aproto::AprotoHeader HDR = aproto::buildHeader(
+          buf->fullUid, buf->opcode, telemetrySeq_++, static_cast<std::uint16_t>(buf->length),
+          true,   // isResponse (telemetry).
+          false,  // No ACK requested.
+          false); // No CRC.
 
       std::size_t bytesWritten = 0;
       const aproto::Status ST = aproto::encodePacket(
@@ -602,7 +603,10 @@ void ApexInterface::drainTelemetryOutboxes() noexcept {
       if (ST == aproto::Status::SUCCESS && bytesWritten > 0) {
         enqueueTxMessage(SERVER_ID,
                          apex::compat::rospan<std::uint8_t>{responseBuf_.data(), bytesWritten});
-        stats_.telemetryFrames.fetch_add(1U, std::memory_order_relaxed);
+        // One thread drains the outboxes, so this counter has one writer: a load and a store,
+        // where an atomic add would be a read-modify-write that no reader needs.
+        stats_.telemetryFrames.store(stats_.telemetryFrames.load(std::memory_order_relaxed) + 1U,
+                                     std::memory_order_relaxed);
       }
 
       // Release buffer back to pool.
@@ -648,7 +652,8 @@ std::size_t ApexInterface::drainCommandsToComponents(std::size_t maxPerComponent
     std::size_t count = 0;
     MessageBuffer* buf = nullptr;
 
-    while (q.cmdInbox.tryPop(buf)) {
+    // The thread that owns component dispatch is the inboxes' one consumer.
+    while (q.cmdInbox.tryPopSoleConsumer(buf)) {
       if (buf == nullptr) {
         continue;
       }
@@ -818,7 +823,7 @@ bool ApexInterface::postInternalCommand(std::uint32_t srcFullUid, std::uint32_t 
   // Setup metadata (routing info lives in struct fields, not serialized).
   buf->fullUid = dstFullUid;
   buf->opcode = opcode;
-  buf->sequence = internalSeq_++;
+  buf->sequence = internalSeq_.fetch_add(1U, std::memory_order_relaxed);
   buf->internalOrigin = true;
 
   // Copy payload directly (no protocol header encoding).
@@ -858,7 +863,6 @@ bool ApexInterface::postInternalTelemetry(std::uint32_t srcFullUid, std::uint16_
   // Setup metadata (routing info lives in struct fields, not serialized).
   buf->fullUid = srcFullUid;
   buf->opcode = opcode;
-  buf->sequence = internalSeq_++;
   buf->internalOrigin = true;
 
   // Copy payload directly (no protocol header encoding).
@@ -911,7 +915,7 @@ std::size_t ApexInterface::postMulticastCommand(
   // Setup metadata (routing info lives in struct fields, not serialized).
   buf->fullUid = 0; // Multicast has no single target.
   buf->opcode = opcode;
-  buf->sequence = internalSeq_++;
+  buf->sequence = internalSeq_.fetch_add(1U, std::memory_order_relaxed);
   buf->internalOrigin = true;
 
   // Copy payload directly (no protocol header encoding).

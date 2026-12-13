@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -37,32 +38,12 @@ TEST(SemaphoreDefaultTest, DefaultCountIsZero) {
   EXPECT_EQ(sem.count(), 0U);
 }
 
-/** @test Semaphore with initial count stores that count */
-TEST(SemaphoreDefaultTest, InitialCountStored) {
-  Semaphore sem(5);
-  EXPECT_EQ(sem.count(), 5U);
-}
-
 /* ----------------------------- Basic Operations Tests ----------------------------- */
 
 class SemaphoreTest : public ::testing::Test {
 protected:
   static constexpr std::size_t INITIAL_COUNT = 3;
 };
-
-/** @test tryAcquire succeeds when count > 0 */
-TEST_F(SemaphoreTest, TryAcquireSucceedsWithCount) {
-  Semaphore sem(INITIAL_COUNT);
-  EXPECT_TRUE(sem.tryAcquire());
-  EXPECT_EQ(sem.count(), INITIAL_COUNT - 1);
-}
-
-/** @test tryAcquire fails when count == 0 */
-TEST_F(SemaphoreTest, TryAcquireFailsAtZero) {
-  Semaphore sem(0);
-  EXPECT_FALSE(sem.tryAcquire());
-  EXPECT_EQ(sem.count(), 0U);
-}
 
 /** @test Multiple tryAcquire drain the count */
 TEST_F(SemaphoreTest, MultipleTryAcquireDrainCount) {
@@ -73,20 +54,6 @@ TEST_F(SemaphoreTest, MultipleTryAcquireDrainCount) {
   }
   EXPECT_EQ(sem.count(), 0U);
   EXPECT_FALSE(sem.tryAcquire());
-}
-
-/** @test release increments count */
-TEST_F(SemaphoreTest, ReleaseIncrementsCount) {
-  Semaphore sem(0);
-  sem.release();
-  EXPECT_EQ(sem.count(), 1U);
-}
-
-/** @test release with count adds that many */
-TEST_F(SemaphoreTest, ReleaseAddsCount) {
-  Semaphore sem(0);
-  sem.release(5);
-  EXPECT_EQ(sem.count(), 5U);
 }
 
 /** @test acquire then release maintains balance */
@@ -103,17 +70,20 @@ TEST_F(SemaphoreTest, AcquireReleaseBalance) {
 
 /* ----------------------------- Timeout Tests ----------------------------- */
 
-/** @test tryAcquireFor succeeds immediately when count > 0 */
-TEST_F(SemaphoreTest, TryAcquireForSucceedsImmediately) {
-  Semaphore sem(1);
-
-  const auto START = std::chrono::steady_clock::now();
-  const bool RESULT = sem.tryAcquireFor(std::chrono::seconds(10));
-  const auto ELAPSED = std::chrono::steady_clock::now() - START;
-
-  EXPECT_TRUE(RESULT);
-  EXPECT_LT(ELAPSED, std::chrono::milliseconds(100));
-  EXPECT_EQ(sem.count(), 0U);
+/** @test tryAcquireFor() with a permit there takes it and returns true without waiting out its
+ * timeout: the timeout is a minute and the case's bound is seconds. */
+TEST_F(SemaphoreTest, TryAcquireForTakesAPermitThatIsThere) {
+  struct Ready : CrewState {
+    Semaphore sem{1};
+    std::atomic<bool> result{false};
+  };
+  Crew<Ready> crew;
+  crew.start([](Ready& state) {
+    state.result.store(state.sem.tryAcquireFor(std::chrono::minutes(1)), std::memory_order_release);
+  });
+  ASSERT_TRUE(crew.finish()) << "tryAcquireFor() waited with a permit available";
+  EXPECT_TRUE(crew->result.load());
+  EXPECT_EQ(crew->sem.count(), 0U);
 }
 
 /** @test tryAcquireFor times out when count == 0 */
@@ -129,23 +99,56 @@ TEST_F(SemaphoreTest, TryAcquireForTimesOut) {
   EXPECT_EQ(sem.count(), 0U);
 }
 
-/** @test tryAcquireFor succeeds when released during wait */
-TEST_F(SemaphoreTest, TryAcquireForSucceedsOnRelease) {
-  Semaphore sem(0);
+/** @test A timeout too long to add to the clock waits for the permit instead of giving up at
+ * once: the largest nanosecond and hour counts, and three centuries. */
+TEST_F(SemaphoreTest, TryAcquireForWithATimeoutBeyondTheClockWaitsForThePermit) {
+  struct Shared : CrewState {
+    Semaphore sem{0};
+    std::atomic<int> acquired{0};
+    std::atomic<int> returned{0};
+  };
+  const auto TAKE = [](auto timeout) {
+    return [timeout](Shared& shared) {
+      shared.acquired.fetch_add(shared.sem.tryAcquireFor(timeout) ? 1 : 0);
+      shared.returned.fetch_add(1);
+    };
+  };
+  Crew<Shared> crew;
+  crew.start(TAKE(std::chrono::nanoseconds::max()));
+  crew.start(TAKE(std::chrono::hours::max()));
+  crew.start(TAKE(std::chrono::hours(24 * 365 * 300)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(crew->returned.load(), 0) << "a timed acquire gave up with its timeout far off";
+  crew->sem.release(3);
+  ASSERT_TRUE(crew.finish());
+  EXPECT_EQ(crew->acquired.load(), 3);
+}
 
-  std::thread releaser([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    sem.release();
+/** @test tryAcquireFor() blocks while there is no permit and returns true as soon as one is
+ * released, long before its timeout: the timeout is a minute and the case's bound is seconds,
+ * so an acquire that only looks again at its deadline fails the case. */
+TEST_F(SemaphoreTest, TryAcquireForReturnsTrueWhenReleasedBeforeItsTimeout) {
+  struct Waiting : CrewState {
+    Semaphore sem{0};
+    std::atomic<bool> waiting{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> result{false};
+  };
+  Crew<Waiting> crew;
+  crew.start([](Waiting& state) {
+    state.waiting.store(true, std::memory_order_release);
+    state.result.store(state.sem.tryAcquireFor(std::chrono::minutes(1)), std::memory_order_release);
+    state.done.store(true, std::memory_order_release);
   });
 
-  const auto START = std::chrono::steady_clock::now();
-  const bool RESULT = sem.tryAcquireFor(std::chrono::seconds(1));
-  const auto ELAPSED = std::chrono::steady_clock::now() - START;
+  ASSERT_TRUE(settles([&]() { return crew->waiting.load(); }));
+  EXPECT_FALSE(apex::concurrency::test::escapesWithin([&]() { return crew->done.load(); }))
+      << "tryAcquireFor() returned with no permit";
 
-  releaser.join();
-
-  EXPECT_TRUE(RESULT);
-  EXPECT_LT(ELAPSED, std::chrono::milliseconds(500));
+  crew->sem.release();
+  ASSERT_TRUE(crew.finish()) << "tryAcquireFor() did not return when a permit was released";
+  EXPECT_TRUE(crew->result.load());
+  EXPECT_EQ(crew->sem.count(), 0U);
 }
 
 /* ----------------------------- Blocking Tests ----------------------------- */
@@ -214,6 +217,60 @@ TEST_F(SemaphoreTest, ReleaseOfSeveralWakesEveryBlockedAcquirer) {
                              << " blocked acquirers returned after release(" << ACQUIRERS << ")";
   EXPECT_EQ(crew->acquired.load(), ACQUIRERS);
   EXPECT_EQ(crew->sem.count(), 0U);
+}
+
+/** @test A release of fewer permits than there are blocked acquirers lets that many through and
+ * no more. Four threads acquire in a loop. Each of a hundred rounds finds all four asleep, releases
+ * two permits, and finds all four asleep again with exactly two more acquires made and the count
+ * at zero. An acquirer that takes a permit because it was woken, without finding one there,
+ * takes the count below zero in one of the rounds. */
+TEST_F(SemaphoreTest, ReleaseOfFewerPermitsThanWaitersLetsOnlyThatManyThrough) {
+  constexpr int ACQUIRERS = 4;
+  constexpr int ROUNDS = 100;
+  struct Looping : CrewState {
+    Semaphore sem{0};
+    std::atomic<int> acquired{0};
+    std::atomic<bool> stop{false};
+
+    /// Whether every acquirer is blocked inside acquire(); a watch interval stands in where the
+    /// host does not expose a thread's blocked system call.
+    [[nodiscard]] bool allAsleep() const {
+      const int ASLEEP = threadsAsleepIn(&sem, sizeof(sem));
+      if (ASLEEP < 0) {
+        std::this_thread::sleep_for(apex::concurrency::test::WATCH);
+        return true;
+      }
+      return ASLEEP == ACQUIRERS;
+    }
+  };
+  Crew<Looping> crew;
+  for (int i = 0; i < ACQUIRERS; ++i) {
+    crew.start([](Looping& state) {
+      for (;;) {
+        state.sem.acquire();
+        if (state.stop.load(std::memory_order_acquire) ||
+            state.abandoned.load(std::memory_order_acquire)) {
+          return;
+        }
+        state.acquired.fetch_add(1, std::memory_order_acq_rel);
+      }
+    });
+  }
+
+  for (int round = 1; round <= ROUNDS; ++round) {
+    ASSERT_TRUE(settles([&]() { return crew->allAsleep(); })) << "round " << round;
+    crew->sem.release(2);
+    ASSERT_TRUE(settles([&]() { return crew->acquired.load() >= 2 * round; }))
+        << "round " << round << ": " << crew->acquired.load() << " acquires made";
+    ASSERT_TRUE(settles([&]() { return crew->allAsleep(); })) << "round " << round;
+    ASSERT_EQ(crew->acquired.load(), 2 * round)
+        << "round " << round << ": more acquires were made than permits released";
+    ASSERT_EQ(crew->sem.count(), 0U) << "round " << round;
+  }
+
+  crew->stop.store(true, std::memory_order_release);
+  crew->sem.release(ACQUIRERS);
+  ASSERT_TRUE(crew.finish()) << "the acquirers did not leave";
 }
 
 /* ----------------------------- Concurrent Tests ----------------------------- */

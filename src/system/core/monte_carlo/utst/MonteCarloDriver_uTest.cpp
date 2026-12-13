@@ -8,15 +8,19 @@
  */
 
 #include "src/system/core/monte_carlo/inc/MonteCarloDriver.hpp"
+#include "src/utilities/concurrency/utst/support/Crew.hpp"
 #include "src/utilities/concurrency/utst/support/ThreadStartFault.hpp"
+#include "src/utilities/concurrency/utst/support/Waiting.hpp"
 
 #include <cmath>
 #include <cstdint>
 
 #include <atomic>
+#include <chrono>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -308,4 +312,82 @@ TEST(MonteCarloDriverTest, PoolReusedAcrossExecuteCalls) {
   EXPECT_EQ(results1.completedRuns, 100U);
   EXPECT_EQ(results2.completedRuns, 200U);
   EXPECT_EQ(totalCalls.load(), 300U);
+}
+
+/* ----------------------------- Overlapping Calls ----------------------------- */
+
+namespace {
+
+/// One driver of three workers and what overlapping execute() calls on it did. The run
+/// function holds its worker until the gate opens.
+struct OverlappingCalls : apex::concurrency::test::CrewState {
+  static constexpr std::uint32_t RUNS_PER_CALL = 8;
+
+  static DriverConfig threeWorkers() {
+    DriverConfig config;
+    config.threadCount = 3;
+    return config;
+  }
+
+  std::atomic<bool> open{false};
+  std::atomic<std::uint32_t> inside{0};
+  std::atomic<std::uint32_t> runs{0};
+  std::atomic<std::uint32_t> completedCalls{0};
+  std::atomic<std::uint32_t> refusedCalls{0};
+  std::atomic<std::uint32_t> wrongResults{0};
+  MonteCarloDriver<int, int> driver{[this](const int& p, std::uint32_t) {
+                                      inside.fetch_add(1, std::memory_order_acq_rel);
+                                      while (!open.load(std::memory_order_acquire) &&
+                                             !abandoned.load(std::memory_order_acquire)) {
+                                        std::this_thread::yield();
+                                      }
+                                      runs.fetch_add(1, std::memory_order_acq_rel);
+                                      return p * 2;
+                                    },
+                                    threeWorkers()};
+
+  void call() {
+    const std::vector<int> PARAMS(RUNS_PER_CALL, 21);
+    try {
+      const auto RESULTS = driver.execute(PARAMS);
+      bool right = RESULTS.completedRuns == RUNS_PER_CALL && RESULTS.threadCount >= 1U;
+      for (const int VALUE : RESULTS.runs) {
+        right = right && VALUE == 42;
+      }
+      (right ? completedCalls : wrongResults).fetch_add(1, std::memory_order_acq_rel);
+    } catch (const std::runtime_error&) {
+      refusedCalls.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+};
+
+} // namespace
+
+/** @test Calls that overlap on one driver all return. The pool's ring holds four tasks for three
+ * workers. With all three workers held inside a run of the first call, three more calls each
+ * offer three tasks: in the order they are started the ring takes all of the second call's, one
+ * of the third's and none of the fourth's. A call the pool took at least one task from completes
+ * every one of its runs with the workers it got; a call it took none from throws. A refused
+ * task that is dropped while the latch still waits for it leaves its call waiting for good,
+ * which the bound catches. */
+TEST(MonteCarloDriverTest, OverlappingExecutesReturnWhenThePoolRefusesTasks) {
+  using apex::concurrency::test::Crew;
+  using apex::concurrency::test::settles;
+  constexpr std::uint32_t CALLS = 4;
+  Crew<OverlappingCalls> crew;
+  crew.start([](OverlappingCalls& shared) { shared.call(); });
+  ASSERT_TRUE(settles([&]() { return crew->inside.load(std::memory_order_acquire) == 3U; }))
+      << "the first call's three workers did not all start a run";
+  for (std::uint32_t later = 1; later < CALLS; ++later) {
+    crew.start([](OverlappingCalls& shared) { shared.call(); });
+    // Long enough for the call to have offered its tasks; it then waits or throws.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  crew->open.store(true, std::memory_order_release);
+
+  ASSERT_TRUE(crew.finish()) << "an execute() call did not return";
+  EXPECT_EQ(crew->wrongResults.load(), 0U);
+  EXPECT_GE(crew->completedCalls.load(), 1U);
+  EXPECT_EQ(crew->completedCalls.load() + crew->refusedCalls.load(), CALLS);
+  EXPECT_EQ(crew->runs.load(), crew->completedCalls.load() * OverlappingCalls::RUNS_PER_CALL);
 }

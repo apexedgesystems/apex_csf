@@ -14,7 +14,7 @@ namespace concurrency {
 /* ----------------------------- ThreadPool Methods ----------------------------- */
 
 ThreadPool::ThreadPool(std::size_t numThreads, const PoolConfig& config) : PoolBase(numThreads) {
-  if (!spawnWorkers(config, "pool_w", &ThreadPool::workerEntry, this)) {
+  if (!spawnWorkers(config, "pool_w", &ThreadPool::workerEntry)) {
     // A thread could not start: the pool is reported invalid rather than left
     // with a partial set of workers.
     shutdown();
@@ -26,7 +26,7 @@ ThreadPool::~ThreadPool() noexcept { shutdown(); }
 PoolStatus ThreadPool::tryEnqueue(const char* label, TaskFn task) {
   {
     std::lock_guard<std::mutex> lk(queueMutex_);
-    if (stop_.value.load(std::memory_order_acquire)) {
+    if (stop_) {
       return PoolStatus::POOL_STOPPED;
     }
     taskQueue_.emplace(label, task);
@@ -43,14 +43,18 @@ void ThreadPool::enqueueTask(const char* label, TaskFn task) {
 void ThreadPool::shutdown() noexcept {
   {
     // Set under the queue mutex, so a worker between its check and its wait cannot miss it.
+    // Only the call that sets it joins the workers.
     const std::lock_guard<std::mutex> LOCK(queueMutex_);
-    stop_.value.store(true, std::memory_order_release);
+    if (stop_) {
+      return;
+    }
+    stop_ = true;
   }
   queueCv_.notify_all();
   joinWorkers();
 }
 
-/* ----------------------------- File Helpers ----------------------------- */
+/* ----------------------------- Worker Loop ----------------------------- */
 
 void ThreadPool::workerLoop(WorkerTally& tally) {
   for (;;) {
@@ -60,11 +64,9 @@ void ThreadPool::workerLoop(WorkerTally& tally) {
       std::unique_lock<std::mutex> lk(queueMutex_);
 
       // Park until either stop is set or there is work to do.
-      queueCv_.wait(lk, [this]() {
-        return stop_.value.load(std::memory_order_acquire) || !taskQueue_.empty();
-      });
+      queueCv_.wait(lk, [this]() { return stop_ || !taskQueue_.empty(); });
 
-      if (stop_.value.load(std::memory_order_acquire) && taskQueue_.empty()) {
+      if (stop_ && taskQueue_.empty()) {
         return; // clean exit: no more work, stop requested
       }
 

@@ -192,7 +192,8 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload.
    * @return true if queued successfully, false if queue full or component not found.
-   * @note RT-safe: Lock-free queue push, no allocation.
+   * @note RT-DEPENDS: a buffer pool acquire and a queue push; no lock, no allocation
+   *       (BufferPool.hpp, RT-Safety).
    * @note Sets internalOrigin=1 flag to distinguish from external commands.
    * @note Implements IInternalBus interface.
    */
@@ -205,7 +206,8 @@ public:
    * @param opcode Telemetry opcode.
    * @param payload Telemetry payload.
    * @return true if queued successfully.
-   * @note RT-safe: Lock-free queue push, no allocation.
+   * @note RT-DEPENDS: a buffer pool acquire and a queue push; no lock, no allocation
+   *       (BufferPool.hpp, RT-Safety).
    * @note Sets internalOrigin=1 flag.
    * @note Implements IInternalBus interface.
    */
@@ -219,7 +221,8 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload (shared read-only by all recipients).
    * @return Number of components successfully queued.
-   * @note RT-safe: Lock-free operations, zero-copy (single buffer, refcounted).
+   * @note RT-DEPENDS: one buffer pool acquire and a queue push per recipient, who share the
+   *       one buffer by reference count; no lock, no allocation (BufferPool.hpp, RT-Safety).
    * @note Implements IInternalBus interface.
    */
   std::size_t postMulticastCommand(std::uint32_t srcFullUid,
@@ -233,7 +236,7 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload (shared read-only by all recipients).
    * @return Number of components successfully queued.
-   * @note RT-safe: Lock-free operations, zero-copy.
+   * @note RT-DEPENDS: as postMulticastCommand().
    * @note Excludes source component from recipients.
    * @note Implements IInternalBus interface.
    */
@@ -304,7 +307,7 @@ private:
   // Component resolver for lookup (not owned, must be set before polling).
   system_component::IComponentResolver* componentResolver_{nullptr};
 
-  // RT-safe buffer pool for zero-copy messaging.
+  // Buffer pool for zero-copy messaging.
   BufferPool bufferPool_;
 
   // Per-component queue pairs for async routing.
@@ -337,8 +340,14 @@ private:
   // Dropped frame tracking for framing error reporting.
   std::uint32_t droppedFrameCount_{0};
 
-  // Internal messaging sequence counter.
-  std::uint16_t internalSeq_{0};
+  // Internal command sequence counter. Tasks on different workers post at once, so each
+  // command takes its number in one atomic step.
+  std::atomic<std::uint16_t> internalSeq_{0};
+
+  // Telemetry frame sequence counter. A frame takes its number where it is framed, on the one
+  // thread that drains the outboxes, so the numbers follow the order on the wire and cost the
+  // posting tasks nothing.
+  std::uint16_t telemetrySeq_{0};
 
   // File transfer handler for chunked file delivery over APROTO.
   FileTransferHandler fileTransfer_;

@@ -6,11 +6,13 @@
  *
  * Design goals:
  *  - Minimal latency for uncontended case.
- *  - Suitable for RT systems with short hold times.
+ *  - No system call and no allocation on any path.
  *  - Meets BasicLockable for use with std::lock_guard.
  *
  * Trade-offs:
  *  - Burns CPU while waiting (not suitable for long waits).
+ *  - Not fair and not priority-aware: a waiter can lose the lock to threads
+ *    that asked after it, and spins for as long as a holder is off its CPU.
  *  - Use mutex/CV for longer critical sections.
  *
  * Use cases:
@@ -29,11 +31,18 @@ namespace concurrency {
 
 /**
  * @class SpinLock
- * @brief Simple test-and-set spin lock.
+ * @brief Test-and-test-and-set spin lock.
  *
- * Uses atomic flag with acquire/release semantics. Includes a PAUSE
- * hint in the spin loop to reduce power and improve performance on
- * hyper-threaded CPUs.
+ * One std::atomic<bool>. lock() takes it with an exchange; while it is held
+ * a waiter spins on plain reads, with the processor's pause hint, and tries
+ * the exchange again when the lock looks free. Nothing orders the waiters.
+ *
+ * Atomic updates: lock() and tryLock() take the lock with an exchange, one
+ * instruction on x86-64 and on AArch64 with the LSE instructions (Armv8.1
+ * and later). On AArch64 without them it is an exclusive load and store
+ * repeated until the store succeeds, with no per-caller bound on the
+ * repeats; a build that does not fix the instruction set chooses between
+ * the two forms on the running CPU.
  *
  * @note Thread-safe: All methods are safe to call from any thread.
  * @note Meets BasicLockable requirements.
@@ -59,20 +68,25 @@ public:
    *
    * Spins until lock is acquired. Includes PAUSE hint for efficiency.
    *
-   * @note RT-safe for short hold times: Bounded by hold duration.
+   * @note RT-DEPENDS: no system call or allocation, and no bound of its own
+   *       on the wait. A holder that is descheduled keeps every waiter
+   *       spinning, and with two or more threads asking, a waiter can lose
+   *       any number of releases to the others. The exchange is as bounded
+   *       as the target makes it (Atomic updates).
    */
   void lock() noexcept APEX_NONBLOCKING;
 
   /**
    * @brief Try to acquire without spinning.
    * @return True if acquired, false if already locked.
-   * @note RT-safe: Single atomic operation.
+   * @note RT-DEPENDS: one exchange and no loop in the source; bounded where
+   *       the target bounds an atomic update (Atomic updates).
    */
   [[nodiscard]] bool tryLock() noexcept APEX_NONBLOCKING;
 
   /**
    * @brief Release the lock.
-   * @note RT-safe: Single atomic operation.
+   * @note RT-safe: one atomic store.
    */
   void unlock() noexcept APEX_NONBLOCKING;
 

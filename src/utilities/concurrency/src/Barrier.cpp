@@ -13,7 +13,7 @@ namespace concurrency {
 Barrier::Barrier(std::size_t expected) noexcept
     : expected_(expected), remaining_(expected), generation_(0) {}
 
-bool Barrier::arriveLocked() noexcept {
+bool Barrier::arrive(std::unique_lock<std::mutex>& lk) noexcept {
   // No participants left means every arrival completes a phase by itself.
   if (remaining_ > 1) {
     --remaining_;
@@ -21,21 +21,19 @@ bool Barrier::arriveLocked() noexcept {
   }
   remaining_ = expected_.load(std::memory_order_relaxed);
   generation_.fetch_add(1, std::memory_order_release);
+  lk.unlock();
+  cv_.notify_all();
   return true;
 }
 
 void Barrier::arriveAndWait() {
   std::unique_lock<std::mutex> lk(mutex_);
   const std::size_t MY_GEN = generation_.load(std::memory_order_relaxed);
-
-  if (arriveLocked()) {
-    lk.unlock();
-    cv_.notify_all();
-    return;
+  if (!arrive(lk)) {
+    // Wait for this generation to complete.
+    cv_.wait(lk,
+             [this, MY_GEN]() { return generation_.load(std::memory_order_relaxed) != MY_GEN; });
   }
-
-  // Wait for this generation to complete.
-  cv_.wait(lk, [this, MY_GEN]() { return generation_.load(std::memory_order_relaxed) != MY_GEN; });
 }
 
 void Barrier::arriveAndDrop() {
@@ -47,10 +45,7 @@ void Barrier::arriveAndDrop() {
     expected_.store(EXPECTED - 1, std::memory_order_relaxed);
   }
 
-  if (arriveLocked()) {
-    lk.unlock();
-    cv_.notify_all();
-  }
+  (void)arrive(lk);
 }
 
 std::size_t Barrier::expected() const {

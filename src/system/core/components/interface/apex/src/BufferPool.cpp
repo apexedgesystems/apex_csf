@@ -7,10 +7,22 @@
 
 #include <bit>
 #include <cassert>
+#include <cstdint>
 #include <utility>
 
 namespace system_core {
 namespace interface {
+
+/* ----------------------------- Constants ----------------------------- */
+
+namespace {
+
+/// A buffer's size is a power of two, so release() turns a pointer into an index, and checks
+/// it, with one rotation.
+static_assert(std::has_single_bit(sizeof(MessageBuffer)), "MessageBuffer is a power-of-two unit");
+constexpr int SIZE_SHIFT = std::countr_zero(sizeof(MessageBuffer));
+
+} // namespace
 
 /* ----------------------------- Construction ----------------------------- */
 
@@ -76,22 +88,28 @@ MessageBuffer* BufferPool::acquire(std::size_t requiredSize) noexcept {
   return nullptr;
 }
 
-void BufferPool::release(MessageBuffer* buf) noexcept {
-  if (buf == nullptr) {
-    return;
+bool BufferPool::release(MessageBuffer* buf) noexcept {
+  // The buffer's index, if `buf` is one of the pool's buffers. Its offset from the first
+  // buffer, taken as integers, is rotated right by the size's power of two. For a whole
+  // number of buffers that is the quotient. For any other offset (null, below or beyond the
+  // array, not the start of a buffer) the rotation leaves a bit set high in the result, or
+  // the result is at least the pool's size: one comparison refuses it before anything is read
+  // or written through the pointer.
+  const std::uintptr_t OFFSET =
+      reinterpret_cast<std::uintptr_t>(buf) - reinterpret_cast<std::uintptr_t>(buffers_.data());
+  const std::size_t INDEX = std::rotr(OFFSET, SIZE_SHIFT);
+  if (INDEX >= poolSize_) {
+    return false;
   }
-
   assert(buf->isValid() && "Attempted to release invalid buffer!");
 
   // The holder of the only reference skips the atomic decrement: no other thread holds the
   // buffer, so none can change the count. A shared buffer takes the decrement, and only its
-  // last reference goes on. Either way the count is reset with the metadata below.
-  if (buf->getRefCount() != 1U && !buf->decRef()) {
-    return;
+  // last reference goes on. The read is ordered after the other holders' decrements, and so
+  // after their last reads of the buffer: that is what lets the last holder clear it.
+  if (buf->getRefCount() != 1U && buf->refCount.fetch_sub(1, std::memory_order_acq_rel) != 1U) {
+    return true;
   }
-
-  const std::size_t INDEX = static_cast<std::size_t>(buf - buffers_.data());
-  assert(INDEX < poolSize_ && "Buffer is not from this pool!");
 
 #ifndef NDEBUG
   assert(buf->isAcquired && "Buffer was not acquired!");
@@ -107,6 +125,7 @@ void BufferPool::release(MessageBuffer* buf) noexcept {
       freeMap_[INDEX / MAP_WORD_BITS].fetch_or(BIT, std::memory_order_release);
   assert((BEFORE & BIT) == 0U && "Buffer released twice!");
   (void)BEFORE;
+  return true;
 }
 
 /* ----------------------------- Statistics ----------------------------- */

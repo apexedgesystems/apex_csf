@@ -99,11 +99,12 @@ PERF_TEST(SeqOverhead, WaitForPhase_FastPath) {
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
-      waitForPhase(counter, PHASE);
+      (void)waitForPhase(counter, PHASE);
     }
   });
 
-  auto result = perf.throughputLoop([&] { waitForPhase(counter, PHASE); }, "waitForPhase-fastpath");
+  auto result =
+      perf.throughputLoop([&] { (void)waitForPhase(counter, PHASE); }, "waitForPhase-fastpath");
 
   std::printf("\n[waitForPhase] Fast path (counter >= phase):\n");
   std::printf("  Median: %.3f ns\n", result.stats.median * 1000.0);
@@ -168,7 +169,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_SpinPath) {
       });
 
       const auto T0 = std::chrono::steady_clock::now();
-      waitForPhase(counter, WAIT_PHASE);
+      (void)waitForPhase(counter, WAIT_PHASE);
       const auto T1 = std::chrono::steady_clock::now();
       (void)(T1 - T0);
 
@@ -185,7 +186,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_SpinPath) {
           advancePhase(counter, MAX_PHASE);
         });
 
-        waitForPhase(counter, WAIT_PHASE);
+        (void)waitForPhase(counter, WAIT_PHASE);
         signaler.join();
       },
       "waitForPhase-spin");

@@ -24,8 +24,12 @@
 #include "src/system/core/infrastructure/protocols/aproto/inc/AprotoCodec.hpp"
 #include "src/system/core/infrastructure/protocols/aproto/inc/AprotoTypes.hpp"
 #include "src/system/core/infrastructure/protocols/framing/slip/inc/SLIPFraming.hpp"
+#include "src/system/core/infrastructure/system_component/posix/inc/IComponentResolver.hpp"
+#include "src/system/core/infrastructure/system_component/posix/inc/SystemComponentBase.hpp"
+#include "src/utilities/compatibility/inc/compat_span.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
 #include "src/utilities/concurrency/inc/SPSCQueue.hpp"
+#include "src/utilities/concurrency/ptst/support/Contended.hpp"
 
 #include <gtest/gtest.h>
 
@@ -52,6 +56,9 @@ using system_core::interface::BufferPool;
 using system_core::interface::ComponentQueues;
 using system_core::interface::MessageBuffer;
 using system_core::interface::QueueManager;
+
+using apex::concurrency::perf::ContendedResult;
+using apex::concurrency::perf::measureContended;
 
 /* ----------------------------- Helpers ----------------------------- */
 
@@ -86,13 +93,17 @@ PERF_TEST(BufferPoolPerf, AcquireReleaseCycle) {
 
   BufferPool pool(128, 4096);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(64);
-    pool.release(buf);
+    lost += pool.release(buf) ? 0U : 1U;
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireRelease");
+
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure acquire + memcpy + release (simulates real payload fill). */
@@ -117,9 +128,12 @@ PERF_TEST(BufferPoolPerf, AcquireCopyRelease) {
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireCopyRelease_256B");
+
+  // A call that got no buffer would have written through a null pointer.
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
-/** @brief Measure acquire/release under contention (exhaust and refill cycle). */
+/** @brief Measure a batch that takes every buffer of the pool and returns them all. */
 PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   UB_PERF_GUARD(perf);
 
@@ -127,19 +141,25 @@ PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   BufferPool pool(BATCH_SIZE, 512);
   std::array<MessageBuffer*, BATCH_SIZE> acquired{};
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     // Acquire all buffers.
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
       acquired[i] = pool.acquire(64);
     }
     // Release all buffers.
+    std::size_t batch = 0;
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
-      pool.release(acquired[i]);
+      batch += pool.release(acquired[i]) ? 0U : 1U;
     }
+    lost += batch;
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_Batch32_AcquireRelease");
+
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure refcount decrement path (multicast release). */
@@ -160,37 +180,43 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_RefcountRelease_4x");
+
+  // A call that got no buffer would have written through a null pointer.
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /**
- * @brief Measure acquire/release with `--threads N` threads working one pool.
+ * @brief Measure acquire/release with `--threads N` threads working one pool, four when the
+ *        flag is not given.
  *
- * The pool is larger than the thread count, so an acquire finds a buffer unless buffers have
- * been lost; the case fails when the pool does not end full.
+ * The threads start before the measurement, so the figure is one thread's time for an acquire
+ * and a release while the others do the same. Each thread holds one buffer at the most, so
+ * with 64 threads or fewer the pool's first map word always has one free and an acquire finds
+ * it unless buffers have been lost; the case fails when one did not, or when the pool does not
+ * end full. With more threads a single pass over the map may come back empty with buffers free
+ * (BufferPool.hpp), and the case refuses to run.
  */
 PERF_TEST(BufferPoolPerf, ContendedAcquireRelease) {
   UB_PERF_GUARD(perf);
 
   BufferPool pool(128, 512);
-  std::atomic<std::size_t> exhausted{0};
+  ASSERT_LE(perf.threads(), 64) << "more threads than one map word holds buffers";
 
-  auto result = perf.contentionRun(
+  const ContendedResult RESULT = measureContended(
+      perf,
       [&] {
         MessageBuffer* buf = pool.acquire(64);
-        if (buf == nullptr) {
-          exhausted.fetch_add(1U, std::memory_order_relaxed);
-          return;
-        }
-        pool.release(buf);
+        return pool.release(buf);
       },
       "contended");
 
-  std::printf("\nBufferPool contended (%d threads): %.0f calls/s, %zu found the pool empty, "
-              "%zu of %zu buffers in the pool afterwards\n",
-              perf.threads(), result.callsPerSecond, exhausted.load(), pool.available(),
-              pool.size());
+  const double NS = (RESULT.perf.callsPerSecond > 0.0) ? 1e9 / RESULT.perf.callsPerSecond : 0.0;
+  std::printf("\nBufferPool contended (%d threads): %.1f ns per acquire+release of one thread, "
+              "%llu of %llu calls got a buffer, %zu of %zu buffers in the pool afterwards\n",
+              perf.threads(), NS, static_cast<unsigned long long>(RESULT.succeeded),
+              static_cast<unsigned long long>(RESULT.attempted), pool.available(), pool.size());
   EXPECT_EQ(pool.available(), pool.size());
-  EXPECT_EQ(exhausted.load(), 0U);
+  EXPECT_EQ(RESULT.succeeded, RESULT.attempted) << "an acquire found the pool empty";
 }
 
 /* ----------------------------- Queue Benchmarks ----------------------------- */
@@ -202,16 +228,20 @@ PERF_TEST(QueuePerf, SPSCPushPop) {
   apex::concurrency::SPSCQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
-    (void)queue.tryPush(buf);
+    const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
-    (void)queue.tryPop(out);
-    pool.release(out);
+    const bool POPPED = queue.tryPop(out);
+    lost += static_cast<std::size_t>(!(PUSHED & POPPED & pool.release(out)));
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "SPSCQueue_PushPop_Pointer");
+
+  EXPECT_EQ(lost, 0U) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure LockFreeQueue (MPMC) push/pop with MessageBuffer pointers. */
@@ -221,16 +251,20 @@ PERF_TEST(QueuePerf, MPMCPushPop) {
   apex::concurrency::LockFreeQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
-    (void)queue.tryPush(buf);
+    const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
-    (void)queue.tryPop(out);
-    pool.release(out);
+    const bool POPPED = queue.tryPop(out);
+    lost += static_cast<std::size_t>(!(PUSHED & POPPED & pool.release(out)));
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "MPMCQueue_PushPop_Pointer");
+
+  EXPECT_EQ(lost, 0U) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure QueueManager lookup by fullUid (hash map access). */
@@ -258,12 +292,59 @@ PERF_TEST(QueuePerf, QueueManagerLookup) {
 
 /* ----------------------------- Internal Bus Benchmarks ----------------------------- */
 
-/** @brief Measure postInternalCommand throughput (acquire + copy + push). */
-PERF_TEST(InternalBusPerf, PostInternalCommand) {
+namespace {
+
+/// Component double that accepts every command: the consumer the bus cases deliver to.
+class BusSink final : public system_core::system_component::SystemComponentBase {
+public:
+  [[nodiscard]] std::uint16_t componentId() const noexcept override { return 200; }
+  [[nodiscard]] const char* componentName() const noexcept override { return "BusSink"; }
+
+  [[nodiscard]] std::uint8_t
+  handleCommand(std::uint16_t /*opcode*/, apex::compat::rospan<std::uint8_t> /*payload*/,
+                std::vector<std::uint8_t>& /*response*/) noexcept override {
+    ++handled;
+    return 0;
+  }
+
+  std::uint64_t handled{0}; ///< Commands delivered; read by the case after its runs.
+
+protected:
+  [[nodiscard]] std::uint8_t doInit() noexcept override { return 0; }
+};
+
+/// Resolver double that gives every UID the same sink.
+class SinkResolver final : public system_core::system_component::IComponentResolver {
+public:
+  explicit SinkResolver(BusSink* sink) noexcept : sink_(sink) {}
+  [[nodiscard]] system_core::system_component::SystemComponentBase*
+  getComponent(std::uint32_t /*fullUid*/) noexcept override {
+    return sink_;
+  }
+  [[nodiscard]] const system_core::system_component::SystemComponentBase*
+  getComponent(std::uint32_t /*fullUid*/) const noexcept override {
+    return sink_;
+  }
+
+private:
+  BusSink* sink_;
+};
+
+} // namespace
+
+// Each bus case posts and then runs the interface's own drain, which delivers the message and
+// returns its buffer to the pool. The post and the drain are timed together: a post alone cannot
+// repeat, because the pool holds 128 buffers and only the drain gives one back. Every case counts
+// what its posts reported and fails when a post was refused or a message was not delivered.
+
+/** @brief One internal command of 64 bytes: post, deliver to the component, release. */
+PERF_TEST(InternalBusPerf, PostAndDeliverCommand) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
-  // Allocate queues for target component (no socket config needed for internal bus).
+  BusSink sink;
+  SinkResolver resolver(&sink);
+  iface.setComponentResolver(&resolver);
   constexpr std::uint32_t DST_UID = 0x006500;
   (void)iface.allocateQueues(DST_UID);
 
@@ -272,29 +353,26 @@ PERF_TEST(InternalBusPerf, PostInternalCommand) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::uint64_t posted = 0;
+  std::uint64_t refused = 0;
   auto fn = [&]() {
-    (void)iface.postInternalCommand(0x000100, DST_UID, 0x0001, {payload.data(), payload.size()});
-    // Drain to prevent queue full.
-    MessageBuffer* out = nullptr;
-    auto* q = iface.getQueues(DST_UID);
-    if (q != nullptr && q->cmdInbox.tryPop(out)) {
-      // Simulate consuming the buffer: read metadata + release.
-      volatile auto uid = out->fullUid;
-      volatile auto op = out->opcode;
-      (void)uid;
-      (void)op;
-      // Release via pool (need to use release path).
-      // Since we popped from queue, decRef will return to pool.
-      (void)out->decRef(); // refcount 1->0
+    if (iface.postInternalCommand(0x000100, DST_UID, 0x0001, {payload.data(), payload.size()})) {
+      ++posted;
+    } else {
+      ++refused;
     }
+    (void)iface.drainCommandsToComponents();
   };
 
   perf.warmup(fn);
-  perf.throughputLoop(fn, "InternalBus_PostCommand_64B");
+  perf.throughputLoop(fn, "InternalBus_PostAndDeliverCommand_64B");
+
+  EXPECT_EQ(refused, 0U);
+  EXPECT_EQ(sink.handled, posted);
 }
 
-/** @brief Measure postInternalTelemetry throughput. */
-PERF_TEST(InternalBusPerf, PostInternalTelemetry) {
+/** @brief One telemetry message of 128 bytes: post, encode at the boundary, release. */
+PERF_TEST(InternalBusPerf, PostAndDrainTelemetry) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
@@ -306,27 +384,28 @@ PERF_TEST(InternalBusPerf, PostInternalTelemetry) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::uint64_t refused = 0;
   auto fn = [&]() {
-    (void)iface.postInternalTelemetry(SRC_UID, 0x0001, {payload.data(), payload.size()});
-    // Drain to prevent queue full.
-    MessageBuffer* out = nullptr;
-    auto* q = iface.getQueues(SRC_UID);
-    if (q != nullptr && q->tlmOutbox.tryPop(out)) {
-      volatile auto uid = out->fullUid;
-      (void)uid;
-      (void)out->decRef();
+    if (!iface.postInternalTelemetry(SRC_UID, 0x0001, {payload.data(), payload.size()})) {
+      ++refused;
     }
+    iface.drainTelemetryOutboxes();
   };
 
   perf.warmup(fn);
-  perf.throughputLoop(fn, "InternalBus_PostTelemetry_128B");
+  perf.throughputLoop(fn, "InternalBus_PostAndDrainTelemetry_128B");
+
+  EXPECT_EQ(refused, 0U);
 }
 
-/** @brief Measure multicast command to 4 recipients. */
+/** @brief One 32-byte command shared by four recipients: post, deliver four times, release. */
 PERF_TEST(InternalBusPerf, MulticastCommand4) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
+  BusSink sink;
+  SinkResolver resolver(&sink);
+  iface.setComponentResolver(&resolver);
   std::array<std::uint32_t, 4> targets = {0x006500, 0x006600, 0x006700, 0x006800};
   for (auto uid : targets) {
     (void)iface.allocateQueues(uid);
@@ -337,28 +416,30 @@ PERF_TEST(InternalBusPerf, MulticastCommand4) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::uint64_t queued = 0;
+  std::uint64_t calls = 0;
   auto fn = [&]() {
-    (void)iface.postMulticastCommand(0x000100, {targets.data(), targets.size()}, 0x0001,
-                                     {payload.data(), payload.size()});
-    // Drain all queues to prevent full.
-    for (auto uid : targets) {
-      auto* q = iface.getQueues(uid);
-      MessageBuffer* out = nullptr;
-      if (q != nullptr && q->cmdInbox.tryPop(out)) {
-        (void)out->decRef();
-      }
-    }
+    queued += iface.postMulticastCommand(0x000100, {targets.data(), targets.size()}, 0x0001,
+                                         {payload.data(), payload.size()});
+    ++calls;
+    (void)iface.drainCommandsToComponents();
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "InternalBus_Multicast_4Targets_32B");
+
+  EXPECT_EQ(queued, calls * targets.size());
+  EXPECT_EQ(sink.handled, queued);
 }
 
-/** @brief Measure broadcast command to 8 recipients. */
+/** @brief One 16-byte command broadcast to eight recipients: post, deliver eight times, release. */
 PERF_TEST(InternalBusPerf, BroadcastCommand8) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
+  BusSink sink;
+  SinkResolver resolver(&sink);
+  iface.setComponentResolver(&resolver);
   std::array<std::uint32_t, 9> uids = {0x000100, 0x006500, 0x006600, 0x006601, 0x006700,
                                        0x006800, 0x006900, 0x006A00, 0x006B00};
   for (auto uid : uids) {
@@ -367,21 +448,20 @@ PERF_TEST(InternalBusPerf, BroadcastCommand8) {
 
   std::array<std::uint8_t, 16> payload{};
 
+  std::uint64_t queued = 0;
+  std::uint64_t calls = 0;
   auto fn = [&]() {
-    // Broadcast from uid[0], should reach 8 others.
-    (void)iface.postBroadcastCommand(uids[0], 0x0001, {payload.data(), payload.size()});
-    // Drain all queues.
-    for (std::size_t i = 1; i < uids.size(); ++i) {
-      auto* q = iface.getQueues(uids[i]);
-      MessageBuffer* out = nullptr;
-      if (q != nullptr && q->cmdInbox.tryPop(out)) {
-        (void)out->decRef();
-      }
-    }
+    // Broadcast from uids[0]: it reaches the other eight.
+    queued += iface.postBroadcastCommand(uids[0], 0x0001, {payload.data(), payload.size()});
+    ++calls;
+    (void)iface.drainCommandsToComponents();
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "InternalBus_Broadcast_8Targets_16B");
+
+  EXPECT_EQ(queued, calls * (uids.size() - 1U));
+  EXPECT_EQ(sink.handled, queued);
 }
 
 /* ----------------------------- APROTO Codec Benchmarks ----------------------------- */
@@ -877,5 +957,16 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
   EXPECT_EQ(chain.iface.txDropCount(), 0U)
       << "pipe must absorb 8 ticks x 32 frames between flushes";
 }
+
+namespace {
+
+/// Sets this binary's thread default before PERF_MAIN()'s main() parses the flags, so
+/// `--threads` overrides it: the contended case with one thread has nobody to contend with.
+const bool THREAD_DEFAULT_SET = []() noexcept {
+  ub::detail::perfConfigSingleton().threads = 4;
+  return true;
+}();
+
+} // namespace
 
 PERF_MAIN()

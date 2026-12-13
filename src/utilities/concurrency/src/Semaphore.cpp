@@ -8,6 +8,27 @@
 namespace apex {
 namespace concurrency {
 
+/* ----------------------------- File Helpers ----------------------------- */
+
+namespace {
+
+/// Takes one permit if the count holds one: a compare-exchange loop. Local to this file so
+/// that acquire() and tryAcquire() each hold it inline: a member function of a shared library
+/// is reached by a call through the procedure linkage table.
+bool takePermit(std::atomic<std::uint32_t>& count) noexcept {
+  std::uint32_t current = count.load(std::memory_order_relaxed);
+  while (current > 0) {
+    if (count.compare_exchange_weak(current, current - 1, std::memory_order_acquire,
+                                    std::memory_order_relaxed)) {
+      return true;
+    }
+    // A failed exchange reloads current.
+  }
+  return false;
+}
+
+} // namespace
+
 /* ----------------------------- Semaphore Methods ----------------------------- */
 
 Semaphore::Semaphore(std::size_t initial) noexcept : count_(static_cast<std::uint32_t>(initial)) {}
@@ -15,13 +36,8 @@ Semaphore::Semaphore(std::size_t initial) noexcept : count_(static_cast<std::uin
 void Semaphore::acquire() {
   for (;;) {
     // Fast path: decrement if a permit is available.
-    std::uint32_t current = count_.load(std::memory_order_relaxed);
-    while (current > 0) {
-      if (count_.compare_exchange_weak(current, current - 1, std::memory_order_acquire,
-                                       std::memory_order_relaxed)) {
-        return;
-      }
-      // current updated by CAS failure, retry the fast path.
+    if (takePermit(count_)) {
+      return;
     }
 
     // Slow path: no permit. Announce as a waiter, then re-check count_ before
@@ -38,27 +54,15 @@ void Semaphore::acquire() {
   }
 }
 
-bool Semaphore::tryAcquire() {
-  // Lock-free CAS loop.
-  std::uint32_t current = count_.load(std::memory_order_relaxed);
-  while (current > 0) {
-    if (count_.compare_exchange_weak(current, current - 1, std::memory_order_acquire,
-                                     std::memory_order_relaxed)) {
-      return true;
-    }
-    // current is updated by CAS failure
-  }
-  return false;
-}
+bool Semaphore::tryAcquire() { return takePermit(count_); }
 
 void Semaphore::release(std::size_t count) {
   count_.fetch_add(static_cast<std::uint32_t>(count), std::memory_order_seq_cst);
 
-  // Only touch the futex when a thread is actually parked. The common hot
-  // path (busy pool, no waiters) is a single atomic add plus a relaxed-cost
-  // load of waiters_ -- no notify syscall and no waiter-pool lookup, so it
-  // stays lock-free and RT-safe. The seq_cst above pairs with acquire()'s
-  // waiter registration so the wake is never lost.
+  // Only touch the futex when a thread is actually parked. With no waiter
+  // the call is the atomic add and a load of waiters_: no notify call, so no
+  // system call and no waiter-pool lookup. The seq_cst above pairs with
+  // acquire()'s waiter registration so the wake is never lost.
   if (waiters_.load(std::memory_order_seq_cst) != 0) {
     if (count == 1) {
       count_.notify_one();

@@ -7,7 +7,7 @@
  * Design goals:
  *  - C++20: the slow path parks on std::atomic::wait.
  *  - Blocking acquire with optional timeout.
- *  - Non-blocking tryAcquire for RT-safe paths.
+ *  - tryAcquire never parks.
  *  - Release can be called from any thread.
  *
  * Use cases:
@@ -15,6 +15,8 @@
  *  - Producer-consumer throttling.
  *  - Task gating and synchronization.
  */
+
+#include "src/utilities/concurrency/inc/Deadline.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -34,6 +36,13 @@ namespace concurrency {
  * A semaphore maintains an internal count. acquire() blocks until count > 0,
  * then decrements. release() increments the count and wakes waiters.
  *
+ * Atomic updates: tryAcquire() is a compare-exchange loop and release() one
+ * add. Each update is one instruction on x86-64 and on AArch64 with the LSE
+ * instructions (Armv8.1 and later). On AArch64 without them it is an
+ * exclusive load and store repeated until the store succeeds, with no
+ * per-caller bound on the repeats; a build that does not fix the instruction
+ * set chooses between the two forms on the running CPU.
+ *
  * @note Thread-safe: All methods are safe to call from any thread.
  * @note Count bound: the count is 32 bits wide and the caller keeps it in range. The initial
  *       count and every release() argument are at most UINT32_MAX, and no release may take the
@@ -46,7 +55,7 @@ public:
   /**
    * @brief Construct a semaphore with initial count.
    * @param initial Initial count (default 0), at most UINT32_MAX.
-   * @note Trivial: holds a single atomic counter, no internal allocation.
+   * @note RT-safe: initialises two atomic words; no allocation or system call.
    */
   explicit Semaphore(std::size_t initial = 0) noexcept;
 
@@ -78,7 +87,8 @@ public:
 
   /**
    * @brief Try to acquire with timeout.
-   * @param timeout Maximum time to wait.
+   * @param timeout Maximum time to wait. One too long to add to the clock waits until the
+   *        clock's last instant (Deadline.hpp).
    * @return True if acquired, false if timeout elapsed.
    * @note NOT RT-safe: May block up to timeout.
    */
@@ -90,7 +100,10 @@ public:
    * @param count Number to add (default 1), at most UINT32_MAX.
    * @pre The permits outstanding after this release, and after any release running at the same
    *      time, do not exceed UINT32_MAX.
-   * @note RT-safe: Atomic fetch_add + notify.
+   * @note RT-DEPENDS: one atomic add and one load, with no lock or
+   *       allocation. With a thread parked in acquire() it also issues a
+   *       futex wake, a system call. The add is as bounded as the target
+   *       makes it (Atomic updates).
    */
   void release(std::size_t count = 1);
 
@@ -108,8 +121,8 @@ private:
   std::atomic<std::uint32_t> count_;
 
   // Number of threads parked in acquire(). release() only issues a futex
-  // wake when this is non-zero, so the hot path (busy pool, no waiters) pays
-  // just an atomic add + load -- no notify call. seq_cst on count_/waiters_
+  // wake when this is non-zero, so a release with no waiter pays just an
+  // atomic add + load -- no notify call. seq_cst on count_/waiters_
   // forms a Dekker handshake that keeps the wakeup from being lost.
   std::atomic<std::uint32_t> waiters_{0};
 };
@@ -126,7 +139,7 @@ bool Semaphore::tryAcquireFor(const std::chrono::duration<Rep, Period>& timeout)
   // Slow path: poll with bounded exponential backoff until the deadline.
   // atomic::wait has no timed overload, so a timed acquire polls rather than
   // parks.
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto deadline = deadlineAfter(timeout);
   std::chrono::nanoseconds backoff{500};
   const std::chrono::nanoseconds maxBackoff{std::chrono::microseconds(100)};
   while (std::chrono::steady_clock::now() < deadline) {

@@ -9,16 +9,15 @@
 
 #include <array>
 #include <cstdio>
-#include <system_error>
 #include <thread>
+#include <utility>
 
 namespace apex {
 namespace concurrency {
 
 /* ----------------------------- PoolBase Methods ----------------------------- */
 
-bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, WorkerEntry entry,
-                            void* pool) {
+bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, WorkerEntry entry) {
   const std::size_t WORKERS = tallies_.size();
   // The workers inherit the blocked process signals; the scope hands the
   // constructing thread its own mask back when the spawn is over, success
@@ -33,25 +32,34 @@ bool PoolBase::spawnWorkers(const PoolConfig& config, const char* namePrefix, Wo
   std::size_t started = 0;
   try {
     for (; started < WORKERS; ++started) {
-      workers_.emplace_back([this, config, namePrefix, entry, pool, started, &configured]() {
+      workers_.emplace_back([this, config, namePrefix, entry, started, &configured]() {
         // The worker's name: the prefix and its index (15 characters and a terminator on Linux).
         std::array<char, 16> name{};
         std::snprintf(name.data(), name.size(), "%s%zu", namePrefix, started);
-        if (!applyPoolConfig(config, name.data())) {
+        if (!applyThreadConfig(config, name.data())) {
           configFailures_.fetch_add(1, std::memory_order_acq_rel);
         }
         configured.countDown();
-        entry(pool, tallies_[started]);
+        entry(*this, tallies_[started]);
       });
     }
-  } catch (const std::system_error&) {
-    // A thread could not start. The arrivals that will never come are counted
-    // here, so the wait below still ends once every worker that did start has
-    // applied its configuration and let go of the latch.
+  } catch (...) {
+    // A thread could not start: the thread limit, or the allocation of what
+    // the thread carries. Whatever was thrown, the workers already started
+    // hold the latch and are joinable, so nothing may unwind past here. The
+    // arrivals that will never come are counted, so the wait below still
+    // ends once every worker that did start has applied its configuration
+    // and let go of the latch.
     configured.countDown(WORKERS - started);
   }
   configured.wait();
-  return started == WORKERS;
+  // A pool asked for no workers runs nothing: it is refused like one whose
+  // workers could not start.
+  if (WORKERS == 0 || started != WORKERS) {
+    return false;
+  }
+  running_.store(WORKERS, std::memory_order_release);
+  return true;
 }
 
 void PoolBase::joinWorkers() noexcept {
@@ -60,19 +68,23 @@ void PoolBase::joinWorkers() noexcept {
     worker.join();
   }
   workers_.clear();
+  running_.store(0, std::memory_order_release);
 }
 
-std::queue<TaskError> PoolBase::collectErrors() {
+TaskErrors PoolBase::collectErrors() {
   const std::lock_guard<std::mutex> LOCK(errorMutex_);
-  std::queue<TaskError> out = std::move(errorQueue_);
-  errorQueue_ = {};
   hasErrors_.value.store(false, std::memory_order_release);
-  return out;
+  return std::exchange(errors_, {});
 }
 
 void PoolBase::recordFailure(const char* label, std::uint8_t code) {
   const std::lock_guard<std::mutex> LOCK(errorMutex_);
-  errorQueue_.push(TaskError{label, code, PoolStatus::TASK_FAILED});
+  if (errors_.count < TaskErrors::CAPACITY) {
+    errors_.errors[errors_.count] = TaskError{label, code};
+    ++errors_.count;
+  } else {
+    ++errors_.dropped;
+  }
   hasErrors_.value.store(true, std::memory_order_release);
 }
 

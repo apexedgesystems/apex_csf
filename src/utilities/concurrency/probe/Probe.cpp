@@ -10,6 +10,7 @@
 
 #include "src/utilities/concurrency/inc/Barrier.hpp"
 #include "src/utilities/concurrency/inc/Cache.hpp"
+#include "src/utilities/concurrency/inc/Deadline.hpp"
 #include "src/utilities/concurrency/inc/Delegate.hpp"
 #include "src/utilities/concurrency/inc/Latch.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
@@ -57,9 +58,14 @@ std::size_t probe() {
   ThreadPoolLockFree lockFree(1, 4);
   const PoolStatus STATUS = lockFree.tryEnqueue("probe", DelegateU8{&noop, nullptr});
   WorkerSignalScope signals;
+  Semaphore permits(1);
+  const bool PERMIT = permits.tryAcquireFor(std::chrono::microseconds(0));
+  permits.release();
   return barrier.expected() + latch.count() + static_cast<std::size_t>(MOVED) +
          static_cast<std::size_t>(HELD) + pool.workerCount() + lockFree.workerConfigFailures() +
          static_cast<std::size_t>(STATUS == PoolStatus::SUCCESS) +
          static_cast<std::size_t>(latch.waitFor(std::chrono::microseconds(0))) +
+         static_cast<std::size_t>(barrier.arriveAndWaitFor(std::chrono::microseconds(0))) +
+         static_cast<std::size_t>(PERMIT) + permits.count() +
          static_cast<std::size_t>(lock.isLocked());
 }

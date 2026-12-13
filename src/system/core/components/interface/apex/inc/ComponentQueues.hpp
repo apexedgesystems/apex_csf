@@ -6,19 +6,18 @@
  *
  * Each component gets a dedicated pair of queues:
  * - cmdInbox: MPMC queue (multiple producers: EXTERNAL_IO + TASK_EXEC threads)
- * - tlmOutbox: SPSC queue (single producer: TASK_EXEC, single consumer: TASK_EXEC)
+ * - tlmOutbox: MPMC queue (producers: any TASK_EXEC task posting for the component, which
+ *   under the multi-thread scheduler is more than one thread: the telemetry manager posts
+ *   with a subscribed component's UID from its own task; one consumer: the interface's drain)
  *
  * This decouples network I/O timing from scheduler-driven component execution.
  *
- * Zero-Copy Architecture:
- * - Queues now store MessageBuffer* (8-byte pointers) instead of AprotoMessage (4KB structs)
- * - Memory reduction: 384KB -> 768 bytes per component (99.8%)
- * - Queue operations: ~50-100x faster (cache-friendly pointer passing)
+ * Zero copy: the queues hold MessageBuffer pointers, not messages. A slot is one queue cell
+ * whatever the message's size, and a push or a pop moves a pointer.
  */
 
 #include "src/system/core/components/interface/apex/inc/MessageBuffer.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
-#include "src/utilities/concurrency/inc/SPSCQueue.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -62,7 +61,8 @@ inline constexpr std::size_t DEFAULT_TLM_QUEUE_CAPACITY = 64;
 struct ComponentQueues {
   apex::concurrency::LockFreeQueue<MessageBuffer*>
       cmdInbox; ///< MPMC: EXTERNAL_IO + TASK_EXEC producers.
-  apex::concurrency::SPSCQueue<MessageBuffer*> tlmOutbox; ///< SPSC: TASK_EXEC -> TASK_EXEC.
+  apex::concurrency::LockFreeQueue<MessageBuffer*>
+      tlmOutbox; ///< MPMC: TASK_EXEC producers, the interface's drain consumes.
 
   /**
    * @brief Construct queue pair with specified capacities.
@@ -74,7 +74,7 @@ struct ComponentQueues {
                   std::size_t tlmCapacity = DEFAULT_TLM_QUEUE_CAPACITY)
       : cmdInbox(cmdCapacity), tlmOutbox(tlmCapacity) {}
 
-  // Non-copyable / non-movable (SPSCQueue is non-copyable).
+  // Non-copyable / non-movable (the queues are).
   ComponentQueues(const ComponentQueues&) = delete;
   ComponentQueues& operator=(const ComponentQueues&) = delete;
   ComponentQueues(ComponentQueues&&) = delete;

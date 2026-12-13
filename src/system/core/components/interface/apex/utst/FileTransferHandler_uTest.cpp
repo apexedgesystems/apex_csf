@@ -7,6 +7,8 @@
 #include "src/system/core/infrastructure/protocols/aproto/inc/AprotoTypes.hpp"
 #include "src/utilities/checksums/crc/inc/Crc.hpp"
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstring>
 
@@ -27,9 +29,12 @@ namespace fs = std::filesystem;
 class FileTransferHandlerTest : public ::testing::Test {
 protected:
   void SetUp() override {
-    // Create a unique temp directory per test instance to avoid parallel races.
+    // One directory for each process and case: ctest runs the cases of this suite at the same
+    // time, each in a process of its own. The fixture's address does not tell them apart: under
+    // ThreadSanitizer it is the same in every process.
+    const auto* const INFO = ::testing::UnitTest::GetInstance()->current_test_info();
     testRoot_ = fs::temp_directory_path() /
-                ("apex_ft_test_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+                ("apex_ft_test_" + std::to_string(::getpid()) + "_" + INFO->name());
     fs::create_directories(testRoot_);
     handler_ = system_core::interface::FileTransferHandler(testRoot_);
   }

@@ -17,6 +17,8 @@
  *  - Worker thread coordination.
  */
 
+#include "src/utilities/concurrency/inc/Deadline.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -36,6 +38,14 @@ namespace concurrency {
  * Once all expected threads arrive, they are all released and the barrier
  * resets for the next phase.
  *
+ * Destruction: the barrier may be destroyed only once every arrival call on
+ * it has returned. The arrival that completes a phase wakes the others
+ * after it has let go of the mutex, so a participant that returns, or a
+ * thread that reads the new generation(), is not the last one inside the
+ * barrier: join the participants, or otherwise know they are all out,
+ * before the barrier goes. (A Latch is the primitive whose waiter may
+ * destroy it on return.)
+ *
  * @note Thread-safe: All methods are safe to call from any thread.
  */
 class Barrier {
@@ -43,7 +53,9 @@ public:
   /**
    * @brief Construct a barrier for the specified number of threads.
    * @param expected Number of threads that must arrive.
-   * @note NOT RT-safe: May allocate internally (mutex, CV).
+   * @note RT-DEPENDS: member initialisation only, with no allocation or
+   *       system call, where the standard library builds its mutex and
+   *       condition variable in place, as libstdc++ does on glibc.
    */
   explicit Barrier(std::size_t expected) noexcept;
 
@@ -71,7 +83,8 @@ public:
    * A timed-out arrival is withdrawn: the phase no longer counts the caller,
    * so a later retry is one new arrival and the barrier stays usable.
    *
-   * @param timeout Maximum time to wait.
+   * @param timeout Maximum time to wait. One too long to add to the clock waits until the
+   *        clock's last instant (Deadline.hpp).
    * @return True if barrier was reached, false if timeout.
    * @note NOT RT-safe: May block up to timeout.
    */
@@ -87,7 +100,9 @@ public:
    * left, every arrival, a drop included, completes a phase by itself and
    * advances the generation.
    *
-   * @note RT-safe when uncontended: Single mutex lock.
+   * @note NOT RT-safe: takes the mutex every arrival shares, which has no
+   *       priority inheritance, and a drop that completes the phase wakes
+   *       the waiters: a system call when one is parked.
    */
   void arriveAndDrop();
 
@@ -107,9 +122,10 @@ public:
   [[nodiscard]] std::size_t generation() const;
 
 private:
-  /// Count one arrival of the current phase under the lock; true when it
-  /// completes the phase, which then resets for the participants left.
-  bool arriveLocked() noexcept;
+  /// Count one arrival of the current phase under `lk`. True when it
+  /// completes the phase: the phase is reset for the participants left,
+  /// `lk` is released and the waiters are woken.
+  bool arrive(std::unique_lock<std::mutex>& lk) noexcept;
 
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -125,14 +141,12 @@ bool Barrier::arriveAndWaitFor(const std::chrono::duration<Rep, Period>& timeout
   std::unique_lock<std::mutex> lk(mutex_);
   const std::size_t MY_GEN = generation_.load(std::memory_order_relaxed);
 
-  if (arriveLocked()) {
-    lk.unlock();
-    cv_.notify_all();
+  if (arrive(lk)) {
     return true;
   }
 
   // Wait for this generation to complete
-  const bool COMPLETED = cv_.wait_for(lk, timeout, [this, MY_GEN]() {
+  const bool COMPLETED = cv_.wait_until(lk, deadlineAfter(timeout), [this, MY_GEN]() {
     return generation_.load(std::memory_order_relaxed) != MY_GEN;
   });
   if (!COMPLETED) {
