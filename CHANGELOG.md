@@ -74,11 +74,14 @@ any such change is called out explicitly in its entry.
 - `LockFreeQueue::close()`, `closed()` and `drained()` end the producers'
   side in one step and tell when every accepted element has been taken;
   `tryPushOrdered()` publishes with a sequentially consistent store.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `LockFreeQueue::tryPopSoleConsumer()`: a pop with no compare-and-swap for a
   queue that one thread at a time consumes; the interface's two drains use
   it.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `COMPAT_ALWAYS_INLINE` in `compat_attributes.hpp` builds a function into
   each of its callers; the lock-free queue's push uses it for its claim step.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Changed
 
@@ -166,25 +169,32 @@ any such change is called out explicitly in its entry.
   producers: an enqueue is the queue push plus a wake only for an idle
   worker. The pool must outlive every `tryEnqueue()` call. Breaking for
   binaries: rebuild consumers of `utilities_concurrency`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `LockFreeQueue::tryPush()` publishes with a release store in every build;
   where the compiler did not inline the push it was built with the ordered
   push's full-barrier store.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Real-time labels of the concurrency library corrected in the headers and
   the README: `Semaphore::release()`, `SpinLock::lock()` and `tryLock()` are
   RT-DEPENDS; `Latch::countDown()` and `Barrier::arriveAndDrop()` NOT RT-safe.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The performance sections of the concurrency and interface READMEs are
   measured again on the current build (Jetson AGX Thor, aarch64); the
   interface tables had stood since release 0.0.1.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Breaking: the constructors of `LockFreeQueue`, `SPSCQueue` and
   `RingBuffer` are no longer `noexcept`: a ring that cannot be built
   throws (`std::bad_array_new_length`, `std::bad_alloc`, or the element's
   own exception) where it used to end the process.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Breaking: `BufferPool::release()` returns whether the reference was given
   up, `MessageBuffer::decRef()` is removed (release the reference instead),
   and a `MessageBuffer` is one 64-byte unit. Rebuild consumers of
   `system_core_interface`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Breaking: the thread pools' `collectErrors()` returns `TaskErrors` (the
   first sixteen failures and a count of the rest) and allocates nothing.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Removed
 
@@ -202,6 +212,7 @@ any such change is called out explicitly in its entry.
 - Breaking: `TaskError::status` and `PoolStatus::TASK_FAILED` (the field
   only ever held that one value) and `applyPoolConfig()`; `PoolConfig` is
   now an alias of `ThreadConfig`, which it duplicated.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Fixed
 
@@ -322,28 +333,37 @@ any such change is called out explicitly in its entry.
 - A thread pool given no workers refuses tasks instead of accepting ones
   that never run, and a worker start that fails with any exception
   leaves an invalid pool instead of ending the process or hanging.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `LockFreeQueue`, `SPSCQueue` and `RingBuffer` refuse a capacity whose
   storage cannot be sized instead of writing into a zero-byte allocation.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `Semaphore::tryAcquireFor()`, `Latch::waitFor()` and
   `Barrier::arriveAndWaitFor()` wait when given a timeout too long to add
   to the clock (a duration's largest value) instead of returning at once.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `BufferPool::release()` refuses a pointer that is not one of its buffers
   in every build; a release build used to write outside the pool.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `MonteCarloDriver::execute()` returns when its pool refuses a worker task
   (calls that overlap on one driver) instead of waiting for it for good;
   it throws when the pool takes none.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - A second `ThreadPool::shutdown()` made while another is joining the
   workers returns at once instead of joining them too, and both pools'
   `isValid()` and `workerCount()` may be read while the pool stops.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The log I/O threads are created with the process signals blocked instead
   of blocking them after they start, and thread pool workers also block
   SIGQUIT and SIGHUP, the rest of the set the executive waits on.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - More than one task can post telemetry for the same component at once (the
   telemetry manager and the component itself): the outbox takes several
   producers; telemetry frames are numbered where they are framed and
   commands from an atomic counter.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `apex_add_gtest()` stops the configure when a `TIMING_TESTS` name is not
   a test of its target; it used to ignore the name.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 
 ### Security
 
