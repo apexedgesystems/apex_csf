@@ -80,3 +80,33 @@ TEST(CompanionSetAllocationTest, DeclaredStampAllocatesOnlyWhenItDeclares) {
   set.stampAllDeclared(mna, DT);
   EXPECT_EQ(AllocationCount::stop(), 0U);
 }
+
+/**
+ * @test Into a system with room for the stamps, stampAllHeld allocates on
+ *       its first call, for its record, and on none after it; updateAllHeld
+ *       allocates nothing.
+ */
+TEST(CompanionSetAllocationTest, HeldStampAndUpdateAllocateNothingOnceTheRecordHasRoom) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  CompanionSet set = chain();
+  MnaSystemSparse mna(NETS);
+  // The stamps go by net: one pass gives the system room for them.
+  set.stampAll(mna, DT);
+  const std::vector<double> SOLVED(NETS, 1.0);
+
+  mna.clear();
+  {
+    AllocationCount count;
+    set.stampAllHeld(mna, DT);
+    EXPECT_GT(AllocationCount::stop(), 0U);
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    AllocationCount count;
+    set.updateAllHeld(SOLVED);
+    mna.clear();
+    set.stampAllHeld(mna, DT);
+    EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
+  }
+}

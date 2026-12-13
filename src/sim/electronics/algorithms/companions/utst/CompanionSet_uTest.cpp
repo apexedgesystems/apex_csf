@@ -679,3 +679,164 @@ TEST(CompanionSetTest, DeclaredEntriesAreDeclaredAnewInAnotherSystem) {
   }
   EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
 }
+
+/* ----------------------------- Held Stamps ----------------------------- */
+
+namespace {
+
+/** @brief A capacitor between nets 2 and 3 and an inductor from net 3 to ground, two steps of 1 us
+ * behind them. */
+CompanionSet setWithHistory(IntegrationMethod method) {
+  CompanionSet set;
+  set.addCapacitor(2, 3, 2e-9);
+  set.addInductor(3, 0, 1e-3);
+  set.updateAll({0.0, 5.0, 2.0, -1.0}, 1e-6, method);
+  set.updateAll({0.0, 5.0, 2.5, -0.5}, 1e-6, method);
+  return set;
+}
+
+/** @brief The history of @p actual 's first capacitor and inductor is that of @p expected 's. */
+void expectSameHistory(const CompanionSet& actual, const CompanionSet& expected) {
+  EXPECT_DOUBLE_EQ(actual.capacitor(0).prevVoltage, expected.capacitor(0).prevVoltage);
+  EXPECT_DOUBLE_EQ(actual.capacitor(0).prev2Voltage, expected.capacitor(0).prev2Voltage);
+  EXPECT_DOUBLE_EQ(actual.capacitor(0).current, expected.capacitor(0).current);
+  EXPECT_DOUBLE_EQ(actual.capacitor(0).prevStep, expected.capacitor(0).prevStep);
+  EXPECT_DOUBLE_EQ(actual.inductor(0).prevCurrent, expected.inductor(0).prevCurrent);
+  EXPECT_DOUBLE_EQ(actual.inductor(0).prev2Current, expected.inductor(0).prev2Current);
+  EXPECT_DOUBLE_EQ(actual.inductor(0).voltage, expected.inductor(0).voltage);
+  EXPECT_DOUBLE_EQ(actual.inductor(0).prevStep, expected.inductor(0).prevStep);
+}
+
+} // namespace
+
+/**
+ * @test By each method, stampAllHeld stamps what stampAll does and
+ *       updateAllHeld leaves the history updateAll does, for elements with
+ *       two steps behind them and a step of another length.
+ */
+TEST(CompanionSetTest, HeldStampsStampAndUpdateLikeStampAllAndUpdateAll) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::BACKWARD_EULER, IntegrationMethod::TRAPEZOIDAL,
+        IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    CompanionSet direct = setWithHistory(METHOD);
+    CompanionSet held = setWithHistory(METHOD);
+    const double DT = 2.5e-7;
+
+    const auto DIRECT = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+      direct.stampAll(mna, DT, METHOD);
+    });
+    const auto HELD = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+      held.stampAllHeld(mna, DT, METHOD);
+    });
+    ASSERT_EQ(DIRECT.size(), HELD.size());
+    for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+      EXPECT_DOUBLE_EQ(HELD[n], DIRECT[n]) << "net " << n;
+    }
+    EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
+
+    direct.updateAll(DIRECT, DT, METHOD);
+    held.updateAllHeld(HELD);
+    expectSameHistory(held, direct);
+    EXPECT_DOUBLE_EQ(held.capacitor(0).prevStep, DT);
+  }
+}
+
+/**
+ * @test updateAllHeld takes the step from what was stamped: what is written
+ *       to the set between the stamp and the update does not enter it.
+ *
+ * After the stamp each element is given another value, another net and
+ * another history, and a capacitor is added. The update leaves the
+ * history of a set nothing was written to, between the nets that were
+ * stamped; the new values and nets stay for the next stamp, and the added
+ * capacitor is as it was added.
+ */
+TEST(CompanionSetTest, HeldStampsTakeTheStepFromWhatWasStamped) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::BACKWARD_EULER, IntegrationMethod::TRAPEZOIDAL,
+        IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    CompanionSet untouched = setWithHistory(METHOD);
+    CompanionSet written = setWithHistory(METHOD);
+    const double DT = 2.5e-7;
+    const std::vector<double> SOLVED = {0.0, 5.0, 3.0, 0.25};
+    sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+
+    untouched.stampAllHeld(mna, DT, METHOD);
+    untouched.updateAllHeld(SOLVED);
+
+    mna.clear();
+    written.stampAllHeld(mna, DT, METHOD);
+    written.capacitor(0).capacitance = 6e-9;
+    written.capacitor(0).posNet = 1;
+    written.capacitor(0).prevVoltage = 9.0;
+    written.capacitor(0).current = 7.0;
+    written.capacitor(0).prevStep = 3.0;
+    written.inductor(0).inductance = 3e-3;
+    written.inductor(0).negNet = 1;
+    written.inductor(0).prevCurrent = 9.0;
+    written.inductor(0).voltage = 7.0;
+    written.inductor(0).prevStep = 3.0;
+    written.addCapacitor(1, 0, 1e-9);
+    written.updateAllHeld(SOLVED);
+
+    expectSameHistory(written, untouched);
+    // The step was taken between the stamped nets: 3 V and 0.25 V.
+    EXPECT_DOUBLE_EQ(written.capacitor(0).prevVoltage, 2.75);
+    EXPECT_DOUBLE_EQ(written.inductor(0).voltage, 0.25);
+    EXPECT_DOUBLE_EQ(written.capacitor(0).capacitance, 6e-9);
+    EXPECT_EQ(written.capacitor(0).posNet, 1U);
+    EXPECT_DOUBLE_EQ(written.inductor(0).inductance, 3e-3);
+    EXPECT_EQ(written.inductor(0).negNet, 1U);
+    EXPECT_DOUBLE_EQ(written.capacitor(1).prevVoltage, 0.0);
+    EXPECT_DOUBLE_EQ(written.capacitor(1).current, 0.0);
+    EXPECT_DOUBLE_EQ(written.capacitor(1).prevStep, 0.0);
+  }
+}
+
+/**
+ * @test What stampAllHeld holds is used by one update: a second without a
+ *       stamp between changes nothing, and neither does one before any
+ *       stamp.
+ */
+TEST(CompanionSetTest, HeldStampsAreUsedByOneUpdate) {
+  CompanionSet set = setWithHistory(IntegrationMethod::GEAR2);
+  const CompanionSet BEFORE_ANY = set;
+  set.updateAllHeld({0.0, 5.0, 3.0, 0.25});
+  expectSameHistory(set, BEFORE_ANY);
+
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  set.stampAllHeld(mna, 2.5e-7, IntegrationMethod::GEAR2);
+  set.updateAllHeld({0.0, 5.0, 3.0, 0.25});
+  const CompanionSet ONCE = set;
+  EXPECT_DOUBLE_EQ(ONCE.capacitor(0).prevVoltage, 2.75);
+
+  set.updateAllHeld({0.0, 5.0, 4.0, 1.0});
+  expectSameHistory(set, ONCE);
+}
+
+/**
+ * @test A stamp replaces a record no update used, as a step that is refused
+ *       leaves one: the update takes the step of the last stamp alone.
+ */
+TEST(CompanionSetTest, HeldStampsReplaceARecordNoUpdateUsed) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::TRAPEZOIDAL, IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    CompanionSet once = setWithHistory(METHOD);
+    CompanionSet twice = setWithHistory(METHOD);
+    const std::vector<double> SOLVED = {0.0, 5.0, 3.0, 0.25};
+    sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+
+    once.stampAllHeld(mna, 2.5e-7, METHOD);
+    once.updateAllHeld(SOLVED);
+
+    mna.clear();
+    twice.stampAllHeld(mna, 1e-6, METHOD);
+    mna.clear();
+    twice.stampAllHeld(mna, 2.5e-7, METHOD);
+    twice.updateAllHeld(SOLVED);
+    expectSameHistory(twice, once);
+  }
+}

@@ -19,6 +19,7 @@
 
 using sim::electronics::algorithms::mna::MnaSystem;
 using sim::electronics::algorithms::mna::MnaSystemSparse;
+using sim::electronics::algorithms::transient::IntegrationMethod;
 using sim::electronics::algorithms::transient::TransientConfig;
 using sim::electronics::algorithms::transient::TransientResult;
 using sim::electronics::algorithms::transient::TransientSolver;
@@ -763,16 +764,78 @@ TEST(TransientSteppingTest, LastIterateAllowedComesFromMeasuredFactors) {
 /**
  * @test The reactive elements are stamped once for a Newton step: one
  *       changed while the step is being solved is in the equations from
- *       the next step.
+ *       the next step, and the step leaves the history of the equations it
+ *       solved.
  *
- * 5 V through 1 kOhm onto a capacitor at 0 V, backward Euler steps of
- * 1 us: the net comes to (5 G + (C / dt) v) / (G + C / dt) from v. The
- * stamp callback makes the capacitor 3 nF at its second call, during the
- * first step. That step ends where 1 nF takes it, 2.5 V; the second, with
- * 3 nF from 2.5 V, at 3.125 V.
+ * 5 V through G = 1 mS onto a capacitor at 0 V, steps of 1 us. The stamp
+ * callback makes the capacitor 3 nF at its second call, during the first
+ * step, which is solved with 1 nF: C / dt = 1 mS, then 3 mS.
+ *
+ * - Backward Euler: 1 mS and no source give 5 G / 2 mS = 2.5 V, carrying
+ *   1 mS * 2.5 V = 2.5 mA. Then 3 mS with 3 mS * 2.5 V: 12.5 mA / 4 mS =
+ *   3.125 V.
+ * - Trapezoidal: 2 mS and no source give 5 / 3 V, carrying 10 / 3 mA. Then
+ *   6 mS with 6 mS * 5 / 3 V + 10 / 3 mA: (5 + 40 / 3) mA / 7 mS =
+ *   55 / 21 V. Taken with 3 nF, the first step's current would read 10 mA
+ *   and the second step would end at 25 / 7 V.
+ * - GEAR2: its first step is backward Euler's. Then 3 / 2 * 3 mS with
+ *   3 mS * (2 * 2.5 V - 0 / 2): 20 mA / 5.5 mS = 40 / 11 V.
  */
 TEST(TransientSteppingTest, ReactiveElementsAreStampedOnceForANewtonStep) {
-  TransientSolver solver(3);
+  struct Case {
+    IntegrationMethod method;
+    double firstVolts;
+    double firstAmperes;
+    double secondVolts;
+  };
+  for (const Case& CASE :
+       {Case{IntegrationMethod::BACKWARD_EULER, 2.5, 2.5e-3, 3.125},
+        Case{IntegrationMethod::TRAPEZOIDAL, 5.0 / 3.0, 1.0 / 300.0, 55.0 / 21.0},
+        Case{IntegrationMethod::GEAR2, 2.5, 2.5e-3, 40.0 / 11.0}}) {
+    SCOPED_TRACE(static_cast<int>(CASE.method));
+    TransientSolver solver(3);
+    solver.setSparse(true);
+    solver.setAlwaysReanalyze(true);
+    solver.setIntegrationMethod(CASE.method);
+    const std::size_t CAPACITOR = solver.companions().addCapacitor(2, 0, 1.0e-9);
+    int call = 0;
+    solver.setStatefulStampCallbackSparse(
+        [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+          if (++call == 2) {
+            solver.companions().capacitor(CAPACITOR).capacitance = 3.0e-9;
+          }
+          mna.addVoltageSource(1, 0, 5.0);
+          mna.addConductance(1, 2, 1.0e-3);
+        });
+    solver.prevVoltages().assign(3, 0.0);
+    TransientState state;
+    state.resize(3, 1);
+    state.nodeVoltages.assign(3, 0.0);
+
+    ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+    EXPECT_GE(call, 2);
+    EXPECT_NEAR(state.nodeVoltages[2], CASE.firstVolts, 1e-9);
+    EXPECT_NEAR(solver.companions().capacitor(CAPACITOR).current, CASE.firstAmperes, 1e-12);
+    ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+    EXPECT_NEAR(state.nodeVoltages[2], CASE.secondVolts, 1e-9);
+  }
+}
+
+/**
+ * @test A reactive element moved to another net while a Newton step is
+ *       being solved takes the step where it was solved.
+ *
+ * 5 V through 1 mS onto net 2 and through 1 mS onto net 3; a capacitor of
+ * 1 nF on net 2 at 0 V, backward Euler steps of 1 us (C / dt = 1 mS). The
+ * stamp callback moves the capacitor to net 3 at its second call. The
+ * first step leaves net 2 at 2.5 V and net 3, with nothing on it, at 5 V:
+ * the capacitor has 2.5 V, the voltage of the net it was solved on. The
+ * second step solves it on net 3 from there: (5 + 2.5) mA / 2 mS = 3.75 V,
+ * and net 2 is at 5 V. Taken from the net it was moved to, it would have
+ * 5 V and net 3 would stay there.
+ */
+TEST(TransientSteppingTest, ElementMovedDuringANewtonStepTakesItWhereItWasSolved) {
+  TransientSolver solver(4);
   solver.setSparse(true);
   solver.setAlwaysReanalyze(true);
   const std::size_t CAPACITOR = solver.companions().addCapacitor(2, 0, 1.0e-9);
@@ -780,20 +843,65 @@ TEST(TransientSteppingTest, ReactiveElementsAreStampedOnceForANewtonStep) {
   solver.setStatefulStampCallbackSparse(
       [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
         if (++call == 2) {
-          solver.companions().capacitor(CAPACITOR).capacitance = 3.0e-9;
+          solver.companions().capacitor(CAPACITOR).posNet = 3;
         }
         mna.addVoltageSource(1, 0, 5.0);
         mna.addConductance(1, 2, 1.0e-3);
+        mna.addConductance(1, 3, 1.0e-3);
       });
-  solver.prevVoltages().assign(3, 0.0);
+  solver.prevVoltages().assign(4, 0.0);
   TransientState state;
-  state.resize(3, 1);
-  state.nodeVoltages.assign(3, 0.0);
+  state.resize(4, 1);
+  state.nodeVoltages.assign(4, 0.0);
 
   ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_GE(call, 2);
   EXPECT_NEAR(state.nodeVoltages[2], 2.5, 1e-9);
+  EXPECT_NEAR(state.nodeVoltages[3], 5.0, 1e-9);
+  EXPECT_NEAR(solver.companions().capacitor(CAPACITOR).prevVoltage, 2.5, 1e-9);
   ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
-  EXPECT_NEAR(state.nodeVoltages[2], 3.125, 1e-9);
+  EXPECT_NEAR(state.nodeVoltages[2], 5.0, 1e-9);
+  EXPECT_NEAR(state.nodeVoltages[3], 3.75, 1e-9);
+}
+
+/**
+ * @test A reactive element added while a Newton step is being solved is in
+ *       no equation of that step and takes no history from it.
+ *
+ * The circuit of ElementMovedDuringANewtonStepTakesItWhereItWasSolved. The
+ * stamp callback adds a second capacitor of 1 nF on net 3 at its second
+ * call. The first step leaves net 3 at 5 V, with nothing on it. The second
+ * step solves the new capacitor from the 0 V it was added with:
+ * 5 mA / 2 mS = 2.5 V. Given the first step's 5 V it would hold net 3
+ * there.
+ */
+TEST(TransientSteppingTest, ElementAddedDuringANewtonStepStartsWithTheNext) {
+  TransientSolver solver(4);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  solver.companions().addCapacitor(2, 0, 1.0e-9);
+  int call = 0;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        if (++call == 2) {
+          solver.companions().addCapacitor(3, 0, 1.0e-9);
+        }
+        mna.addVoltageSource(1, 0, 5.0);
+        mna.addConductance(1, 2, 1.0e-3);
+        mna.addConductance(1, 3, 1.0e-3);
+      });
+  solver.prevVoltages().assign(4, 0.0);
+  TransientState state;
+  state.resize(4, 1);
+  state.nodeVoltages.assign(4, 0.0);
+
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_GE(call, 2);
+  EXPECT_NEAR(state.nodeVoltages[3], 5.0, 1e-9);
+  ASSERT_EQ(solver.companions().capacitorCount(), 2U);
+  EXPECT_DOUBLE_EQ(solver.companions().capacitor(1).prevVoltage, 0.0);
+  ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.nodeVoltages[3], 2.5, 1e-9);
 }
 
 /**

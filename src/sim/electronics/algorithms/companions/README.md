@@ -218,8 +218,10 @@ void stampAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
 void stampConductanceAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
 void stampCurrentAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
 void stampAllDeclared(MnaSystemSparse& mna, double dt, IntegrationMethod method);
+void stampAllHeld(MnaSystemSparse& mna, double dt, IntegrationMethod method);
 
 void updateAll(const std::vector<double>& nodeVoltages, double dt, IntegrationMethod method);
+void updateAllHeld(const std::vector<double>& nodeVoltages) noexcept;
 void reset() noexcept;
 void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSiemens = 0.0);
 
@@ -240,6 +242,18 @@ have been changed since. A call that declares allocates; the others do not.
 The system then adds each conductance in place instead of sorting the set's
 triplets into its matrix at every assembly. An element that is moved leaves
 the entries of its old nets in the system's pattern, without a value.
+
+`stampAllHeld` and `updateAllHeld` are a pair for a caller that runs code it
+does not own between the stamp and the update, as a Newton iteration runs
+stamp callbacks. `stampAllHeld` stamps as `stampAll` does and keeps each
+element's nets and terms as stamped, the voltage or current they were taken
+from and the step's length. `updateAllHeld` updates each element from that
+record: the step is taken from the equations that were solved, whatever was
+written to the set in between. A value or net changed in between is stamped
+from the next step; a history changed in between is replaced by the step's;
+an element added in between is left as it was added. The record is used by
+one update. `stampAllHeld` allocates when the set has grown since its last
+call, and otherwise as `stampAll` into a sparse system does.
 
 `conductanceFactor` is the factor the method puts on C/dt for a step taken
 now: 1, 2, and for GEAR2 3/2 unless the step before had another length.
@@ -366,10 +380,12 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `CapacitorCompanion::geq`, `ieq`, `update`
 - `InductorCompanion::geq`, `ieq`, `update`
 - `CompanionSet::stampAll`, `stampConductanceAll`, `stampCurrentAll`,
-  `updateAll`, `reset`, `initializeFromDC`
+  `updateAll`, `updateAllHeld`, `reset`, `initializeFromDC`
 - `CompanionSet::stampAllDeclared` on a call that declares nothing: after
   its first for a system, with no element added and none moved to other
   nets since
+- `CompanionSet::stampAllHeld` after its first call and until elements are
+  added
 
 ### NOT RT-Safe Functions
 
@@ -377,6 +393,8 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `CompanionSet::stampAllDeclared` on its first call for a system, on the
   first after elements were added and on the first after an element's nets
   were changed (declares entries)
+- `CompanionSet::stampAllHeld` on its first call and on the first after
+  elements were added (its record grows)
 - `cuda::evaluateCapacitorsCuda`, `evaluateInductorsCuda` (device alloc + copy)
 
 ### Recommended Configuration

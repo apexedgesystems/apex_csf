@@ -161,9 +161,15 @@ companions and node voltages as before the step, and `run()` ends there.
 false and changes neither when one of them is negative or not finite.
 
 A sparse Newton step stamps the reactive elements once, before its first
-iteration, and every iteration starts from those stamps. An element changed
-while the step is being solved, by a stamp callback for instance, is in the
-equations from the next step. The pivot growth of a kept pivot order is
+iteration, and every iteration starts from those stamps. The step is
+accepted from what it stamped: the companion set keeps each element's nets
+and terms as stamped and updates the element from them. What a stamp
+callback writes to the set while the step is being solved does not enter
+that step. A changed value or net is in the equations from the next step; a
+changed history is replaced by the step's own; an element that is added
+starts with the next step, as it was added. The pre-batch callback runs
+before the stamp, and what it changes is in the step it precedes. The pivot
+growth of a kept pivot order is
 measured for the iterate that settles and for the last iterate allowed,
 not at every iteration; an iterate that stops moving on factors that fail
 the measure has not settled, and the next iteration pivots anew.

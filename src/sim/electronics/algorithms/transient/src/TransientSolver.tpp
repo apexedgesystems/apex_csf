@@ -174,12 +174,15 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
       // the last accepted state, not on the iterate: they are stamped once,
       // after the pre-batch callback, and every iteration starts from them.
       // The first iteration finds them in place; a later one clears to them.
-      // A circuit without reactive elements holds nothing and clears to
-      // nothing.
+      // The companion set holds what it stamped, and the step is accepted
+      // from that: a callback that writes to an element while the step is
+      // being solved changes neither its equations nor the history it
+      // leaves. A circuit without reactive elements holds nothing and
+      // clears to nothing.
       const bool REACTIVE = companions_.capacitorCount() + companions_.inductorCount() != 0;
       sparseMna_->clear();
       if (REACTIVE) {
-        companions_.stampAll(*sparseMna_, dt, method_);
+        companions_.stampAllHeld(*sparseMna_, dt, method_);
         sparseMna_->holdStampsAsStart();
       }
 
@@ -284,7 +287,9 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
       // Accept the result, converged or counted as not, and advance time
       prevVoltages_ = state.nodeVoltages;
-      companions_.updateAll(state.nodeVoltages, dt, method_);
+      if (REACTIVE) {
+        companions_.updateAllHeld(state.nodeVoltages);
+      }
       time_ += dt;
 
       sparseCacheValid_ = false;
