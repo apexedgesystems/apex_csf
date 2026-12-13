@@ -671,10 +671,6 @@ PERF_TEST(MnaSparse, StampThroughput) {
  * are per-instance so threads don't contend. The work is split round-
  * robin across `numThreads` `std::thread`s.
  *
- * Per pass-13 baseline single-threaded: 543 us per
- * stamp+factor+solve at this dim. At full thread parallelism with K
- * circuits, expected wall time is `(K / numThreads) * 543 us`.
- *
  * Reports per-circuit cost both serial and parallel for the same K,
  * giving the practical batched-MC throughput on the host machine.
  */

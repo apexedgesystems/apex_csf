@@ -371,7 +371,7 @@ private:
   TransientStatus solveCachedStepSparse(double dt, TransientState& state);
 
 public:
-  /// Mutable access to previous voltages (for clock forcing, Entry 14).
+  /// Mutable access to previous voltages (for clock forcing).
   /// @note RT-safe: accessor.
   std::vector<double>& prevVoltages() { return prevVoltages_; }
   /**

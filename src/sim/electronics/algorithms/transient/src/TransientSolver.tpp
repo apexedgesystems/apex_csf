@@ -164,8 +164,8 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         nrAcceptedV_.assign(prevVoltages_.begin(), prevVoltages_.end());
       }
 
-      // nrPreBatchCallback runs AFTER copy (Entry 16: reordering didn't
-      // unlock multi-instruction, structural limit is elsewhere).
+      // The pre-batch callback runs after the copy: what it writes to
+      // prevVoltages() is not in the first iterate.
       if (nrPreBatchCallback_) {
         nrPreBatchCallback_(dt);
       }
@@ -209,7 +209,6 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         // Limits max voltage change per NR iteration to 5V to prevent
         // divergence. Per-device fetlim/limvds handles most limiting during
         // stamp evaluation; this is a safety net for the full circuit.
-        // See COMPONENT_ARCHITECTURE.md Entry 10 for pass gate analysis.
         {
           double maxChange = 0;
           for (std::size_t i = 0; i < n; ++i) {
