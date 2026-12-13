@@ -539,14 +539,18 @@ public:
    */
   void stampAllHeld(MnaSystemSparse& mna, double dt,
                     IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) {
-    held_.clear();
-    held_.reserve(capacitors_.size() + inductors_.size());
+    const std::size_t COUNT = capacitors_.size() + inductors_.size();
+    if (held_.size() != COUNT) {
+      held_.resize(COUNT);
+    }
     heldCapacitors_ = capacitors_.size();
     heldStep_ = dt;
+    HeldStamp* next = held_.data();
     stampAllInto(mna, dt, method,
-                 [this](NetID pos, NetID neg, const CompanionTerms& terms, double before) {
-                   held_.push_back({pos, neg, terms, before});
+                 [&next](NetID pos, NetID neg, const CompanionTerms& terms, double before) {
+                   *next++ = {pos, neg, terms, before};
                  });
+    heldCount_ = COUNT;
   }
 
   /**
@@ -572,27 +576,18 @@ public:
       declared_.reserve(COUNT);
       for (const auto& cap : capacitors_) {
         declared_.push_back(
-            {cap.posNet, cap.negNet, mna.declareConductance(cap.posNet, cap.negNet)});
+            {netsOf(cap.posNet, cap.negNet), mna.declareConductance(cap.posNet, cap.negNet)});
       }
       for (const auto& ind : inductors_) {
         declared_.push_back(
-            {ind.posNet, ind.negNet, mna.declareConductance(ind.posNet, ind.negNet)});
+            {netsOf(ind.posNet, ind.negNet), mna.declareConductance(ind.posNet, ind.negNet)});
       }
       declaredFor_ = mna.serial();
     }
     GearWeightsOfPass gear(dt);
-    std::size_t index = 0;
-    for (const auto& cap : capacitors_) {
-      const CompanionTerms TERMS = cap.terms(dt, method, gear.of(cap.prevStep));
-      mna.addConductance(entriesBetween(mna, declared_[index++], cap.posNet, cap.negNet),
-                         TERMS.geq);
-      mna.addCurrent(cap.posNet, cap.negNet, TERMS.ieq);
-    }
-    for (const auto& ind : inductors_) {
-      const CompanionTerms TERMS = ind.terms(dt, method, gear.of(ind.prevStep));
-      mna.addConductance(entriesBetween(mna, declared_[index++], ind.posNet, ind.negNet),
-                         TERMS.geq);
-      mna.addCurrent(ind.negNet, ind.posNet, TERMS.ieq);
+    std::size_t at = 0;
+    while (!stampDeclaredInPlace(mna, dt, method, gear, at)) {
+      declareAt(mna, at);
     }
   }
 
@@ -680,19 +675,20 @@ public:
       const double NEG = held.negNet < nodeVoltages.size() ? nodeVoltages[held.negNet] : 0.0;
       return POS - NEG;
     };
-    for (std::size_t i = 0; i < held_.size(); ++i) {
+    for (std::size_t i = 0; i < heldCapacitors_; ++i) {
       const HeldStamp& HELD = held_[i];
-      if (i < heldCapacitors_) {
-        CapacitorCompanion& cap = capacitors_[i];
-        cap.prevVoltage = HELD.before;
-        cap.update(ACROSS(HELD), heldStep_, HELD.terms);
-      } else {
-        InductorCompanion& ind = inductors_[i - heldCapacitors_];
-        ind.prevCurrent = HELD.before;
-        ind.update(ACROSS(HELD), heldStep_, HELD.terms);
-      }
+      CapacitorCompanion& cap = capacitors_[i];
+      cap.prevVoltage = HELD.before;
+      cap.update(ACROSS(HELD), heldStep_, HELD.terms);
     }
-    held_.clear();
+    for (std::size_t i = heldCapacitors_; i < heldCount_; ++i) {
+      const HeldStamp& HELD = held_[i];
+      InductorCompanion& ind = inductors_[i - heldCapacitors_];
+      ind.prevCurrent = HELD.before;
+      ind.update(ACROSS(HELD), heldStep_, HELD.terms);
+    }
+    heldCapacitors_ = 0;
+    heldCount_ = 0;
   }
 
   /**
@@ -821,19 +817,64 @@ private:
 
   /// What stampAllDeclared() declared for one companion: its entries and the nets they are between.
   struct DeclaredStamp {
-    NetID posNet;
-    NetID negNet;
+    std::uint64_t nets; ///< netsOf() the two nets.
     MnaSystemSparse::ConductanceEntries entries;
   };
 
-  /** @brief A companion's declared entries, declared again when the companion is between other
-   * nets than the ones they are for. */
-  static const MnaSystemSparse::ConductanceEntries&
-  entriesBetween(MnaSystemSparse& mna, DeclaredStamp& declared, NetID posNet, NetID negNet) {
-    if (declared.posNet != posNet || declared.negNet != negNet) {
-      declared = {posNet, negNet, mna.declareConductance(posNet, negNet)};
+  /** @brief Two nets as one number, so that a companion is compared with its entries' nets once. */
+  static constexpr std::uint64_t netsOf(NetID posNet, NetID negNet) noexcept {
+    static_assert(2 * sizeof(NetID) <= sizeof(std::uint64_t));
+    return (static_cast<std::uint64_t>(negNet) << (8 * sizeof(NetID))) | posNet;
+  }
+
+  /**
+   * @brief Stamp the companions from `at` on through their declared entries, as far as each is
+   *        between the nets its entries are for.
+   *
+   * The loops call nothing that declares: a companion that has been moved ends the call, and
+   * declaring for it is the caller's, outside them. A call that could grow the system's entries
+   * inside the loop would make every iteration load the entries' storage again.
+   *
+   * @param at In: the first companion to stamp, capacitors before inductors. Out: the companion
+   *           that is between other nets, when the return is false.
+   * @return True when every companion from `at` on is stamped.
+   */
+  bool stampDeclaredInPlace(MnaSystemSparse& mna, double dt, IntegrationMethod method,
+                            GearWeightsOfPass& gear, std::size_t& at) const {
+    const std::size_t CAPACITORS = capacitors_.size();
+    const std::size_t COUNT = CAPACITORS + inductors_.size();
+    std::size_t index = at;
+    for (; index < CAPACITORS; ++index) {
+      const CapacitorCompanion& cap = capacitors_[index];
+      const DeclaredStamp& declared = declared_[index];
+      if (declared.nets != netsOf(cap.posNet, cap.negNet)) {
+        at = index;
+        return false;
+      }
+      const CompanionTerms TERMS = cap.terms(dt, method, gear.of(cap.prevStep));
+      mna.addConductance(declared.entries, TERMS.geq);
+      mna.addCurrent(cap.posNet, cap.negNet, TERMS.ieq);
     }
-    return declared.entries;
+    for (; index < COUNT; ++index) {
+      const InductorCompanion& ind = inductors_[index - CAPACITORS];
+      const DeclaredStamp& declared = declared_[index];
+      if (declared.nets != netsOf(ind.posNet, ind.negNet)) {
+        at = index;
+        return false;
+      }
+      const CompanionTerms TERMS = ind.terms(dt, method, gear.of(ind.prevStep));
+      mna.addConductance(declared.entries, TERMS.geq);
+      mna.addCurrent(ind.negNet, ind.posNet, TERMS.ieq);
+    }
+    return true;
+  }
+
+  /** @brief Declare entries for companion `at`, capacitors before inductors, where it is. */
+  void declareAt(MnaSystemSparse& mna, std::size_t at) {
+    const std::size_t CAPACITORS = capacitors_.size();
+    const NetID POS = at < CAPACITORS ? capacitors_[at].posNet : inductors_[at - CAPACITORS].posNet;
+    const NetID NEG = at < CAPACITORS ? capacitors_[at].negNet : inductors_[at - CAPACITORS].negNet;
+    declared_[at] = {netsOf(POS, NEG), mna.declareConductance(POS, NEG)};
   }
 
   /**
@@ -867,9 +908,12 @@ private:
   std::vector<DeclaredStamp> declared_;
   std::uint64_t declaredFor_ = 0;
   /// The record of stampAllHeld(): the capacitors' stamps, then the
-  /// inductors', and the length of the step they were stamped for.
+  /// inductors', and the length of the step they were stamped for. The
+  /// vector keeps its size between steps; the two counts say how much of it
+  /// is a record no update has used, and are 0 once one has.
   std::vector<HeldStamp> held_;
   std::size_t heldCapacitors_ = 0;
+  std::size_t heldCount_ = 0;
   double heldStep_ = 0.0;
 };
 

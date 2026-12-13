@@ -648,6 +648,40 @@ TEST(CompanionSetTest, DeclaredEntriesFollowEitherEndOfEitherKind) {
 }
 
 /**
+ * @test A companion moved from between nets 3 and 0 to between nets 1 and 2 is followed: the two
+ *       pairs have the same bits set between them, so nets compared as one number must keep each
+ *       in a place of its own.
+ */
+TEST(CompanionSetTest, DeclaredEntriesFollowAMoveBetweenPairsWithTheSameBits) {
+  CompanionSet set;
+  set.addCapacitor(3, 0, 1.0);
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  const auto SOLVE_DECLARED = [&] {
+    mna.clear();
+    for (const std::uint32_t NET : {1U, 2U, 3U}) {
+      mna.addConductance(NET, 0, 1.0);
+      mna.addCurrent(NET, 0, 1.0);
+    }
+    set.stampAllDeclared(mna, 1.0);
+    EXPECT_TRUE(mna.factorize());
+    return mna.solve().nodeVoltages;
+  };
+  // Backward Euler at dt = 1 makes the capacitor a 1 S conductance: net 3 sees 2 S to ground.
+  const auto BEFORE = SOLVE_DECLARED();
+  EXPECT_NEAR(BEFORE[1], 1.0, 1e-12);
+  EXPECT_NEAR(BEFORE[2], 1.0, 1e-12);
+  EXPECT_NEAR(BEFORE[3], 0.5, 1e-12);
+
+  // Between nets 1 and 2, which are both at 1 V, it carries nothing: every net is at 1 V.
+  set.capacitor(0).posNet = 1;
+  set.capacitor(0).negNet = 2;
+  const auto MOVED = SOLVE_DECLARED();
+  EXPECT_NEAR(MOVED[1], 1.0, 1e-12);
+  EXPECT_NEAR(MOVED[2], 1.0, 1e-12);
+  EXPECT_NEAR(MOVED[3], 1.0, 1e-12);
+}
+
+/**
  * @test A set that declared its entries in one system declares them anew in
  *       another, where the same positions have other handles.
  *
