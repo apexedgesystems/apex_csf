@@ -385,7 +385,9 @@ void MnaSystemSparse::buildRhsVector() {
   std::size_t m = vsources_.size();
   std::size_t dim = n + m;
 
-  b_.assign(dim, 0.0);
+  // Every element is written below: the net currents, then the sources'
+  // voltages. Nothing is zeroed first.
+  b_.resize(dim);
 
   for (std::size_t i = 0; i < n; ++i) {
     b_[i] = I_[i];
