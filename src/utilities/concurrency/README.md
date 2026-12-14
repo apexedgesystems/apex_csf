@@ -1162,20 +1162,20 @@ void reportErrors() {
 ## 6. Performance
 
 Figures from the module's benchmark on a Jetson AGX Thor (14 aarch64 cores,
-Linux 6.8, GCC 13 release build), cores pinned and clocks locked, measured
-2026-12-06. Each is the median of six runs of 15 repeats. They describe
-that host and build. No figure here is a budget.
+Linux 6.8, GCC 13 release build, glibc's allocator), cores pinned and
+clocks locked, measured 2026-12-13. Each is the median of six runs of 15
+repeats. They describe that host and build. No figure here is a budget.
 
 ### One thread
 
 | Operation                               | Time    | Rate   | CV     |
 | --------------------------------------- | ------- | ------ | ------ |
-| `RingBuffer` push and pop               | 2.9 ns  | 342M/s | 0.1%   |
+| `RingBuffer` push and pop               | 3.1 ns  | 323M/s | 0.1%   |
 | `SPSCQueue` push and pop                | 8.5 ns  | 118M/s | < 0.1% |
 | `LockFreeQueue` push and pop            | 27.2 ns | 37M/s  | 0.1%   |
 | `SpinLock` lock and unlock              | 10.7 ns | 93M/s  | < 0.1% |
 | `Semaphore` tryAcquire and release      | 19.1 ns | 52M/s  | < 0.1% |
-| `Latch::tryWait()` on a triggered latch | 8.3 ns  | 120M/s | 0.1%   |
+| `Latch::tryWait()` on a triggered latch | 8.3 ns  | 121M/s | 0.1%   |
 
 CV is the variation within a run. Each figure includes the benchmark's own
 call, 1.0 ns. `Latch::tryWait()` on a triggered latch takes the mutex; on a
@@ -1185,14 +1185,14 @@ latch that is still counting it is one atomic load.
 
 | Operation                                                     | Time    | Lowest and highest run |
 | ------------------------------------------------------------- | ------- | ---------------------- |
-| `SPSCQueue`, per item, a producer and a consumer              | 12.1 ns | 11.2 to 13.2 ns        |
-| `LockFreeQueue` push and pop, four threads                    | 974 ns  | 909 ns to 1.08 us      |
-| `SpinLock` lock and unlock, four threads                      | 157 ns  | 153 to 168 ns          |
-| `std::mutex` lock and unlock, four threads                    | 648 ns  | 504 ns to 1.01 us      |
-| `Semaphore` tryAcquire and release, two permits, four threads | 58.7 ns | 47.3 to 78.9 ns        |
-| `Semaphore` hand-off, there and back between two threads      | 558 ns  | 413 to 808 ns          |
-| `Latch`, a round of four threads arriving and released        | 8.9 us  | 8.5 to 8.9 us          |
-| `Barrier`, a phase of four threads arriving and released      | 7.1 us  | 6.7 to 7.9 us          |
+| `SPSCQueue`, per item, a producer and a consumer              | 11.4 ns | 10.6 to 12.8 ns        |
+| `LockFreeQueue` push and pop, four threads                    | 1.03 us | 999 ns to 1.12 us      |
+| `SpinLock` lock and unlock, four threads                      | 161 ns  | 152 to 169 ns          |
+| `std::mutex` lock and unlock, four threads                    | 551 ns  | 500 to 977 ns          |
+| `Semaphore` tryAcquire and release, two permits, four threads | 69.5 ns | 54.5 to 79.5 ns        |
+| `Semaphore` hand-off, there and back between two threads      | 519 ns  | 415 to 562 ns          |
+| `Latch`, a round of four threads arriving and released        | 8.9 us  | 8.4 to 8.9 us          |
+| `Barrier`, a phase of four threads arriving and released      | 7.5 us  | 6.5 to 7.7 us          |
 
 The four-thread rows are one thread's time per operation while all four
 run it without pause; the threads are running before the measurement
@@ -1203,16 +1203,21 @@ The `std::mutex` row is the lock a caller would use in the `SpinLock`'s
 place, around the same single increment. These rows move more from run to
 run than within one, so the table gives the runs' range.
 
+The hand-off's waiting thread looks at the count a bounded number of times
+before it sleeps. On this host the permit nearly always arrives within the
+looks, so the row is time on the CPU, about 4,350 instructions a hand-off,
+and not a sleep and a wake.
+
 ### Task dispatch
 
 | Measure                                                   | ThreadPool | ThreadPoolLockFree |
 | --------------------------------------------------------- | ---------- | ------------------ |
-| Enqueue, every worker busy                                | 28 ns      | 16 ns              |
-| Enqueue, one of four producers, every worker busy         | 1.0 us     | 622 ns             |
+| Enqueue, every worker busy                                | 31 ns      | 16 ns              |
+| Enqueue, one of four producers, every worker busy         | 1.0 us     | 624 ns             |
 | Enqueue the full ring refuses                             | n/a        | 2.9 ns             |
-| Enqueue to the task's first instruction, worker asleep    | 4.7 us     | 4.6 us             |
+| Enqueue to the task's first instruction, worker asleep    | 4.9 us     | 4.1 us             |
 | Wall time per queued task, one worker                     | 26 ns      | 15 ns              |
-| Wall time per queued task, four workers sharing the queue | 219 ns     | 82 ns              |
+| Wall time per queued task, four workers sharing the queue | 237 ns     | 85 ns              |
 
 The tasks do nothing, so the last two rows are the pool's own cost per
 task, in wall time from the first task taken to the last one finished.
@@ -1226,7 +1231,7 @@ for a lock.
 | `threadsRunning()`                                 | Time                  |
 | -------------------------------------------------- | --------------------- |
 | Workers parked: one, four, sixteen workers         | 2.3 ns, 4.6 ns, 14 ns |
-| Four task chains running on four workers meanwhile | 14 ns (10 to 18 ns)   |
+| Four task chains running on four workers meanwhile | 13 ns (11 to 15 ns)   |
 
 The query reads two counts per worker, so its cost grows with the worker
 count; that is the price of each task no longer writing a line all workers
