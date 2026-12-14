@@ -530,7 +530,9 @@ public:
    * and the step's length. updateAllHeld() then takes the step from the
    * equations that were solved, whatever is written to the set in between.
    * It is the pair for a caller that runs code it does not own between the
-   * stamp and the update, as a Newton iteration runs stamp callbacks.
+   * stamp and the update, as a Newton iteration runs stamp callbacks. The
+   * record belongs to the set: a copy has it too, and a move takes it and
+   * leaves the set moved from without one.
    *
    * @param mna Sparse MNA system.
    * @param dt Time step.
@@ -544,14 +546,14 @@ public:
     if (held_.size() != COUNT) {
       held_.resize(COUNT);
     }
-    heldCapacitors_ = capacitors_.size();
+    pending_.capacitors = capacitors_.size();
     heldStep_ = dt;
     HeldStamp* next = held_.data();
     stampAllInto(mna, dt, method,
                  [&next](NetID pos, NetID neg, const CompanionTerms& terms, double before) {
                    *next++ = {pos, neg, terms, before};
                  });
-    heldCount_ = COUNT;
+    pending_.count = COUNT;
   }
 
   /**
@@ -676,20 +678,19 @@ public:
       const double NEG = held.negNet < nodeVoltages.size() ? nodeVoltages[held.negNet] : 0.0;
       return POS - NEG;
     };
-    for (std::size_t i = 0; i < heldCapacitors_; ++i) {
+    for (std::size_t i = 0; i < pending_.capacitors; ++i) {
       const HeldStamp& HELD = held_[i];
       CapacitorCompanion& cap = capacitors_[i];
       cap.prevVoltage = HELD.before;
       cap.update(ACROSS(HELD), heldStep_, HELD.terms);
     }
-    for (std::size_t i = heldCapacitors_; i < heldCount_; ++i) {
+    for (std::size_t i = pending_.capacitors; i < pending_.count; ++i) {
       const HeldStamp& HELD = held_[i];
-      InductorCompanion& ind = inductors_[i - heldCapacitors_];
+      InductorCompanion& ind = inductors_[i - pending_.capacitors];
       ind.prevCurrent = HELD.before;
       ind.update(ACROSS(HELD), heldStep_, HELD.terms);
     }
-    heldCapacitors_ = 0;
-    heldCount_ = 0;
+    pending_ = {};
   }
 
   /**
@@ -816,6 +817,36 @@ private:
     double before; ///< The capacitor's voltage or the inductor's current the terms were taken from.
   };
 
+  /// How much of the record of stampAllHeld() no update has used: the
+  /// capacitors' stamps and the whole count, both 0 once one has. The counts
+  /// index the set's vectors, so they go where the vectors go: a set that is
+  /// moved from is left without a record, and updateAllHeld() on it changes
+  /// nothing. A copy has the record too.
+  struct PendingRecord {
+    std::size_t capacitors = 0;
+    std::size_t count = 0;
+
+    PendingRecord() = default;
+    PendingRecord(const PendingRecord&) = default;
+    PendingRecord& operator=(const PendingRecord&) = default;
+    ~PendingRecord() = default;
+    PendingRecord(PendingRecord&& other) noexcept
+        : capacitors(other.capacitors), count(other.count) {
+      other.capacitors = 0;
+      other.count = 0;
+    }
+    // The source is emptied after the copy, so a set moved onto itself, whose
+    // vectors the library leaves in a state it does not specify, has no
+    // record either.
+    PendingRecord& operator=(PendingRecord&& other) noexcept {
+      capacitors = other.capacitors;
+      count = other.count;
+      other.capacitors = 0;
+      other.count = 0;
+      return *this;
+    }
+  };
+
   /// What stampAllDeclared() declared for one companion: its entries and the nets they are between.
   struct DeclaredStamp {
     std::uint64_t nets; ///< netsOf() the two nets.
@@ -910,11 +941,10 @@ private:
   std::uint64_t declaredFor_ = 0;
   /// The record of stampAllHeld(): the capacitors' stamps, then the
   /// inductors', and the length of the step they were stamped for. The
-  /// vector keeps its size between steps; the two counts say how much of it
-  /// is a record no update has used, and are 0 once one has.
+  /// vector keeps its size between steps; pending_ says how much of it is a
+  /// record no update has used.
   std::vector<HeldStamp> held_;
-  std::size_t heldCapacitors_ = 0;
-  std::size_t heldCount_ = 0;
+  PendingRecord pending_;
   double heldStep_ = 0.0;
 };
 

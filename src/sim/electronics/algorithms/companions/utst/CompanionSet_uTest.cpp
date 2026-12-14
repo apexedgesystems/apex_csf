@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 using sim::electronics::algorithms::companions::CompanionSet;
@@ -873,4 +874,121 @@ TEST(CompanionSetTest, HeldStampsReplaceARecordNoUpdateUsed) {
     twice.updateAllHeld(SOLVED);
     expectSameHistory(twice, once);
   }
+}
+
+/**
+ * @test A record no update has used goes with the set that is moved or
+ *       copied: the set constructed from a moved one takes the step once, a
+ *       copy and its source each take it, and the set moved from, which is
+ *       empty, has no record and is a set to build again.
+ */
+TEST(CompanionSetTest, HeldRecordGoesWithASetMovedOrCopied) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::TRAPEZOIDAL, IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    const std::vector<double> SOLVED = {0.0, 5.0, 3.0, 0.25};
+    const double DT = 2.5e-7;
+    sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+    CompanionSet stepped = setWithHistory(METHOD);
+    stepped.stampAllHeld(mna, DT, METHOD);
+    stepped.updateAllHeld(SOLVED);
+
+    CompanionSet source = setWithHistory(METHOD);
+    mna.clear();
+    source.stampAllHeld(mna, DT, METHOD);
+
+    CompanionSet copy = source;
+    copy.updateAllHeld(SOLVED);
+    expectSameHistory(copy, stepped);
+
+    CompanionSet moved(std::move(source));
+    moved.updateAllHeld(SOLVED);
+    expectSameHistory(moved, stepped);
+    moved.updateAllHeld({0.0, 5.0, 4.0, 1.0});
+    expectSameHistory(moved, stepped);
+
+    // A vector that was moved from by construction is empty.
+    ASSERT_EQ(source.capacitorCount(), 0U);
+    ASSERT_EQ(source.inductorCount(), 0U);
+    source.updateAllHeld(SOLVED);
+    source.addCapacitor(2, 3, 2e-9);
+    source.addInductor(3, 0, 1e-3);
+    source.updateAll({0.0, 5.0, 2.0, -1.0}, 1e-6, METHOD);
+    source.updateAll({0.0, 5.0, 2.5, -0.5}, 1e-6, METHOD);
+    mna.clear();
+    source.stampAllHeld(mna, DT, METHOD);
+    source.updateAllHeld(SOLVED);
+    expectSameHistory(source, stepped);
+  }
+}
+
+/**
+ * @test Move assignment replaces the target's record by the source's: with
+ *       the source's record the target takes the source's step, not the one
+ *       it had stamped; from a source without a record the target has none.
+ *       The source has none after either, and takes a set again.
+ */
+TEST(CompanionSetTest, HeldRecordIsReplacedByMoveAssignment) {
+  const IntegrationMethod METHOD = IntegrationMethod::GEAR2;
+  const std::vector<double> SOLVED = {0.0, 5.0, 3.0, 0.25};
+  const double DT = 2.5e-7;
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  CompanionSet stepped = setWithHistory(METHOD);
+  stepped.stampAllHeld(mna, DT, METHOD);
+  stepped.updateAllHeld(SOLVED);
+
+  // Both hold a record; the target's is of a step of another length.
+  CompanionSet target = setWithHistory(METHOD);
+  mna.clear();
+  target.stampAllHeld(mna, 1e-6, METHOD);
+  CompanionSet source = setWithHistory(METHOD);
+  mna.clear();
+  source.stampAllHeld(mna, DT, METHOD);
+  target = std::move(source);
+  target.updateAllHeld(SOLVED);
+  expectSameHistory(target, stepped);
+  source.updateAllHeld(SOLVED);
+
+  // The target holds a record, the source none.
+  const CompanionSet UNSTEPPED = setWithHistory(METHOD);
+  mna.clear();
+  target.stampAllHeld(mna, DT, METHOD);
+  source = setWithHistory(METHOD);
+  target = std::move(source);
+  target.updateAllHeld(SOLVED);
+  expectSameHistory(target, UNSTEPPED);
+  source.updateAllHeld(SOLVED);
+
+  source = setWithHistory(METHOD);
+  mna.clear();
+  source.stampAllHeld(mna, DT, METHOD);
+  source.updateAllHeld(SOLVED);
+  expectSameHistory(source, stepped);
+}
+
+/**
+ * @test A set moved onto itself has no record, whatever the library leaves
+ *       of its elements: an update is safe, and the set takes a set again.
+ */
+TEST(CompanionSetTest, HeldRecordDoesNotOutliveAMoveOntoItself) {
+  const IntegrationMethod METHOD = IntegrationMethod::GEAR2;
+  const std::vector<double> SOLVED = {0.0, 5.0, 3.0, 0.25};
+  const double DT = 2.5e-7;
+  sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+  CompanionSet stepped = setWithHistory(METHOD);
+  stepped.stampAllHeld(mna, DT, METHOD);
+  stepped.updateAllHeld(SOLVED);
+
+  CompanionSet set = setWithHistory(METHOD);
+  mna.clear();
+  set.stampAllHeld(mna, DT, METHOD);
+  CompanionSet& same = set;
+  set = std::move(same);
+  set.updateAllHeld(SOLVED);
+
+  set = setWithHistory(METHOD);
+  mna.clear();
+  set.stampAllHeld(mna, DT, METHOD);
+  set.updateAllHeld(SOLVED);
+  expectSameHistory(set, stepped);
 }

@@ -254,8 +254,10 @@ record: the step is taken from the equations that were solved, whatever was
 written to the set in between. A value or net changed in between is stamped
 from the next step; a history changed in between is replaced by the step's;
 an element added in between is left as it was added. The record is used by
-one update. `stampAllHeld` allocates when the set has grown since its last
-call, and otherwise as `stampAll` into a sparse system does.
+one update. It belongs to the set: a copy has it too, and a move takes it
+and leaves the set moved from without one. `stampAllHeld` allocates when the
+set has grown since its last call, and otherwise as `stampAll` into a sparse
+system does.
 
 `conductanceFactor` is the factor the method puts on C/dt for a step taken
 now: 1, 2, and for GEAR2 3/2 unless the step before had another length.
