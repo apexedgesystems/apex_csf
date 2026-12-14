@@ -78,7 +78,7 @@ You then wire components into an **executive** -- a subclass of
 `ApexExecutive` that owns your components and registers them at startup:
 
 ```cpp
-#include "src/system/core/executive/inc/ApexExecutive.hpp"
+#include "src/system/core/executive/posix/inc/ApexExecutive.hpp"
 
 class MyExecutive final : public executive::ApexExecutive {
 public:
@@ -104,14 +104,16 @@ int main(int argc, char* argv[]) {
 
   MyExecutive exec(argv[0], {}, rootfs);
   if (exec.init() != 0) { return 1; }
-  return exec.run();
+  return exec.run() == executive::RunResult::SUCCESS ? 0 : 1;
 }
 ```
 
 That is the entire pattern. The executive initializes the scheduler, registry,
 filesystem, and logging. Your component's `doInit()` registers tasks. The
-scheduler calls those tasks at the configured frequency. Everything in the
-hot path is RT-safe: no allocations, no blocking, bounded execution.
+scheduler calls those tasks at the configured frequency. Initialization and
+registration allocate and are not RT-safe. What holds once execution starts
+depends on the build, the scheduler model, the target and what your tasks
+call: see [How It Works](#2-how-it-works).
 
 For bare-metal targets, the same pattern applies with `McuExecutive`,
 `McuComponentBase`, and `McuScheduler<N>` -- zero heap allocation.
@@ -155,8 +157,35 @@ For bare-metal targets, the same pattern applies with `McuExecutive`,
 2. **Freeze** -- The registry locks. All queries become RT-safe (fixed-size,
    no allocation). No further registration.
 3. **Execution** -- The scheduler ticks at a fundamental frequency. Each task
-   fires based on its N/D frequency ratio and phase offset. All hot-path
-   operations are RT-safe.
+   fires based on its N/D frequency ratio and phase offset.
+
+What the execution phase guarantees depends on the build, the scheduler
+model and your tasks:
+
+- **The prepared path.** Task context storage is sized at initialization,
+  and a release build disables its heap fallback. In a release build, a
+  tick in which every task is dispatched and none has reported an error
+  runs the scheduler's dispatch loop without a heap allocation or a mutex
+  of the scheduler's own.
+- **Off that path.** A debug build may allocate a task context when the
+  preallocated storage runs out. When a task returns an error, overruns
+  its period or cannot be dispatched, the dispatching thread formats a log
+  message, and the multi-thread scheduler collects reported errors under a
+  mutex.
+- **The scheduler model.** Single-thread and MCU dispatch visit the tasks
+  configured for the tick in order, so that traversal is bounded by the
+  task set; the work is bounded only if each task's is. Multi-thread
+  dispatch hands each task to a lock-free pool: the enqueue has no
+  per-caller retry bound and may wake an idle worker, so it is
+  RT-dependent.
+
+A task is as RT-safe as the calls it makes, and none of this alone
+qualifies a system deadline on a given host. Each library states its
+contract per operation in an RT table: see the
+[scheduler](src/system/core/components/scheduler/README.md#rt-safety-summary),
+[executive](src/system/core/executive/README.md#rt-safety) and
+[concurrency](src/utilities/concurrency/README.md#7-real-time-considerations)
+READMEs.
 
 The **scheduler** supports three execution models:
 
@@ -198,8 +227,8 @@ make compose-riscv-release     # RISC-V 64
 ### Firmware
 
 ```bash
-make compose-stm32                                          # Build
-make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor     # Flash
+make compose-stm32                                            # Build
+make compose-stm32-flash STM32_FIRMWARE=stm32_encryptor_demo  # Flash
 ```
 
 Run `make help` for the full list of targets.
@@ -228,23 +257,24 @@ Stock examples live under [demos/](demos/); your production applications go
 in [apps/](apps/), which the build discovers automatically and which starts
 you off with a copyable [template_app](apps/template_app/).
 
-| Application                                             | Description                                                         | Platforms          |
-| ------------------------------------------------------- | ------------------------------------------------------------------- | ------------------ |
-| [apex_ops_demo](demos/apex_ops_demo/)                   | Waveform telemetry for Zenith operations interface testing          | x86_64, RPi        |
-| [apex_edge_demo](demos/apex_edge_demo/)                 | GPU workloads under ApexExecutive RT scheduling                     | x86_64 + CUDA      |
-| [apex_hil_demo](demos/apex_hil_demo/)                   | POSIX plant model + STM32 flight controller over UART/SLIP          | x86_64 + STM32     |
-| [apex_mc_demo](demos/apex_mc_demo/)                     | Monte Carlo voltage regulator tolerance analysis                    | x86_64             |
-| [apex_action_demo](demos/apex_action_demo/)             | Action engine observe-and-react pipeline with runtime data mutation | x86_64             |
-| [apex_circuit_demo](demos/apex_circuit_demo/)           | Transistor-level CMOS gates and analog filters, selected at runtime | x86_64             |
-| [apex_cpu_sim_demo](demos/apex_cpu_sim_demo/)           | Intel 4004 CPU simulation at three device-physics fidelity levels   | x86_64             |
-| [apex_time_demo](demos/apex_time_demo/)                 | TimeServer end to end: PPS ingest, UTC correlation, timed triggers  | x86_64             |
-| [apex_horizon_demo](demos/apex_horizon_demo/)           | Six-beam lidar on a drifting body, streamed to a 3D viewer          | x86_64             |
-| [apex_spec_demo](demos/apex_spec_demo/)                 | Spec-born components from TOML and protobuf specs alike             | x86_64             |
-| [stm32_encryptor_demo](demos/stm32_encryptor_demo/)     | AES-256-GCM encryption with dual UART channels                      | NUCLEO-L476RG      |
-| [arduino_encryptor_demo](demos/arduino_encryptor_demo/) | AES-256-GCM encryption on ATmega328P (32 KB flash, 2 KB SRAM)       | Arduino Uno R3     |
-| [pico_encryptor_demo](demos/pico_encryptor_demo/)       | AES-256-GCM encryption with dual UART                               | Raspberry Pi Pico  |
-| [esp32_encryptor_demo](demos/esp32_encryptor_demo/)     | AES-256-GCM encryption with UART + USB CDC                          | Arduino Nano ESP32 |
-| [c2000_encryptor_demo](demos/c2000_encryptor_demo/)     | AES-256-GCM + CAN loopback                                          | LAUNCHXL-F280049C  |
+| Application                                             | Description                                                         | Platforms                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| [apex_ops_demo](demos/apex_ops_demo/)                   | Waveform telemetry for Zenith operations interface testing          | x86_64, RPi                   |
+| [apex_edge_demo](demos/apex_edge_demo/)                 | GPU workloads under ApexExecutive RT scheduling                     | x86_64 + CUDA                 |
+| [apex_hil_demo](demos/apex_hil_demo/)                   | POSIX plant model + STM32 flight controller over UART/SLIP          | x86_64 + STM32                |
+| [apex_mc_demo](demos/apex_mc_demo/)                     | Monte Carlo voltage regulator tolerance analysis                    | x86_64                        |
+| [apex_action_demo](demos/apex_action_demo/)             | Action engine observe-and-react pipeline with runtime data mutation | x86_64                        |
+| [apex_circuit_demo](demos/apex_circuit_demo/)           | Transistor-level CMOS gates and analog filters, selected at runtime | x86_64                        |
+| [apex_cpu_sim_demo](demos/apex_cpu_sim_demo/)           | Intel 4004 CPU simulation at three device-physics fidelity levels   | x86_64                        |
+| [apex_time_demo](demos/apex_time_demo/)                 | TimeServer end to end: PPS ingest, UTC correlation, timed triggers  | x86_64                        |
+| [apex_horizon_demo](demos/apex_horizon_demo/)           | Lidar, rover and aircraft producers streamed to a 3D viewer         | x86_64, STM32                 |
+| [apex_spec_demo](demos/apex_spec_demo/)                 | Spec-born components from TOML and protobuf specs alike             | x86_64                        |
+| [stm32_encryptor_demo](demos/stm32_encryptor_demo/)     | AES-256-GCM encryption with data and command channels               | NUCLEO-L476RG, F767ZI, F446RE |
+| [stm32_frames_selftest](demos/stm32_frames_selftest/)   | Frames library golden self-test run on the MCU                      | NUCLEO-L476RG                 |
+| [arduino_encryptor_demo](demos/arduino_encryptor_demo/) | AES-256-GCM encryption on ATmega328P (32 KB flash, 2 KB SRAM)       | Arduino Uno R3                |
+| [pico_encryptor_demo](demos/pico_encryptor_demo/)       | AES-256-GCM encryption with dual UART                               | Raspberry Pi Pico             |
+| [esp32_encryptor_demo](demos/esp32_encryptor_demo/)     | AES-256-GCM encryption with UART + USB CDC                          | Arduino Nano ESP32            |
+| [c2000_encryptor_demo](demos/c2000_encryptor_demo/)     | AES-256-GCM + CAN loopback                                          | LAUNCHXL-F280049C             |
 
 ---
 
@@ -318,16 +348,16 @@ testing; Python CLI tools for operations decks and Monte Carlo plotting.
 
 ### Bare-Metal Targets
 
-| Platform    | MCU/Arch       | Compiler              | Flash Tool |
-| ----------- | -------------- | --------------------- | ---------- |
-| STM32       | ARM Cortex-M4  | arm-none-eabi-gcc     | st-flash   |
-| Arduino     | AVR ATmega328P | avr-gcc (Arduino CLI) | avrdude    |
-| Pico        | ARM Cortex-M0+ | arm-none-eabi-gcc     | picotool   |
-| ESP32       | Xtensa LX7     | xtensa-esp32s3-elf    | esptool    |
-| ATmega328PB | AVR            | avr-gcc               | avrdude    |
-| C2000       | TI C28x DSP    | cl2000                | UniFlash   |
-| Zephyr      | ARM Cortex-M   | Zephyr SDK (GCC)      | west       |
-| PIC32       | MIPS32         | xc32-gcc              | pic32prog  |
+| Platform    | MCU/Arch          | Compiler              | Flash Tool |
+| ----------- | ----------------- | --------------------- | ---------- |
+| STM32       | ARM Cortex-M4, M7 | arm-none-eabi-gcc     | st-flash   |
+| Arduino     | AVR ATmega328P    | avr-gcc (Arduino CLI) | avrdude    |
+| Pico        | ARM Cortex-M0+    | arm-none-eabi-gcc     | picotool   |
+| ESP32       | Xtensa LX7        | xtensa-esp32s3-elf    | esptool    |
+| ATmega328PB | AVR               | avr-gcc               | avrdude    |
+| C2000       | TI C28x DSP       | cl2000                | UniFlash   |
+| Zephyr      | ARM Cortex-M      | Zephyr SDK (GCC)      | west       |
+| PIC32       | MIPS32            | xc32-gcc              | pic32prog  |
 
 Zephyr, ATmega328PB, and PIC32 ship toolchain images without in-tree demo
 firmware yet.
@@ -371,7 +401,7 @@ make test-rust
 make test-py
 make test-sh
 
-# Code coverage (reports: build/hosted-x86_64-debug/coverage/*/html/index.html)
+# Code coverage (report: build/hosted-x86_64-coverage/coverage/index.html)
 make compose-coverage
 
 # Sanitizers
@@ -389,34 +419,40 @@ Performance benchmarking uses
 
 ### Utilities
 
-| Library                                                | Namespace           | Description                                                               |
-| ------------------------------------------------------ | ------------------- | ------------------------------------------------------------------------- |
-| [checksums](src/utilities/checksums/)                  | `apex::checksums`   | CRC algorithms with hardware acceleration (SSE4.2, ARM CRC32)             |
-| [compatibility](src/utilities/compatibility/README.md) | `apex::compat`      | Header-only shims for C++ standards, OpenSSL, and GPU builds              |
-| [concurrency](src/utilities/concurrency/README.md)     | `apex::concurrency` | Lock-free primitives and synchronization for real-time systems            |
-| [encryption](src/utilities/encryption/README.md)       | `apex::encryption`  | AES, ChaCha20-Poly1305, SHA-256/512, HMAC, HKDF with zero-allocation APIs |
-| [helpers](src/utilities/helpers/README.md)             | `apex::helpers`     | Bit manipulation, byte ordering, CPU primitives, socket utilities         |
-| [time](src/utilities/time/README.md)                   | `apex::time`        | Time standards, clock providers, and conversion utilities                 |
+| Library                                                | Namespace                 | Description                                                                |
+| ------------------------------------------------------ | ------------------------- | -------------------------------------------------------------------------- |
+| [build_info](src/utilities/build_info/README.md)       | `apex::build_info`        | Build identity strings generated at build time: revision, compiler, target |
+| [checksums](src/utilities/checksums/crc/README.md)     | `apex::checksums`         | CRC algorithms with hardware acceleration (SSE4.2, ARM CRC32)              |
+| [compatibility](src/utilities/compatibility/README.md) | `apex::compat`            | Header-only shims for C++ standards, OpenSSL, and GPU builds               |
+| [concurrency](src/utilities/concurrency/README.md)     | `apex::concurrency`       | Lock-free primitives and synchronization for real-time systems             |
+| [data_proxy](src/utilities/data_proxy/README.md)       | `system_core::data_proxy` | Composable byte-level transformation proxies for data pipelines            |
+| [encryption](src/utilities/encryption/README.md)       | `apex::encryption`        | AES, ChaCha20-Poly1305, SHA-256/512, HMAC, HKDF with zero-allocation APIs  |
+| [helpers](src/utilities/helpers/README.md)             | `apex::helpers`           | Bit manipulation, byte ordering, CPU primitives, socket utilities          |
+| [time](src/utilities/time/README.md)                   | `apex::time`              | Time standards, clock providers, and conversion utilities                  |
 
 ### Math
 
-| Library                                                 | Namespace                 | Description                                                                   |
-| ------------------------------------------------------- | ------------------------- | ----------------------------------------------------------------------------- |
-| [integration](src/utilities/math/integration/README.md) | `apex::math::integration` | ODE integrators (explicit/implicit) with CRTP zero-allocation design          |
-| [legendre](src/utilities/math/legendre/README.md)       | `apex::math::legendre`    | Fully normalized associated Legendre functions with optional GPU acceleration |
-| [linalg](src/utilities/math/linalg/README.md)           | `apex::math::linalg`      | Non-owning 2D array views with optional BLAS/LAPACK and CUDA batch processing |
-| [quaternion](src/utilities/math/quaternion/README.md)   | `apex::math::quaternion`  | Unit quaternion operations for 3D rotations with optional GPU acceleration    |
+| Library                                                 | Namespace                 | Description                                                                    |
+| ------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------ |
+| [celestial](src/utilities/math/celestial/README.md)     | `apex::math::celestial`   | One set of body constants: Earth WGS-84 and lunar geometry and rotation        |
+| [frames](src/utilities/math/frames/README.md)           | `apex::math::frames`      | Rigid transforms, a fixed-capacity frame graph, and the standard frame catalog |
+| [integration](src/utilities/math/integration/README.md) | `apex::math::integration` | ODE integrators (explicit/implicit) with CRTP zero-allocation design           |
+| [legendre](src/utilities/math/legendre/README.md)       | `apex::math::legendre`    | Fully normalized associated Legendre functions with optional GPU acceleration  |
+| [linalg](src/utilities/math/linalg/README.md)           | `apex::math::linalg`      | Non-owning 2D array views with optional BLAS/LAPACK and CUDA batch processing  |
+| [quaternion](src/utilities/math/quaternion/README.md)   | `apex::math::quaternion`  | Unit quaternion operations for 3D rotations with optional GPU acceleration     |
+| [vecmat](src/utilities/math/vecmat/README.md)           | `apex::math::vecmat`      | Fixed-size vector and matrix functions over raw arrays, hosted and bare-metal  |
 
 ### System Core -- Components
 
-| Library                                                       | Namespace                 | Description                                                               |
-| ------------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------- |
-| [executive](src/system/core/executive/README.md)              | `system_core`             | Central coordinator: owns scheduler, registry, filesystem                 |
-| [scheduler](src/system/core/components/scheduler/README.md)   | `system_core::scheduler`  | RT task scheduling with N/D frequency decimation and phase sequencing     |
-| [registry](src/system/core/components/registry/README.md)     | `system_core::registry`   | Centralized tracking of components, tasks, and data with RT-safe queries  |
-| [filesystem](src/system/core/components/filesystem/README.md) | `system_core::filesystem` | Deterministic no-throw file management with atomic writes and archival    |
-| [action](src/system/core/components/action/README.md)         | `system_core::action`     | Command sequencing engine for onboard execution (RTS/ATS)                 |
-| [interface](src/system/core/components/interface/README.md)   | `system_core::interface`  | Command/telemetry interface over TCP with APROTO and configurable framing |
+| Library                                                         | Namespace                  | Description                                                               |
+| --------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------- |
+| [executive](src/system/core/executive/README.md)                | `system_core`              | Central coordinator: owns scheduler, registry, filesystem                 |
+| [scheduler](src/system/core/components/scheduler/README.md)     | `system_core::scheduler`   | RT task scheduling with N/D frequency decimation and phase sequencing     |
+| [registry](src/system/core/components/registry/README.md)       | `system_core::registry`    | Centralized tracking of components, tasks, and data with RT-safe queries  |
+| [filesystem](src/system/core/components/filesystem/README.md)   | `system_core::filesystem`  | Deterministic no-throw file management with atomic writes and archival    |
+| [action](src/system/core/components/action/README.md)           | `system_core::action`      | Command sequencing engine for onboard execution (RTS/ATS)                 |
+| [interface](src/system/core/components/interface/README.md)     | `system_core::interface`   | Command/telemetry interface over TCP with APROTO and configurable framing |
+| [time_server](src/system/core/components/time_server/README.md) | `system_core::time_server` | Wall-clock authority: PPS ingest, UTC correlation, time broadcast         |
 
 ### System Core -- Infrastructure
 
@@ -424,20 +460,31 @@ Performance benchmarking uses
 | ----------------------------------------------------------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------- |
 | [system_component](src/system/core/infrastructure/system_component/README.md) | `system_core::system_component` | Component base classes and lifecycle (IComponent, SystemComponentBase, McuComponentBase) |
 | [schedulable](src/system/core/infrastructure/schedulable/README.md)           | `system_core::schedulable`      | Lightweight task abstractions (~24 bytes) with zero-cost delegates                       |
-| [data](src/system/core/infrastructure/data/README.md)                         | `system_core::data`             | Typed data containers, endianness handling, watchpoints, and fault injection             |
 | [logs](src/system/core/infrastructure/logs/README.md)                         | `logs`                          | RT-safe asynchronous logging with file-backed persistence and rotation                   |
+
+### System Core -- Support
+
+| Library                                                              | Namespace              | Description                                                            |
+| -------------------------------------------------------------------- | ---------------------- | ---------------------------------------------------------------------- |
+| [data_transform](src/system/core/support/data_transform/README.md)   | `system_core::support` | Command-driven byte-level data mutation for fault injection and safing |
+| [shm_ring_bridge](src/system/core/support/shm_ring_bridge/README.md) | `system_core::support` | Publishes registered data to a shared-memory ring for other processes  |
+| [system_monitor](src/system/core/support/system_monitor/README.md)   | `system_core::support` | Runtime CPU, memory and GPU health monitoring with threshold alerts    |
 
 ### Protocols
 
-| Library                                                                   | Namespace                                | Description                                                             |
-| ------------------------------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------- |
-| [aproto](src/system/core/infrastructure/protocols/aproto/README.md)       | `system_core::protocols::aproto`         | Binary command/telemetry protocol with optional CRC and AEAD encryption |
-| [ccsds_spp](src/system/core/infrastructure/protocols/ccsds/spp/README.md) | `protocols::ccsds::spp`                  | CCSDS Space Packet Protocol (CCSDS 133.0-B-2)                           |
-| [ccsds_epp](src/system/core/infrastructure/protocols/ccsds/epp/README.md) | `protocols::ccsds::epp`                  | CCSDS Encapsulation Packet Protocol (CCSDS 133.1-B-3)                   |
-| [framing](src/system/core/infrastructure/protocols/framing/README.md)     | `apex::protocols::{slip,cobs}`           | Zero-allocation COBS and SLIP framing for byte streams                  |
-| [fieldbus](src/system/core/infrastructure/protocols/fieldbus/README.md)   | `apex::protocols::fieldbus`              | CAN, LIN, and Modbus with RT-safe I/O paths                             |
-| [network](src/system/core/infrastructure/protocols/network/README.md)     | `apex::protocols::{tcp,udp,unix_socket}` | TCP, UDP, Unix sockets with epoll-based event loop                      |
-| [common](src/system/core/infrastructure/protocols/common/README.md)       | `apex::protocols`                        | Byte-level I/O tracing and formatting mixins                            |
+| Library                                                                            | Namespace                                | Description                                                                      |
+| ---------------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
+| [aproto](src/system/core/infrastructure/protocols/aproto/README.md)                | `system_core::protocols::aproto`         | Binary command/telemetry protocol with optional CRC and AEAD encryption          |
+| [ccsds_spp](src/system/core/infrastructure/protocols/ccsds/spp/README.md)          | `protocols::ccsds::spp`                  | CCSDS Space Packet Protocol (CCSDS 133.0-B-2)                                    |
+| [ccsds_epp](src/system/core/infrastructure/protocols/ccsds/epp/README.md)          | `protocols::ccsds::epp`                  | CCSDS Encapsulation Packet Protocol (CCSDS 133.1-B-3)                            |
+| [framing](src/system/core/infrastructure/protocols/framing/README.md)              | `apex::protocols::{slip,cobs}`           | Zero-allocation COBS and SLIP framing for byte streams                           |
+| [fieldbus](src/system/core/infrastructure/protocols/fieldbus/README.md)            | `apex::protocols::fieldbus`              | CAN, LIN, and Modbus on caller-provided buffers; I/O contracts are per operation |
+| [network](src/system/core/infrastructure/protocols/network/README.md)              | `apex::protocols::{tcp,udp,unix_socket}` | TCP, UDP, Unix sockets with epoll-based event loop                               |
+| [uart](src/system/core/infrastructure/protocols/serial/uart/README.md)             | `apex::protocols::serial::uart`          | Linux serial ports: RS-232, RS-422, RS-485 and USB-serial adapters               |
+| [spi](src/system/core/infrastructure/protocols/spi/README.md)                      | `apex::protocols::spi`                   | Linux SPI master over the spidev interface                                       |
+| [i2c](src/system/core/infrastructure/protocols/i2c/README.md)                      | `apex::protocols::i2c`                   | Linux I2C master over the i2c-dev interface                                      |
+| [bluetooth](src/system/core/infrastructure/protocols/wireless/bluetooth/README.md) | `apex::protocols::wireless::bluetooth`   | Bluetooth RFCOMM serial port emulation                                           |
+| [common](src/system/core/infrastructure/protocols/common/README.md)                | `apex::protocols`                        | Byte-level I/O tracing and formatting mixins                                     |
 
 ### Hardware Abstraction
 
@@ -461,6 +508,7 @@ Performance benchmarking uses
 | [terrain](src/sim/environment/terrain/README.md)               | `sim::environment::terrain`        | Digital elevation queries over a fidelity ladder of models                         |
 | [celestial_body](src/sim/environment/celestial_body/README.md) | `sim::environment::celestial_body` | Component representing one celestial body and its environment models               |
 | [factory](src/sim/environment/factory/README.md)               | `sim::environment`                 | Builds gravity, terrain, and atmosphere models from a (Body, fidelity) pair        |
+| [world](src/sim/environment/world/README.md)                   | `sim::environment`                 | World bundle container: one hash-identified binary of a world's content artifacts  |
 | [regulator](src/sim/analog/regulator/README.md)                | `sim::analog`                      | LDO voltage regulator model for Monte Carlo tolerance analysis                     |
 
 ### GPU Compute (CUDA)
@@ -474,20 +522,25 @@ Performance benchmarking uses
 
 ### Tools
 
-| Tool                 | Purpose                                          |
-| -------------------- | ------------------------------------------------ |
-| `cfg2bin`            | Convert configuration files to binary            |
-| `tprm_template`      | Generate TOML templates for tunable parameters   |
-| `tprm_pack`          | Pack/unpack TPRM archives                        |
-| `apex_data_gen`      | Generate struct dictionaries from JSON manifests |
-| `rdat_tool`          | Analyze registry RDAT files                      |
-| `sdat_tool`          | Analyze scheduler SDAT files                     |
-| `serial_dev_checker` | Scan serial device status                        |
-| `serial_dev_tester`  | Serial loopback verification                     |
-| `upx_tool`           | UPX compression/decompression helper             |
-| `ops-deck`           | Generate operations display decks (Python)       |
-| `zenith-target`      | Generate Zenith target configuration (Python)    |
-| `mc-plot`            | Plot Monte Carlo run results (Python)            |
+Tools are grouped by the role that uses them; [tools/README.md](tools/README.md)
+describes the layout and how to add one.
+
+| Tool                 | Role     | Purpose                                              |
+| -------------------- | -------- | ---------------------------------------------------- |
+| `cfg2bin`            | build    | Convert configuration files to binary                |
+| `tprm_pack`          | build    | Pack/unpack TPRM archives                            |
+| `cdef_gen`           | build    | Generate a component's `.auto` headers from its spec |
+| `apex_data_gen`      | build    | Generate struct dictionaries from JSON manifests     |
+| `tprm_template`      | ops      | Generate TOML templates for tunable parameters       |
+| `serial_dev_checker` | ops      | Scan serial device status                            |
+| `serial_dev_tester`  | ops      | Serial loopback verification                         |
+| `upx_tool`           | ops      | UPX compression/decompression helper                 |
+| `ops-deck`           | ops      | Generate operations display decks (Python)           |
+| `zenith-target`      | ops      | Generate Zenith target configuration (Python)        |
+| `rdat_tool`          | analysis | Analyze registry RDAT files                          |
+| `sdat_tool`          | analysis | Analyze scheduler SDAT files                         |
+| `registry-info`      | analysis | Print registry RDAT contents as text or JSON         |
+| `mc-plot`            | analysis | Plot Monte Carlo run results (Python)                |
 
 See [tools/docs/rust_tools.md](tools/docs/rust_tools.md),
 [tools/docs/python_tools.md](tools/docs/python_tools.md),
@@ -500,11 +553,13 @@ See [tools/docs/rust_tools.md](tools/docs/rust_tools.md),
 
 ### Project
 
-| Document                           | Purpose                                    |
-| ---------------------------------- | ------------------------------------------ |
-| [CHANGELOG.md](CHANGELOG.md)       | Release history and unreleased changes     |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, quality gates, PR shape |
-| [SECURITY.md](SECURITY.md)         | Vulnerability reporting and support policy |
+| Document                                 | Purpose                                               |
+| ---------------------------------------- | ----------------------------------------------------- |
+| [CHANGELOG.md](CHANGELOG.md)             | Release history and unreleased changes                |
+| [CONTRIBUTING.md](CONTRIBUTING.md)       | Development setup, quality gates, project conventions |
+| [SUPPORT.md](SUPPORT.md)                 | Where to ask a question or report a problem           |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Expected conduct and how to report a concern          |
+| [SECURITY.md](SECURITY.md)               | Vulnerability reporting and supported versions        |
 
 ### Release Assets
 
@@ -526,6 +581,7 @@ The release body is that version's CHANGELOG section.
 | -------------------------------------------- | -------------------------------- |
 | [cmake/apex/README.md](cmake/apex/README.md) | CMake module reference and API   |
 | [mk/README.md](mk/README.md)                 | Make targets and configuration   |
+| [tools/README.md](tools/README.md)           | Tool layout by role              |
 | [docker/README.md](docker/README.md)         | Docker image hierarchy and usage |
 
 ### Related Projects

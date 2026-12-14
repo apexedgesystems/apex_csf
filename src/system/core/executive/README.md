@@ -415,22 +415,38 @@ manually on an otherwise-idle host.
 
 ## RT Safety
 
-| Function              | RT-Safe | Notes                                                    |
-| --------------------- | ------- | -------------------------------------------------------- |
-| `init()`              | No      | Allocates, performs I/O                                  |
-| `run()`               | No      | Starts and joins threads; see below for the cycle within |
-| `shutdown()`          | No      | Joins threads, flushes logs                              |
-| `registerComponent()` | No      | Modifies registry                                        |
+| Function              | RT-Safe | Notes                                                                                                                                                                          |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `init()`              | No      | Allocates, performs I/O                                                                                                                                                        |
+| `run()`               | No      | Lifecycle orchestration: allocates, starts the primary threads, waits on them, joins them and flushes the logs. The task-execution loop it starts is described below the table |
+| `shutdown()`          | No      | Takes the control mutex, sets the shutdown request and notifies the waiting threads. The joining and flushing happen in `run()`                                                |
+| `registerComponent()` | No      | Modifies registry                                                                                                                                                              |
 
-`run()` as a whole is not RT-safe. It starts the executive's threads,
-and it ends by joining them and then waiting for every task still
-running to return, with no bound on how long a task body takes.
+`run()` ends by joining the executive's threads and then waiting for
+every task still running to return, with no bound on how long a task
+body takes.
 
-Inside it, TaskExecution's cycle (take the tick, deliver queued
-commands, dispatch, wait within the frame for the cycle's tasks, run
-the action phase) is the path built to a deadline. This document claims
-no bound for it. What a configuration achieves is measured on its
-target, and the departures from a fixed cost on that thread are these:
+Each cycle of the task-execution loop that `run()` starts does more than
+dispatch, so the scheduler's conditions are necessary and not sufficient
+for it:
+
+- waits for the clock tick on a condition variable, under the control
+  mutex;
+- drains pending commands to their components, whose handlers run on this
+  thread;
+- dispatches the tick's tasks, under the conditions in the
+  [scheduler RT-safety summary](../components/scheduler/README.md#rt-safety-summary);
+- waits for in-flight tasks up to the end of the cycle's wait, then runs
+  the action engine, or skips it when a task is still running;
+- formats a log message at debug verbosity 3, and on some of the cycles
+  in which the action phase is skipped.
+
+What a cycle costs therefore depends on the scheduler model, the tasks,
+the command handlers, the configured actions and the logging verbosity.
+
+This document claims no bound for a cycle; what a configuration
+achieves is measured on its target. These run on the task-execution
+thread (TaskExecution) as well:
 
 - **`RELOAD_TPRM`.** The component's `loadTprm()` runs on TaskExecution
   between two cycles and reads the payload file there. The time depends
@@ -439,8 +455,6 @@ target, and the departures from a fixed cost on that thread are these:
   TaskExecution between two cycles under the hand-over's mutex. From the
   one to the other, TaskExecution runs no action phase and delivers no
   queued command.
-- **Queued commands.** A command delivered on TaskExecution runs the
-  target component's handler, which is component code.
 - **Events.** A warning logged from the cycle (a skipped action phase, a
   dropped or skipped dispatch) formats a string and allocates.
 - **Pause and shutdown.** A paused TaskExecution parks, and at shutdown

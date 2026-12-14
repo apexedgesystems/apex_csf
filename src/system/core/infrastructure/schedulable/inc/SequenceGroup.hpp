@@ -292,8 +292,9 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
  * Increments counter and wakes the waiters asleep on it. Wraps to 1
  * after maxPhase. Uses CAS loop to ensure atomic increment-with-wrap.
  *
- * @note RT-safe: the CAS and one load when no waiter sleeps; one futex
- *       wake call more while any sequenced waiter of the process does.
+ * @note RT-safe when no sequenced waiter of the process sleeps: the CAS
+ *       and one load. One futex wake call more while any does. The CAS
+ *       loop has no per-caller retry bound.
  */
 inline void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept {
   // Atomic increment with wrap using CAS loop
