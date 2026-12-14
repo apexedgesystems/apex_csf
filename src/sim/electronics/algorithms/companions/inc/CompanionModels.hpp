@@ -32,7 +32,8 @@
  * taken. One value supports a first-order formula, so GEAR2 takes its first
  * step as backward Euler and is Gear's formula from the second step on.
  *
- * RT-safety: All methods are RT-safe (no allocations) after initialization.
+ * RT-safety: depends on the operation and on the capacity prepared for it;
+ * each method's notes give its conditions.
  *
  * CUDA: geq(), ieq() and update() are host and device functions; the batch
  * evaluators in CompanionSetCuda call these same definitions.
