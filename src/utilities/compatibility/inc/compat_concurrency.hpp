@@ -7,10 +7,14 @@
  * Provides:
  *  - apex::compat::atom::waitEq()        : atomic wait shim (C++20 forwarder or fallback)
  *  - apex::compat::atom::notifyOne/all() : atomic notify shims (C++20 forwarders or fallbacks)
+ *  - apex::compat::atom::sleepEq()       : one kernel wait on an int, nothing ahead of it
+ *  - apex::compat::atom::wakeAllSleepers(): the wake that pairs with sleepEq()
  *  - apex::compat::SrcLoc                : source-location shim (C++20 forwarder or FILE/LINE)
  *
  * RT-Safety Notes:
- *  - C++20 std::atomic::wait: Fast, kernel-optimized (recommended for RT)
+ *  - C++20 std::atomic::wait: no system call when the value has already changed. A wait that
+ *    has to block is the library's: libstdc++ spins, then gives the CPU away with sched_yield
+ *    several times, then sleeps. A thread that must keep its CPU until it sleeps uses sleepEq()
  *  - C++17 Linux with futex: Fast-path checks avoid unnecessary syscalls (~100ns when needed)
  *  - C++17 fallback (no futex): Pure spinlock with exponential backoff (RT-safe but CPU-intensive)
  *  - For strict RT: Define COMPAT_DISABLE_FUTEX to force pure spinlock on all platforms
@@ -26,7 +30,8 @@
  *  - Exponential backoff in spinlock prevents cache-line thrashing
  *
  * Recommendations:
- *  - RT systems: Use C++20 or define COMPAT_DISABLE_FUTEX for deterministic spinlocks
+ *  - RT systems: Use C++20 or define COMPAT_DISABLE_FUTEX for deterministic spinlocks; after a
+ *    bounded spin of the caller's own, sleep with sleepEq() and wake with wakeAllSleepers()
  *  - Non-RT: C++17 with futex is a good balance (avoids burning CPU)
  */
 
@@ -57,7 +62,8 @@
 #include <source_location>
 #endif
 
-// Optional Linux futex fast-path for pre-C++20 atomic waiting.
+// Linux futex: the fast-path of pre-C++20 atomic waiting, and sleepEq()
+// with wakeAllSleepers() under every standard.
 // Define COMPAT_DISABLE_FUTEX to force pure spinlock (RT-safe, but CPU-intensive).
 #if defined(__linux__) && !defined(COMPAT_DISABLE_FUTEX)
 #define COMPAT_USE_FUTEX 1
@@ -157,6 +163,58 @@ template <class T> inline void notifyAll(std::atomic<T>& a) noexcept {
             0);
   }
 #endif
+#endif
+}
+
+/**
+ * @brief Sleep while the atomic still holds expected: one kernel wait,
+ *        with no spin and no yield ahead of it.
+ * @param a Atomic to sleep on.
+ * @param expected Value the caller last read.
+ *
+ * waitEq() under C++20 is std::atomic::wait(), and the library may spin
+ * and give the CPU away (sched_yield) several times before it sleeps. A
+ * caller that has already done its own bounded spin, and that holds work
+ * a frame is waiting for, wants neither: a yield beside a CPU-bound
+ * neighbour hands that neighbour the CPU for its whole slice.
+ *
+ * Returns on a wake, at once when the value already differs, or
+ * spuriously: the caller reads the value again and decides.
+ *
+ * Pairs with wakeAllSleepers() and with nothing else. waitEq() and
+ * notifyAll() keep the library's own record of who waits, so notifyAll()
+ * may skip the wake for a thread asleep here. Without the futex the two
+ * pairs are the same functions.
+ *
+ * @note RT-CAUTION: one futex system call on Linux.
+ */
+inline void sleepEq(std::atomic<int>& a, int expected) noexcept {
+#if COMPAT_USE_FUTEX
+  static_assert(sizeof(std::atomic<int>) == sizeof(int) && std::atomic<int>::is_always_lock_free,
+                "the futex word is the atomic's own storage");
+  auto* addr = reinterpret_cast<int*>(&a);
+  (void)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+#else
+  waitEq(a, expected);
+#endif
+}
+
+/**
+ * @brief Wake every thread asleep in sleepEq() on this atomic.
+ * @param a Atomic the sleepers wait on.
+ * @note The caller changes the value first; a sleeper woken on an
+ *       unchanged value goes back to sleep.
+ * @note RT-CAUTION: one futex system call on Linux, whether or not a
+ *       thread sleeps; a caller on a hot path keeps its own count of
+ *       sleepers and calls this only when there is one.
+ */
+inline void wakeAllSleepers(std::atomic<int>& a) noexcept {
+#if COMPAT_USE_FUTEX
+  auto* addr = reinterpret_cast<int*>(&a);
+  (void)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, std::numeric_limits<int>::max(), nullptr,
+                nullptr, 0);
+#else
+  notifyAll(a);
 #endif
 }
 

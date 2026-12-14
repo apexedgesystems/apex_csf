@@ -274,6 +274,12 @@ any such change is called out explicitly in its entry.
   20 us before it sleeps. The spin was counted in rounds and lasted a
   millisecond or more, holding a CPU the task it waited for might need.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- A sequenced task that has to sleep for its phase goes to sleep with
+  one futex call. The library wait it used gave the CPU away with
+  `sched_yield` first, which beside a CPU-bound process kept the task
+  off its CPU for up to 2 ms on the Pi. `compat_concurrency.hpp` gains
+  `sleepEq()` and `wakeAllSleepers()`.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - Scheduler preflight: fails a table that sequences a task its component
   does not, counts hazards only on cycles the tasks share, and stops its
   counts at 255 without clearing a verdict. The contention check ignores

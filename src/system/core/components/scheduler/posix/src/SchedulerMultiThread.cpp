@@ -144,15 +144,15 @@ void SchedulerMultiThread::shutdown() noexcept {
   // sentinel drive writes) may legitimately be gone -- their contract
   // ends at the FIRST shutdown, not at scheduler destruction.
   if (!stopping_.exchange(true, std::memory_order_acq_rel)) {
-    // Release parked phase waiters. atomic wait absorbs notifies while
-    // the value is unchanged, so a bare notify cannot free a waiter --
+    // Release parked phase waiters. A waiter woken while the value is
+    // unchanged goes back to sleep, so a bare wake cannot free one --
     // the counter must actually change. Drive every group counter to
     // the terminal shutdown value: waiters wake on the change, observe
     // the stopping flag (ordered before this store), and abort.
     for (const auto& entry : entries_) {
       if (entry.seqCounter != nullptr) {
-        entry.seqCounter->store(schedulable::SEQ_SHUTDOWN, std::memory_order_release);
-        apex::compat::atom::notifyAll(*entry.seqCounter);
+        entry.seqCounter->store(schedulable::SEQ_SHUTDOWN, std::memory_order_seq_cst);
+        schedulable::wakeWaiters(*entry.seqCounter);
       }
     }
   }

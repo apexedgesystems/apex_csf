@@ -210,14 +210,21 @@ public:
 
 /// @note RT-safe (worker threads): hybrid spin/park wait on the counter.
 /// The spin is bounded in time (20 us past its first rounds), then the
-/// waiter sleeps on the counter until the phase arrives.
+/// waiter sleeps on the counter until the phase arrives: one futex wait,
+/// with no yield of the CPU on the way to it.
 /// Returns false when the abort flag reads true (scheduler shutdown);
-/// shutdown drives counters to SEQ_SHUTDOWN so parked waiters wake.
+/// shutdown drives counters to SEQ_SHUTDOWN and calls wakeWaiters().
 [[nodiscard]] bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
                                 const std::atomic<bool>* abort = nullptr) noexcept;
 
 /// @note RT-safe (worker threads): CAS advance; wraps to 1 after maxPhase.
+/// Makes one futex wake call only while a sequenced waiter of the process
+/// sleeps; otherwise the advance is the CAS and one load.
 void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept;
+
+/// Wakes every waiter asleep on a counter the caller has just changed
+/// without advancePhase(). NOT RT-safe: one futex wake call, always.
+void wakeWaiters(std::atomic<int>& counter) noexcept;
 ```
 
 Lifetime: the group owns the phase counter; scheduler entries point at

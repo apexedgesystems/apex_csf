@@ -4,7 +4,8 @@
  *
  * Measures:
  *  - waitForPhase fast-path latency (counter already matches)
- *  - advancePhase + notifyAll cost
+ *  - advancePhase cost, with no waiter asleep and with one asleep in
+ *    another group
  *  - waitForPhase spin/park path with signaler thread
  *  - End-to-end 4-task sequenced chain overhead (minimal and ModelTest2 timing)
  *  - Sequenced vs non-sequenced dispatch comparison
@@ -113,7 +114,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_FastPath) {
 }
 
 /**
- * @brief Measure advancePhase cost (CAS + notifyAll).
+ * @brief Measure advancePhase cost with no waiter asleep (CAS + one load).
  */
 PERF_TEST(SeqOverhead, AdvancePhase_Cost) {
   UB_PERF_GUARD(perf);
@@ -132,11 +133,50 @@ PERF_TEST(SeqOverhead, AdvancePhase_Cost) {
 
   auto result = perf.throughputLoop([&] { advancePhase(counter, MAX_PHASE); }, "advancePhase");
 
-  std::printf("\n[advancePhase] CAS + notifyAll cost:\n");
+  std::printf("\n[advancePhase] CAS + sleeper check, no waiter asleep:\n");
   std::printf("  Median: %.3f us\n", result.stats.median);
   std::printf("  p90: %.3f us\n", result.stats.p90);
-  std::printf("  Expected: 1-5 us (CAS + futex_wake)\n");
-  std::printf("  Note: notifyAll wakes ALL waiters (thundering herd potential)\n");
+  std::printf("  Expected: tens of ns (no system call while no waiter sleeps)\n");
+  std::printf("  Note: with a waiter asleep one futex wake is added, for all sleepers\n");
+}
+
+/**
+ * @brief Measure advancePhase cost while a waiter of another group sleeps.
+ *
+ * The count of sleeping waiters is one for the process, so an advance
+ * makes its wake call while a waiter of any group sleeps. Here the
+ * sleeper is on another counter and the call wakes no one: the figure
+ * is the price of that call.
+ */
+PERF_TEST(SeqOverhead, AdvancePhase_CostWhileAnotherGroupSleeps) {
+  UB_PERF_GUARD(perf);
+
+  std::atomic<int> counter{1};
+  const int MAX_PHASE = 4;
+
+  std::atomic<int> other{1};
+  std::thread sleeper([&other] { static_cast<void>(waitForPhase(other, 2)); });
+  while (system_core::schedulable::detail::parkedWaiters.value.load(std::memory_order_acquire) ==
+         0) {
+    std::this_thread::yield();
+  }
+
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      advancePhase(counter, MAX_PHASE);
+    }
+  });
+  counter.store(1, std::memory_order_release);
+
+  auto result =
+      perf.throughputLoop([&] { advancePhase(counter, MAX_PHASE); }, "advancePhase-sleeper");
+
+  advancePhase(other, 2);
+  sleeper.join();
+
+  std::printf("\n[advancePhase] CAS + one futex wake that wakes no one:\n");
+  std::printf("  Median: %.3f us\n", result.stats.median);
+  std::printf("  p90: %.3f us\n", result.stats.p90);
 }
 
 /**
@@ -309,7 +349,7 @@ PERF_TEST(SeqOverhead, Chain4_MinimalWork) {
   std::printf("  Breakdown:\n");
   std::printf("    - 4 task enqueues + worker wakes\n");
   std::printf("    - 2 waitForPhase calls (step, post)\n");
-  std::printf("    - 4 advancePhase + notifyAll calls\n");
+  std::printf("    - 4 advancePhase calls\n");
   std::printf("  Target: <100 us overhead for <1ms on 10ms frame\n");
 
   sched.reset(); // Join workers before caller-owned tasks are destroyed.
@@ -441,7 +481,7 @@ PERF_TEST(SeqOverhead, Chain4_ModelTest2Timing) {
     std::printf("  Breakdown needed:\n");
     std::printf("    - Check dispatch latency (enqueue + wake)\n");
     std::printf("    - Check waitForPhase spin duration\n");
-    std::printf("    - Check advancePhase/notifyAll cost\n");
+    std::printf("    - Check advancePhase cost\n");
   }
 
   // Soft assertion - document but don't fail CI

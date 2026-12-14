@@ -107,13 +107,14 @@ Measured on x86_64 (clang-21, -O2), Docker container, 15 repeats per data point,
 
 ### Sequencing Overhead
 
-| Operation                       | Median (us) | Calls/s | CV%  |
-| ------------------------------- | ----------- | ------- | ---- |
-| `waitForPhase` (fast path)      | 0.002       | 454.5M  | 2.3% |
-| `advancePhase`                  | 0.007       | 137.0M  | 0.8% |
-| `waitForPhase` (spin/park path) | 76.165      | 13.1K   | 2.3% |
-| Chain4 minimal work             | 209.5       | 4.8K    | 0.4% |
-| Pool dispatch latency           | 2.036       | 491.2K  | 1.3% |
+| Operation                                     | Median (us) | Calls/s | CV%  |
+| --------------------------------------------- | ----------- | ------- | ---- |
+| `waitForPhase` (fast path)                    | 0.002       | 454.5M  | 6.5% |
+| `advancePhase`                                | 0.007       | 135.1M  | 2.3% |
+| `advancePhase`, another group's waiter asleep | 0.088       | 11.4M   | 3.5% |
+| `waitForPhase` (spin/park path)               | 78.158      | 12.8K   | 1.9% |
+| Chain4 minimal work                           | 213.0       | 4.7K    | 1.4% |
+| Pool dispatch latency                         | 1.950       | 512.8K  | 3.2% |
 
 Dispatch pools are lock-free (Vyukov MPMC ring + waiter-gated futex
 wake): the tick thread's enqueue is a CAS push with no mutex and no
@@ -231,8 +232,8 @@ This separation enables:
 | `executeTasksOnTickMulti()`  | Depends | Pool enqueue: no lock or allocation; may issue a futex wake |
 | `scheduler.addTask()`        | No      | Vector growth possible                                      |
 | `scheduler.init()`           | No      | Log creation, allocations                                   |
-| `waitForPhase()`             | Yes     | Hybrid spin/park wait                                       |
-| `advancePhase()`             | Yes     | Atomic increment + notify                                   |
+| `waitForPhase()`             | Yes     | Bounded spin, then one sleep on the counter; no yield       |
+| `advancePhase()`             | Yes     | Atomic increment; a futex wake only while a waiter sleeps   |
 | `McuScheduler::tick()`       | Yes     | No heap, O(n)                                               |
 
 ---
@@ -491,7 +492,8 @@ Helper functions:
 | Function                              | Purpose                                     |
 | ------------------------------------- | ------------------------------------------- |
 | `waitForPhase(counter, phase, abort)` | Wait until counter >= phase; false on abort |
-| `advancePhase(counter, maxPhase)`     | Increment counter, notify waiters           |
+| `advancePhase(counter, maxPhase)`     | Increment counter, wake sleeping waiters    |
+| `wakeWaiters(counter)`                | Wake sleepers after a change made directly  |
 
 ### 6.7 TaskBuilder Helpers
 

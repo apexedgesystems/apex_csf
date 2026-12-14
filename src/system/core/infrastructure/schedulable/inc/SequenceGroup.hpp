@@ -59,6 +59,7 @@
 
 #include "src/utilities/compatibility/inc/compat_attributes.hpp"
 #include "src/utilities/compatibility/inc/compat_concurrency.hpp"
+#include "src/utilities/concurrency/inc/Cache.hpp"
 #include "src/utilities/helpers/inc/Cpu.hpp"
 
 #include <atomic>
@@ -162,6 +163,24 @@ private:
 
 namespace detail {
 
+/// Threads asleep in a sequenced wait, over every group of the process.
+/// advancePhase() makes its wake call only while this is not zero, so a
+/// chain whose waits all end inside the spin pays one load for it and
+/// no system call. One count for all groups: an advance in one group
+/// while a waiter of another sleeps makes a wake call that wakes no
+/// one, which costs that call and nothing else.
+///
+/// The waiter and the advancing thread must read the same object. An
+/// inline variable is one object for the process while its symbol is
+/// visible to the dynamic linker; a build that hides symbols would give
+/// each library a count of its own, and an advance made from one
+/// library would not wake a waiter of another.
+///
+/// The count has a cache line to itself. Every advance reads it, and
+/// what the linker puts beside it differs from one program to the next:
+/// a neighbour written often would slow each of those reads.
+inline apex::concurrency::cache::AlignCl<std::atomic<int>> parkedWaiters{};
+
 /**
  * @brief The wait past the first look at the counter: spin, then park.
  * @param counter Shared atomic counter.
@@ -211,17 +230,31 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
     }
   }
 
-  // Park until ready (or aborted)
+  // Park until ready (or aborted): straight to sleep on the counter. The
+  // spin above was this waiter's whole allowance on a CPU. A library
+  // wait would spin again and then yield the CPU several times before it
+  // slept, and a yield beside a CPU-bound process gives that process the
+  // CPU for its slice while this task holds the frame open.
+  //
+  // The count is raised before the counter is read and advancePhase()
+  // reads it after it has changed the counter, both sequentially
+  // consistent: either this thread sees the new phase, or the advancing
+  // thread sees a sleeper and wakes it.
+  parkedWaiters.value.fetch_add(1, std::memory_order_seq_cst);
+  bool arrived = false;
   for (;;) {
-    const int cur = counter.load(std::memory_order_acquire);
+    const int cur = counter.load(std::memory_order_seq_cst);
     if (cur >= expectedPhase) {
-      return true;
+      arrived = true;
+      break;
     }
     if (abort != nullptr && abort->load(std::memory_order_acquire)) {
-      return false;
+      break;
     }
-    apex::compat::atom::waitEq(counter, cur);
+    apex::compat::atom::sleepEq(counter, cur);
   }
+  parkedWaiters.value.fetch_sub(1, std::memory_order_release);
+  return arrived;
 }
 
 } // namespace detail
@@ -232,14 +265,16 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
  * @param expectedPhase Phase to wait for.
  * @param abort Optional abort flag; when it reads true the wait returns
  *        false instead of continuing. The scheduler passes its stopping
- *        flag so a parked waiter cannot outlive a shutdown -- the waker
- *        must notify the counter after setting the flag (repeatedly, to
- *        cover a waiter that parks between pulses).
+ *        flag so a parked waiter cannot outlive a shutdown -- after
+ *        setting the flag the waker changes the counter and calls
+ *        wakeWaiters(). The change is what frees a waiter that had not
+ *        yet gone to sleep: it does not sleep on a value that moved.
  * @return true when the phase arrived; false when aborted.
  *
  * A phase that has already arrived costs a load and a compare, inline
  * in the caller. Otherwise the wait is hybrid: a spin bounded in time,
- * then a park on the counter.
+ * then one sleep on the counter that advancePhase() or wakeWaiters()
+ * ends. The waiter does not yield the CPU on the way to that sleep.
  */
 [[nodiscard]] inline bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
                                        const std::atomic<bool>* abort = nullptr) noexcept {
@@ -254,8 +289,11 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
  * @param counter Shared atomic counter.
  * @param maxPhase Maximum phase (for counter wrap).
  *
- * Increments counter and notifies waiters. Wraps to 1 after maxPhase.
- * Uses CAS loop to ensure atomic increment-with-wrap.
+ * Increments counter and wakes the waiters asleep on it. Wraps to 1
+ * after maxPhase. Uses CAS loop to ensure atomic increment-with-wrap.
+ *
+ * @note RT-safe: the CAS and one load when no waiter sleeps; one futex
+ *       wake call more while any sequenced waiter of the process does.
  */
 inline void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept {
   // Atomic increment with wrap using CAS loop
@@ -263,10 +301,26 @@ inline void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept {
   int next = 0;
   do {
     next = (cur >= maxPhase) ? 1 : (cur + 1);
-  } while (!counter.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+  } while (!counter.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
                                           std::memory_order_acquire));
 
-  apex::compat::atom::notifyAll(counter);
+  if (detail::parkedWaiters.value.load(std::memory_order_seq_cst) != 0) {
+    apex::compat::atom::wakeAllSleepers(counter);
+  }
+}
+
+/**
+ * @brief Wake every waiter asleep on a counter, whatever the count says.
+ * @param counter Shared atomic counter, already changed by the caller.
+ *
+ * For the paths that end a wait without an advance: the scheduler's
+ * shutdown stores SEQ_SHUTDOWN and calls this, and each waiter leaves
+ * by its abort flag.
+ *
+ * @note NOT RT-safe: one futex wake call, unconditionally.
+ */
+inline void wakeWaiters(std::atomic<int>& counter) noexcept {
+  apex::compat::atom::wakeAllSleepers(counter);
 }
 
 } // namespace schedulable
