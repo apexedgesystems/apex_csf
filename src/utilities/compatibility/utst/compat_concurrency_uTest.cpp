@@ -4,8 +4,10 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -14,7 +16,9 @@
 using apex::compat::SrcLoc;
 using apex::compat::atom::notifyAll;
 using apex::compat::atom::notifyOne;
+using apex::compat::atom::sleepEq;
 using apex::compat::atom::waitEq;
+using apex::compat::atom::wakeAllSleepers;
 
 // =============================================================================
 // SrcLoc Tests
@@ -185,6 +189,57 @@ TEST(CompatConcurrency, AtomicWait_DifferentTypes) {
     waitEq(a, std::uint32_t{0}); // Should return immediately
     EXPECT_EQ(a.load(), 0xDEADBEEF);
   }
+}
+
+/**
+ * @test Sleep_ReturnsAtOnceOnADifferentValue
+ * @brief sleepEq returns without sleeping when the value is not the expected one.
+ */
+TEST(CompatConcurrency, Sleep_ReturnsAtOnceOnADifferentValue) {
+  std::atomic<int> word{7};
+
+  sleepEq(word, 3);
+
+  EXPECT_EQ(word.load(), 7);
+}
+
+/**
+ * @test Sleep_EndsOnAChangeAndAWake
+ * @brief Every thread asleep in sleepEq wakes on a change followed by wakeAllSleepers.
+ *
+ * The sleepers loop as a caller must: a return from sleepEq says nothing
+ * by itself, the value does.
+ */
+TEST(CompatConcurrency, Sleep_EndsOnAChangeAndAWake) {
+  constexpr int SLEEPERS = 4;
+  std::atomic<int> word{0};
+  std::atomic<int> started{0};
+  std::atomic<int> woke{0};
+
+  std::vector<std::thread> sleepers;
+  sleepers.reserve(SLEEPERS);
+  for (int i = 0; i < SLEEPERS; ++i) {
+    sleepers.emplace_back([&]() {
+      started.fetch_add(1);
+      while (word.load() == 0) {
+        sleepEq(word, 0);
+      }
+      woke.fetch_add(1);
+    });
+  }
+  while (started.load() != SLEEPERS) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(woke.load(), 0);
+
+  word.store(1);
+  wakeAllSleepers(word);
+  for (auto& t : sleepers) {
+    t.join();
+  }
+
+  EXPECT_EQ(woke.load(), SLEEPERS);
 }
 
 /**

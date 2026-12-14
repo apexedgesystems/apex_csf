@@ -46,10 +46,6 @@ static std::string slurp(const std::filesystem::path& p) {
   return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 }
 
-static bool contains(const std::string& hay, const std::string& needle) {
-  return hay.find(needle) != std::string::npos;
-}
-
 /// Poll a condition every millisecond until it holds or the budget ends.
 template <typename Predicate> static bool waitUntil(Predicate&& pred, std::chrono::seconds budget) {
   const auto DEADLINE = std::chrono::steady_clock::now() + budget;

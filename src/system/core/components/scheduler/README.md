@@ -111,13 +111,14 @@ Measured on x86_64 (clang-21, -O2), Docker container, 15 repeats per data point,
 
 ### Sequencing Overhead
 
-| Operation                  | Median (us) | Calls/s | CV%  |
-| -------------------------- | ----------- | ------- | ---- |
-| `waitForPhase` (fast path) | 0.011       | 91.2M   | 6.5% |
-| `advancePhase`             | 0.025       | 40.0M   | 7.5% |
-| `waitForPhase` (spin path) | 90.159      | 11.1K   | 4.7% |
-| Chain4 minimal work        | 259.1       | 3.9K    | 2.7% |
-| Pool dispatch latency      | 2.432       | 411.2K  | 6.5% |
+| Operation                                     | Median (us) | Calls/s | CV%  |
+| --------------------------------------------- | ----------- | ------- | ---- |
+| `waitForPhase` (fast path)                    | 0.002       | 454.5M  | 6.5% |
+| `advancePhase`                                | 0.007       | 135.1M  | 2.3% |
+| `advancePhase`, another group's waiter asleep | 0.088       | 11.4M   | 3.5% |
+| `waitForPhase` (spin/park path)               | 78.158      | 12.8K   | 1.9% |
+| Chain4 minimal work                           | 213.0       | 4.7K    | 1.4% |
+| Pool dispatch latency                         | 1.950       | 512.8K  | 3.2% |
 
 Dispatch pools are lock-free (Vyukov MPMC ring + waiter-gated futex
 wake): the tick thread's enqueue is a CAS push with no mutex and no
@@ -236,25 +237,34 @@ This separation enables:
 | `executeTasksOnTickMulti()`                           | Depends | Release build, every task dispatched, no error reported: no heap allocation and no scheduler mutex; the pool enqueue has no per-caller retry bound and may issue a futex wake. A debug build may allocate a task context when the preallocated pool is exhausted. A reported task error is collected under a mutex, and an error, an overrun or a dropped dispatch makes the caller format a log message |
 | `scheduler.addTask()`                                 | No      | Vector growth possible                                                                                                                                                                                                                                                                                                                                                                                   |
 | `scheduler.init()`                                    | No      | Log creation, allocations                                                                                                                                                                                                                                                                                                                                                                                |
-| `waitForPhase()`                                      | No      | Returns at once only when the phase has already arrived. Otherwise it spins, then parks until the predecessor advances the phase or an abort is notified: there is no deadline. The park is a kernel wait where the target has one, a spin with yields where it has not                                                                                                                                  |
-| `advancePhase()`                                      | Depends | A compare-and-swap loop with no per-caller retry bound, then a wake of every waiter: a kernel notify or futex wake where the target has one                                                                                                                                                                                                                                                              |
+| `waitForPhase()`                                      | No      | Returns at once only when the phase has already arrived. Otherwise it spins for a bounded time (20 us), then sleeps until the predecessor advances the phase or an abort is notified: there is no deadline. The sleep is one futex wait on Linux, with no yield of the CPU ahead of it; elsewhere it is the library's atomic wait where the target has one, a spin with yields where it has not          |
+| `advancePhase()`                                      | Depends | A compare-and-swap loop with no per-caller retry bound, then one load of the process's count of sleeping waiters. While that count is not zero it wakes every sleeper on the counter: a futex wake on Linux, the library's notify elsewhere                                                                                                                                                              |
 | `McuScheduler::tick()`                                | Depends | No heap; O(n) over the registered tasks, plus each task's own work                                                                                                                                                                                                                                                                                                                                       |
 
 ---
 
 ### Preflight & Observability
 
-| Surface           | Opcode / OUTPUT                                                    | Purpose                                                                                                                                                                       |
-| ----------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Table feasibility | `RUN_PREFLIGHT` 0x0104 / `GET_PREFLIGHT` 0x0105 / `tablePreflight` | Static verdicts at load: missing pools (FAIL), dispatch burst (WARN + evidence), chain dispatch-order liveness (FAIL), chain shape (WARN)                                     |
-| Task census       | `RUN_TASK_CENSUS` 0x0102 / `GET_TASK_CENSUS` 0x0103 / `taskCensus` | Pre-clock execution pass: cold first-run vs steady cost per task against its period budget; strictly refused after ticks start (`--task-census` runs it at executive startup) |
-| Runtime stats     | `GET_TASK_STATS` 0x0101 / `taskStats`                              | Per-task last/max runtime, overruns, deadline violations                                                                                                                      |
-| Requirements      | `GET_REQUIREMENTS` 0x0106 / `requirements`                         | Declared host needs per pool: policy, priority, affinity mask, workers -- consumers correlate host posture against these                                                      |
-| Health            | `GET_HEALTH` 0x0100 / `health`                                     | Aggregate scheduler health snapshot                                                                                                                                           |
+| Surface           | Opcode / OUTPUT                                                    | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Table feasibility | `RUN_PREFLIGHT` 0x0104 / `GET_PREFLIGHT` 0x0105 / `tablePreflight` | Static verdicts at load: missing pools (FAIL), dispatch burst (WARN + evidence), chain dispatch-order liveness (FAIL), chain shape (WARN: as many waiting tasks on one instant as the pool has workers), tasks the table sequences and their component does not (FAIL). Tasks are counted together only on the cycles they share: a slot that holds tasks paced over several seconds is taken second by second over the span their paces repeat after, within a fixed budget; a slot past the budget is taken with every task due, reported as an upper bound, and an order hazard seen only there is a WARN. The hazard counts stop at 255; a verdict does not depend on its count |
+| Task census       | `RUN_TASK_CENSUS` 0x0102 / `GET_TASK_CENSUS` 0x0103 / `taskCensus` | Pre-clock execution pass: cold first-run vs steady cost per task against its period budget; strictly refused after ticks start (`--task-census` runs it at executive startup)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Runtime stats     | `GET_TASK_STATS` 0x0101 / `taskStats`                              | Per-task last/max runtime, overruns, deadline violations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Requirements      | `GET_REQUIREMENTS` 0x0106 / `requirements`                         | Declared host needs per pool: policy, priority, affinity mask, workers -- consumers correlate host posture against these                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Health            | `GET_HEALTH` 0x0100 / `health`                                     | Aggregate scheduler health snapshot                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 All surfaces ride the generic component command path and the registry;
 no consumer is privileged. Hard-RT FATALs name their violating task,
 and frame-loss events list the tasks in flight when cycles fall behind.
+
+The frame-loss list is read on the clock thread while the thread that
+dispatches may be changing the table (a table reload, a component's
+tasks rebound to a replacement, a task added). `inFlightSummary()` reads
+under a `TableRead`, which never blocks: a change waits for the reads
+already begun, and a read that arrives during a change returns
+`unavailable (task table changing)` without touching the entries. Any
+other reader of `entries()` off the dispatching thread takes a
+`TableRead` the same way.
 
 ### Deadline Semantics
 
@@ -368,7 +378,13 @@ scheduler.addTask(taskStep, cfg, &seq);
 scheduler.addTask(taskPost, cfg, &seq);
 ```
 
-Phase numbers account for task count: if 2 tasks run at phase 1, the next phase is 3.
+Phases are an order. The scheduler places each task among the tasks of its group that it dispatches on the same tick, so the numbers only have to sort: counting tasks as above (two at phase 1, the next at 3) and numbering 1, 2, 3 come to the same thing.
+
+The tasks of a group may run at different rates. A 100 Hz step and a 1 Hz report at a later phase share a tick once a second; on that tick the report waits for the step, and on the others the step runs alone and waits for nothing. A task whose earlier phases are not dispatched on its tick (another rate, another offset, skipped while busy) does not wait for them.
+
+The same holds for a task its pool refuses (no free context, or the pool's ring rejecting it): it is a counted drop, and the tasks of its group that were handed over neither wait for it nor count it. A sequenced task is handed to its pool with its wait already set: one more than the tasks of its group at earlier phases that their pools accepted on the tick. A group's tasks are handed over in ascending phase order, where they sit on the slot when the table passes the order preflight and after the slot's other tasks when it does not, so every earlier phase has been accepted or refused before a later one goes out and no worker waits to learn its place. The scheduler sets the group's counter to 1 when it dispatches the group and each task advances it once on completing; between ticks it holds one more than the number of tasks the last tick ran.
+
+A group still running from an earlier tick is not dispatched again. While any of its tasks is running or waiting, the tasks of the group due on a tick are skipped and counted (`totalSkipCount()`, a warning per skip), in every real-time mode and whether or not busy tasks are otherwise skipped: a task dispatched into a group that is mid-count would be counted with the unfinished tick. A task that is itself still running also raises the period violation as before.
 
 ### McuScheduler for MCUs
 
@@ -460,8 +476,8 @@ scheduler.init();  // Creates scheduler.log with schedule layout
 | `config`        | TaskConfig for this task                         |
 | `holdCtr`       | Frequency decimation counter                     |
 | `seqCounter`    | Shared sequencing counter (null = no sequencing) |
-| `seqPhase`      | Phase to wait for                                |
-| `seqMaxPhase`   | Max phase (for counter wrap)                     |
+| `seqPhase`      | Registered phase: the task's place in its group  |
+| `seqMaxPhase`   | The group's registered maximum phase             |
 | `shouldRun()`   | Check if task runs this tick                     |
 | `isSequenced()` | Check if task has sequencing                     |
 | `resetHold()`   | Reset decimation counter                         |
@@ -482,7 +498,8 @@ Helper functions:
 | Function                              | Purpose                                     |
 | ------------------------------------- | ------------------------------------------- |
 | `waitForPhase(counter, phase, abort)` | Wait until counter >= phase; false on abort |
-| `advancePhase(counter, maxPhase)`     | Increment counter, notify waiters           |
+| `advancePhase(counter, maxPhase)`     | Increment counter, wake sleeping waiters    |
+| `wakeWaiters(counter)`                | Wake sleepers after a change made directly  |
 
 ### 6.7 TaskBuilder Helpers
 
@@ -641,27 +658,41 @@ while (true) {
 
 ## 9. Testing
 
-| Directory     | Type                   | Tests | Runs with `make test` |
-| ------------- | ---------------------- | ----- | --------------------- |
-| `posix/utst/` | Unit tests             | 61    | Yes                   |
-| `base/utst/`  | Unit tests             | 6     | Yes                   |
-| `mcu/utst/`   | Unit tests             | 18    | Yes                   |
-| `posix/ptst/` | Performance benchmarks | 23    | No (manual)           |
-| `mcu/ptst/`   | Performance benchmarks | 7     | No (manual)           |
+| Directory     | Target                                                                                  | Runs with `make test` |
+| ------------- | --------------------------------------------------------------------------------------- | --------------------- |
+| `posix/utst/` | `TestSystemCoreScheduler`                                                               | Yes                   |
+| `base/utst/`  | `TestSchedulerBase`                                                                     | Yes                   |
+| `mcu/utst/`   | `TestMcuScheduler`                                                                      | Yes                   |
+| `posix/ptst/` | `SchedulerSingleThread_PTEST`, `SchedulerMultiThread_PTEST`, `SequencingOverhead_PTEST` | No (manual)           |
+| `mcu/ptst/`   | `McuScheduler_PTEST`                                                                    | No (manual)           |
+
+List a target's cases with `--gtest_list_tests` and choose among them
+with `--gtest_filter`. A parameterized case is one entry to `ctest` and
+one run per parameter, so a target registers fewer entries than it
+runs.
 
 ### Test Organization
 
-| Component           | Test File                                 | Tests  |
-| ------------------- | ----------------------------------------- | ------ |
-| SchedulableTask     | `posix/utst/SchedulableTask_uTest.cpp`    | 11     |
-| SchedulerData       | `posix/utst/SchedulerData_uTest.cpp`      | 19     |
-| SchedulerStatus     | `posix/utst/SchedulerStatus_uTest.cpp`    | 11     |
-| TaskBuilder         | `posix/utst/TaskBuilder_uTest.cpp`        | 9      |
-| SchedulableTaskCUDA | `posix/utst/SchedulableTaskCUDA_uTest.cu` | 8      |
-| SchedulerOverhead   | `posix/utst/SchedulerOverhead_uTest.cpp`  | 3      |
-| IScheduler          | `base/utst/IScheduler_uTest.cpp`          | 6      |
-| McuScheduler        | `mcu/utst/McuScheduler_uTest.cpp`         | 18     |
-| **Total**           |                                           | **85** |
+| Subject                                                     | Test File                                             |
+| ----------------------------------------------------------- | ----------------------------------------------------- |
+| Scheduler interface                                         | `base/utst/IScheduler_uTest.cpp`                      |
+| MCU scheduler                                               | `mcu/utst/McuScheduler_uTest.cpp`                     |
+| Task table structures                                       | `posix/utst/SchedulerData_uTest.cpp`                  |
+| Status codes                                                | `posix/utst/SchedulerStatus_uTest.cpp`                |
+| Run-instant arithmetic                                      | `posix/utst/TaskCadence_uTest.cpp`                    |
+| Rate admission and cadence through dispatch                 | `posix/utst/SchedulerRates_uTest.cpp`                 |
+| Dispatch overhead checks                                    | `posix/utst/SchedulerOverhead_uTest.cpp`              |
+| Context pool capacity and dropped dispatches                | `posix/utst/SchedulerCtxPool_uTest.cpp`               |
+| In-flight boundary for a tick-thread reader                 | `posix/utst/SchedulerCompletionBarrier_uTest.cpp`     |
+| Phase order on a tick, refused tasks, a group still running | `posix/utst/SchedulerSequencedDispatch_uTest.cpp`     |
+| A table's sequencing columns and worker count               | `posix/utst/SchedulerTableSequencing_uTest.cpp`       |
+| Table preflight                                             | `posix/utst/SchedulerPreflight_uTest.cpp`             |
+| Requirements and preflight opcodes                          | `posix/utst/SchedulerRequirements_uTest.cpp`          |
+| Pre-clock task census                                       | `posix/utst/SchedulerCensus_uTest.cpp`                |
+| Per-task runtime stats and loss diagnostics                 | `posix/utst/SchedulerTaskStats_uTest.cpp`             |
+| Rebinding a component's entries to a replacement            | `posix/utst/SchedulerReplaceComponentTasks_uTest.cpp` |
+| Table reads from another thread                             | `posix/utst/SchedulerTableGuard_uTest.cpp`            |
+| Teardown with sequenced tasks waiting                       | `posix/utst/SchedulerShutdown_uTest.cpp`              |
 
 ---
 

@@ -83,7 +83,7 @@ same shared libraries.
 | Hardware-in-the-loop              | UART/SLIP driver talks to real STM32 at 50 Hz                    |
 | Software emulation                | HW_MODEL behind PTY, driver-transparent virtual link             |
 | Real vs emulated comparison       | Comparator tracks divergence between hardware and software paths |
-| C2 command and control            | APROTO/TCP with 11 addressable components, sub-10ms latency      |
+| C2 command and control            | APROTO/TCP, 11 addressable components, sub-10ms outside hot-swap |
 | TPRM hot-reload                   | A/B bank swap, zero-downtime parameter changes                   |
 | Library hot-swap                  | Lock, dlopen/dlclose, identity validation, auto-unlock           |
 | Executive restart                 | Graceful shutdown + execve, CLI args preserved                   |
@@ -126,7 +126,6 @@ demos/apex_hil_demo/
 +-- watchdog/                     Standalone supervisor (ApexWatchdog)
 +-- scripts/                      C2 demo and checkout scripts (Python)
 +-- c2_data/                      Generated JSON struct dictionaries for C2
-+-- test/plugin/                  TestPlugin_v1/v2 for hot-swap verification
 +-- tprm/                         TPRM packing recipe + source TOMLs
 |   +-- tprm.manifest             Packing recipe: master.tprm (100 Hz),
 |   |                             master_1khz.tprm (1 kHz), safe_master.tprm (fallback)
@@ -519,6 +518,13 @@ Safety guarantees:
 - Identity preserved (instanceIndex transferred)
 - Auto-unlock on both success and failure
 - Bank file swap enables single-command rollback
+
+Timing: the swap is prepared on the thread that serves the command link, so a
+command that arrives meanwhile is answered once the swap is published or
+refused: after the library is loaded and the replacement initialized, and
+after the replacement's `onBusReady()` has returned. Scheduled tasks run
+throughout. Actions and queued commands are held while `onBusReady()` runs,
+so a replacement that takes long there delays both by that long.
 
 ### Executive Restart
 

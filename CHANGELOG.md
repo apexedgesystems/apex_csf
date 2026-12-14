@@ -13,6 +13,10 @@ entry that begins with **Breaking:**.
 
 ### Added
 
+- `sleepEq()` and `wakeAllSleepers()` in `compat_concurrency.hpp` sleep and wake
+  on one futex call each, and `COMPAT_NOINLINE` in `compat_attributes.hpp` keeps
+  a function out of line.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - Project documents: this changelog, `SECURITY.md` with private vulnerability
   reporting, `CONTRIBUTING.md` with the project's conventions and the standards
   they follow, `SUPPORT.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
@@ -134,7 +138,8 @@ entry that begins with **Breaking:**.
   per-task runtime statistics (`GET_TASK_STATS`), host requirements
   (`GET_REQUIREMENTS`) and a task census before the clock starts
   (`--task-census`).
-  ([#130](https://github.com/apexedgesystems/apex_csf/pull/130))
+  ([#130](https://github.com/apexedgesystems/apex_csf/pull/130),
+  [#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - apex_spec_demo: seven spec-defined components covering the model, driver and
   support tiers, TOML and protobuf specs, every field type and every constraint
   kind, with a checkout script.
@@ -303,6 +308,16 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** The layouts of system_component, the registry and the scheduler
+  changed, the plugin ABI version is 2, `ApexRegistry::rebindComponent()`
+  replaces `RegistryBase::updateComponent()` and the scheduler's preflight
+  record grows from 16 to 20 bytes. Rebuild C++ consumers and plugins: a plugin
+  built earlier is refused at load.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- **Breaking:** `initComponentLog()` returns whether the log opened, and
+  `ParamBank::apply()` needs a `load()` accepted since the last publish. Check
+  the returned value, and load before each apply.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - **Breaking:** Tools are organized by role (build, ops, analysis) and install
   to `bin/tools/<role>/`; the Python package `apex_tools` is the `apex_ops` and
   `apex_analysis` wheels, and `make tools-build`, `tools-ops` and
@@ -540,6 +555,42 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- A sequenced task waiting for an earlier phase spins for at most 20 us and then
+  sleeps with one futex call, where it spun for a millisecond or more and gave
+  its CPU away with `sched_yield` before it slept.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- A sequence group orders its tasks among those dispatched on the same tick, so
+  tasks at different rates are ordered where they meet; a task its pool refuses
+  takes no part, a group still running from an earlier tick is skipped until it
+  has finished, and the ops and HIL demos' components sequence their own tasks.
+  The group's counter is set to 1 at each dispatch and no longer returns to 1
+  after the last completion.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `RELOAD_LIBRARY` publishes between cycles once every task has settled, rebinds
+  the component's tasks and data or refuses whole, gives the replacement its log
+  and the internal bus, keeps the replaced instance bound, with actions and
+  queued commands held, until the replacement has been told the bus is ready,
+  and on a repeated reload runs the library just uploaded; a hardware model's
+  reload is refused with `NOT_SWAPPABLE`.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `RELOAD_TPRM` loads between cycles once every task has settled, or answers
+  `NOT_QUIESCENT`; spec-generated components keep their running parameters when
+  a reload is refused.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- Shutdown waits for a task that is still running before the scheduler stops, so
+  a task that never returns keeps it waiting; a `RELOAD_EXECUTIVE` during a
+  pause reaches a parked task thread.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- Component bases: loader error text is not read after it is freed, logs open
+  outside a pre-made log tree, the registry refuses a 257th instance, `reset()`
+  empties task tables, and a second `provisionTransport()` keeps the open link.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `apex_ops` keeps a response frame that arrives in the same read as another,
+  and a PING reply's echo is assembled with an overlap-safe copy.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `make release APP=ApexHilDemo` builds its STM32 firmware for the board its
+  manifest names, in that board's own build directory.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - The gitleaks binary in the lint and dev images is owned by root.
   ([#202](https://github.com/apexedgesystems/apex_csf/pull/202))
 - Firmware releases fail when the build produces no firmware image.

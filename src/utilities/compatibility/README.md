@@ -25,9 +25,9 @@ Header-only compatibility shims providing portability across C++ standards, Open
 
 | Header                   | Purpose               | Key Features                                                                                             |
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
-| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                                         |
+| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_NOINLINE`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                      |
 | `compat_byteswap.hpp`    | Byte order conversion | `byteswap()`, `byteswap_ieee()` - C++23 shim                                                             |
-| `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim                                                               |
+| `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim; `sleepEq()`, `wakeAllSleepers()` - one futex call each       |
 | `compat_endian.hpp`      | Endian detection      | `endian` enum, `NATIVE_ENDIAN` - C++20 shim                                                              |
 | `compat_array.hpp`       | Fixed-size array      | `apex::compat::array<T, N>` - std::array on hosted, constexpr shim on freestanding                       |
 | `compat_lang.hpp`        | C++17 language macros | `APEX_IF_CONSTEXPR`, `APEX_INLINE_VAR` - degrade below C++17                                             |
@@ -144,6 +144,10 @@ int processPacket() COMPAT_HOT;
 if (COMPAT_LIKELY(packetValid)) {
   // fast path
 }
+
+// Kept out of line: the caller's fast path does not carry this
+// function's frame.
+COMPAT_NOINLINE int reassemble(Packet& p);
 ```
 
 ### Endian Detection
@@ -226,9 +230,34 @@ apex::compat::atom::notifyOne(status);
 
 | C++ Version      | Implementation      | Latency | RT-Safe?            |
 | ---------------- | ------------------- | ------- | ------------------- |
-| C++20            | `std::atomic::wait` | 10-50ns | Yes                 |
+| C++20            | `std::atomic::wait` | 10-50ns | Caution (see below) |
 | C++17 + futex    | Linux futex syscall | ~100ns  | Caution             |
 | C++17 + spinlock | Exponential backoff | 0ns     | Yes (CPU-intensive) |
+
+A `waitEq()` that has to block is the standard library's wait under
+C++20: libstdc++ spins, then gives the CPU away with `sched_yield`
+several times, then sleeps. Beside a CPU-bound process each yield can
+cost the caller that process's time slice. A thread that has done its
+own bounded spin and must keep its CPU until it sleeps uses the direct
+pair instead:
+
+```cpp
+// Waiter, after its own spin: one futex wait, nothing ahead of it.
+while (phase.load(std::memory_order_seq_cst) == seen) {
+  apex::compat::atom::sleepEq(phase, seen);
+}
+
+// Waker: change the value, then wake.
+phase.store(next, std::memory_order_seq_cst);
+apex::compat::atom::wakeAllSleepers(phase);
+```
+
+`sleepEq()` pairs only with `wakeAllSleepers()`: `notifyAll()` keeps the
+library's own record of waiters and may skip the wake for a thread
+asleep in `sleepEq()`. `wakeAllSleepers()` is a system call whether or
+not a thread sleeps; a hot path keeps its own count of sleepers and
+calls it only when there is one. Without the futex (non-Linux, or
+`COMPAT_DISABLE_FUTEX`) the pair forwards to `waitEq()`/`notifyAll()`.
 
 ### OpenSSL Helpers
 

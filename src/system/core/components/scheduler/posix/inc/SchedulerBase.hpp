@@ -32,8 +32,10 @@
 #include <cstdint>
 
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -238,10 +240,65 @@ public:
   /**
    * @brief Names of tasks currently marked in-flight, for loss events.
    * @param cap Maximum names listed.
-   * @return "Component:taskUid" list, comma-separated ("none" if empty).
+   * @return "Component:taskUid" list, comma-separated ("none" if empty),
+   *         or TABLE_CHANGING_TEXT when the table is being changed.
+   *
+   * Safe from any thread while the scheduler runs: it reads the table
+   * under a TableRead, so a table change (a reload, a component swap, an
+   * added task) on the thread that owns the table waits for it, and a
+   * call that arrives during a change returns at once without touching
+   * the table.
+   *
    * @note Diagnostic path only (allocates); never on the tick path.
    */
   [[nodiscard]] std::string inFlightSummary(std::size_t cap) const noexcept;
+
+  /// What inFlightSummary() returns when it finds the table being changed.
+  static constexpr const char* TABLE_CHANGING_TEXT = "unavailable (task table changing)";
+
+  /**
+   * @class TableRead
+   * @brief A read of the task table from a thread that does not own it.
+   *
+   * The thread that dispatches is the one that changes the table (adds a
+   * task, loads a table, rebinds a component's tasks), and it needs no
+   * guard for its own reads. Any other thread reads the entries only
+   * while it holds a TableRead that tests true. Taking one never blocks:
+   * when a change is in progress it tests false and the reader goes
+   * without. A change waits until the reads that began before it have
+   * ended, so a reader that holds one sees entries that stay where they
+   * are and as they are.
+   *
+   * @note RT-safe: two atomic operations to take, one to release.
+   */
+  class TableRead {
+  public:
+    explicit TableRead(const SchedulerBase& sched) noexcept : sched_(sched) {
+      // Announce, then look: a change announces itself and then looks
+      // for readers, so one of the two always sees the other.
+      sched_.tableReaders_.fetch_add(1U, std::memory_order_seq_cst);
+      held_ = !sched_.tableChanging_.load(std::memory_order_seq_cst);
+      if (!held_) {
+        sched_.tableReaders_.fetch_sub(1U, std::memory_order_release);
+      }
+    }
+    ~TableRead() {
+      if (held_) {
+        sched_.tableReaders_.fetch_sub(1U, std::memory_order_release);
+      }
+    }
+    TableRead(const TableRead&) = delete;
+    TableRead& operator=(const TableRead&) = delete;
+    TableRead(TableRead&&) = delete;
+    TableRead& operator=(TableRead&&) = delete;
+
+    /// True when the entries may be read until this object is destroyed.
+    [[nodiscard]] explicit operator bool() const noexcept { return held_; }
+
+  private:
+    const SchedulerBase& sched_;
+    bool held_{false};
+  };
 
   /**
    * @brief Worker count per constructed pool (index = poolId).
@@ -391,17 +448,41 @@ public:
   [[nodiscard]] const TaskEntry* getEntry(const SchedulableTask& task) const noexcept;
 
   /**
-   * @brief Replace task pointers for all entries belonging to a component.
-   *
-   * Used during component hot-swap: after loading a new .so, re-resolves
-   * task pointers by calling newComponent->taskByUid(taskUid) for each
-   * entry matching the given fullUid.
+   * @brief How many entries of a component replaceComponentTasks() would
+   *        bind to a replacement, without binding any.
    *
    * @param fullUid Component fullUid to match.
-   * @param newComponent New component instance to resolve tasks from.
-   * @return Number of tasks successfully replaced.
+   * @param newComponent Instance the entries would be bound to.
+   * @return The component's entry count when every one resolves; 0 when
+   *         one has no counterpart in the replacement.
    *
-   * @note NOT RT-safe: Control-plane only (called while component is locked).
+   * @note NOT RT-safe: Control-plane only; allocates. Call on the
+   *       dispatching thread; it reads the entries and changes nothing.
+   */
+  [[nodiscard]] std::uint8_t
+  replaceableComponentTasks(std::uint32_t fullUid,
+                            system_component::SystemComponentBase& newComponent) noexcept;
+
+  /**
+   * @brief Bind every entry of a component to a replacement instance.
+   *
+   * Used during component hot-swap. For each entry matching the fullUid
+   * the replacement must provide the task with the entry's taskUid, and,
+   * for a sequenced entry, a sequence group that holds that task at the
+   * entry's phase and maximum phase. Entries that shared a sequence
+   * counter must resolve to one counter again, and entries of different
+   * counters to different ones: a sequence is neither split nor merged.
+   * The entries change only if every one resolves: the task pointer, the sequence counter and the
+   * component name are then all the replacement's, so no entry is left
+   * pointing into the instance it replaced.
+   *
+   * @param fullUid Component fullUid to match.
+   * @param newComponent Instance to bind the entries to.
+   * @return Number of entries bound; 0, with nothing changed, when an
+   *         entry has no counterpart in the replacement.
+   *
+   * @note NOT RT-safe: Control-plane only; allocates. Call on the
+   *       dispatching thread with every dispatched task settled.
    */
   std::uint8_t replaceComponentTasks(std::uint32_t fullUid,
                                      SystemComponentBase& newComponent) noexcept;
@@ -545,8 +626,94 @@ protected:
    */
   std::vector<std::uint8_t> slotHasGated_{};
 
+  /**
+   * @brief Per slot: whether any sequenced entry is placed on it.
+   *
+   * A sequenced task waits for the tasks of its group that are dispatched
+   * on the same tick at an earlier phase, so a slot that holds one is
+   * dispatched by the loop that counts them. A slot with none keeps the
+   * plain loop. Index-aligned with schedule_.
+   */
+  std::vector<std::uint8_t> slotHasSequenced_{};
+
+  /**
+   * @brief Entries of out-of-order groups met on the tick being
+   *        dispatched, kept until the slot has been walked.
+   *
+   * Tick thread only. Its capacity follows the largest slot, set where
+   * entries are placed, so a dispatch allocates nothing.
+   */
+  std::vector<TaskEntry*> heldBack_{};
+
+  /**
+   * @brief One sequence group: its entries, how they sit on the slots,
+   *        and what the dispatch of the current tick has counted of it.
+   *
+   * ENTRIES and OUT_OF_ORDER are set with the schedule. The fields after
+   * them belong to the tick thread and to the tick whose number STAMP
+   * holds; a group met for the first time on a tick has them set afresh.
+   */
+  struct SeqGroupState {
+    std::vector<std::size_t> entries; ///< The group's entries, by index into entries_.
+    bool outOfOrder{false};           ///< Some slot holds a later phase ahead of an earlier one.
+    bool busy{false};                 ///< A task of an earlier tick was still running.
+    std::uint64_t stamp{0};           ///< Sequenced dispatch the fields below are of.
+    std::uint32_t together{0};        ///< Entries of the group accepted so far.
+    std::uint32_t aheadOfPhase{0};    ///< Accepted entries below the phase being handed over.
+    int phase{0};                     ///< The phase being handed over.
+  };
+
+  /// The sequence groups, by TaskEntry::seqGroup.
+  std::vector<SeqGroupState> seqGroups_{};
+
+  /// Number of the sequenced dispatch under way; tick thread only.
+  std::uint64_t seqStamp_{0};
+
+  /**
+   * @brief Recompute slotHasSequenced_, each entry's group index and
+   *        seqGroups_, with each group's order on the slots, from the
+   *        entries' sequencing.
+   */
+  void markSequencedSlots() noexcept;
+
+  /**
+   * @class TableChange
+   * @brief A change to the task table, on the thread that owns it.
+   *
+   * Held by everything that moves, grows, clears or rewrites the entries.
+   * It turns new TableRead requests away and waits for the reads already
+   * begun, which are bounded walks of the table. Nests on its thread, so
+   * a table load that adds tasks holds one change throughout.
+   *
+   * @note NOT RT-safe: waits for readers.
+   */
+  class TableChange {
+  public:
+    explicit TableChange(SchedulerBase& sched) noexcept;
+    ~TableChange();
+    TableChange(const TableChange&) = delete;
+    TableChange& operator=(const TableChange&) = delete;
+    TableChange(TableChange&&) = delete;
+    TableChange& operator=(TableChange&&) = delete;
+
+  private:
+    SchedulerBase& sched_;
+  };
+
+  mutable std::atomic<std::uint32_t> tableReaders_{0}; ///< TableRead objects that test true.
+  std::atomic<bool> tableChanging_{false};             ///< A TableChange is held.
+  std::uint32_t tableChangeDepth_{0};                  ///< Nested changes; owning thread only.
+
   /** @brief All registered task entries (scheduler owns these). */
   std::vector<TaskEntry> entries_{};
+
+  /// Component names the entries point to. An entry's name outlives the
+  /// component that supplied it (a violation report may still be naming
+  /// it), so the scheduler keeps its own copy of each distinct name.
+  std::deque<std::string> componentNames_{};
+
+  /// The scheduler's own copy of NAME (nullptr for nullptr).
+  [[nodiscard]] const char* internComponentName(const char* name) noexcept;
 
   /** @brief Table of tick index -> vector of entry indices scheduled at that tick. */
   std::vector<std::vector<std::size_t>> schedule_{};

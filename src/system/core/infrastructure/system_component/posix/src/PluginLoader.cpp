@@ -4,22 +4,61 @@
  */
 
 #include "src/system/core/infrastructure/system_component/posix/inc/PluginLoader.hpp"
+#include "src/utilities/helpers/inc/Strings.hpp"
 
 #include <dlfcn.h>
 
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <utility>
+
 namespace system_core {
 namespace system_component {
+
+/* ----------------------------- File Helpers ----------------------------- */
+
+namespace {
+
+/// Loads begun in this process; each load takes the next number.
+std::atomic<std::uint64_t> loadCount{0};
+
+/**
+ * @brief Spell SO_PATH for the dynamic linker in a way no other load of
+ *        this process has: the directory, a run of separators that writes
+ *        NUMBER in binary, and the file name.
+ *
+ * The linker knows a loaded library by the text it was opened under and
+ * answers a second request for the same text with the library it already
+ * has, whatever the file holds by then. "/" and "/./" between a directory
+ * and a file name both leave the path naming the same file, so one stands
+ * for a zero bit and the other for a one bit, lowest bit first, and a
+ * closing "/" follows. Load 0 is the plain path; the text grows by at
+ * most three characters for each doubling of NUMBER.
+ */
+std::string spellingForLoad(const std::filesystem::path& soPath, std::uint64_t number) {
+  std::string text = soPath.has_parent_path() ? soPath.parent_path().string() : std::string(".");
+  for (; number != 0U; number >>= 1U) {
+    text += ((number & 1U) != 0U) ? "/./" : "/";
+  }
+  text += '/';
+  text += soPath.filename().string();
+  return text;
+}
+
+} // namespace
 
 /* ----------------------------- PluginLoader Methods ----------------------------- */
 
 PluginLoader::PluginLoader(PluginLoader&& other) noexcept
     : handle_(other.handle_), createFn_(other.createFn_), destroyFn_(other.destroyFn_),
-      component_(other.component_), path_(std::move(other.path_)), lastError_(other.lastError_) {
+      component_(other.component_), path_(std::move(other.path_)), errorText_(other.errorText_),
+      hasError_(other.hasError_) {
   other.handle_ = nullptr;
   other.createFn_ = nullptr;
   other.destroyFn_ = nullptr;
   other.component_ = nullptr;
-  other.lastError_ = nullptr;
+  other.hasError_ = false;
 }
 
 PluginLoader& PluginLoader::operator=(PluginLoader&& other) noexcept {
@@ -30,24 +69,34 @@ PluginLoader& PluginLoader::operator=(PluginLoader&& other) noexcept {
     destroyFn_ = other.destroyFn_;
     component_ = other.component_;
     path_ = std::move(other.path_);
-    lastError_ = other.lastError_;
+    errorText_ = other.errorText_;
+    hasError_ = other.hasError_;
     other.handle_ = nullptr;
     other.createFn_ = nullptr;
     other.destroyFn_ = nullptr;
     other.component_ = nullptr;
-    other.lastError_ = nullptr;
+    other.hasError_ = false;
   }
   return *this;
+}
+
+void PluginLoader::setError(const char* text) noexcept {
+  apex::helpers::strings::copyToFixedArray(errorText_, text != nullptr ? text : "unknown");
+  hasError_ = true;
 }
 
 std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // Unload any existing plugin first.
   unload();
 
-  // dlopen with RTLD_NOW to resolve all symbols immediately.
-  handle_ = ::dlopen(soPath.c_str(), RTLD_NOW);
+  // Open the file under a spelling of its own, so that the library mapped
+  // is the file now at the path and not one opened from that path before.
+  // RTLD_NOW resolves all symbols immediately.
+  const std::string SPELLING =
+      spellingForLoad(soPath, loadCount.fetch_add(1, std::memory_order_relaxed));
+  handle_ = ::dlopen(SPELLING.c_str(), RTLD_NOW);
   if (handle_ == nullptr) {
-    lastError_ = ::dlerror();
+    setError(::dlerror());
     return 17; // DLOPEN_FAILED
   }
 
@@ -57,7 +106,7 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // refused while it is still just a handle.
   void* abiSym = ::dlsym(handle_, APEX_PLUGIN_ABI_SYMBOL);
   if (abiSym == nullptr) {
-    lastError_ = "plugin predates ABI versioning (rebuild against current tree)";
+    setError("plugin predates ABI versioning (rebuild against current tree)");
     ::dlclose(handle_);
     handle_ = nullptr;
     return 20; // ABI_MISMATCH
@@ -65,7 +114,7 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
   const std::uint32_t PLUGIN_ABI = reinterpret_cast<ApexPluginAbiFn>(abiSym)();
   if (PLUGIN_ABI != APEX_PLUGIN_ABI_VERSION) {
-    lastError_ = "plugin ABI version mismatch (rebuild against current tree)";
+    setError("plugin ABI version mismatch (rebuild against current tree)");
     ::dlclose(handle_);
     handle_ = nullptr;
     return 20; // ABI_MISMATCH
@@ -74,7 +123,8 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // Resolve create factory.
   void* createSym = ::dlsym(handle_, APEX_PLUGIN_CREATE_SYMBOL);
   if (createSym == nullptr) {
-    lastError_ = ::dlerror();
+    // The linker's text lives until the next dl* call; dlclose() is one.
+    setError(::dlerror());
     ::dlclose(handle_);
     handle_ = nullptr;
     return 18; // FACTORY_NOT_FOUND
@@ -83,7 +133,7 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // Resolve destroy factory.
   void* destroySym = ::dlsym(handle_, APEX_PLUGIN_DESTROY_SYMBOL);
   if (destroySym == nullptr) {
-    lastError_ = ::dlerror();
+    setError(::dlerror());
     ::dlclose(handle_);
     handle_ = nullptr;
     return 18; // FACTORY_NOT_FOUND
@@ -98,7 +148,7 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   // Create the component instance.
   component_ = createFn_();
   if (component_ == nullptr) {
-    lastError_ = "apex_create_component() returned nullptr";
+    setError("apex_create_component() returned nullptr");
     ::dlclose(handle_);
     handle_ = nullptr;
     createFn_ = nullptr;
@@ -107,7 +157,7 @@ std::uint8_t PluginLoader::load(const std::filesystem::path& soPath) noexcept {
   }
 
   path_ = soPath;
-  lastError_ = nullptr;
+  hasError_ = false;
   return 0;
 }
 
