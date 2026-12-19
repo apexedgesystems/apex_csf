@@ -2,8 +2,8 @@
  * @file SystemMonitor.cpp
  * @brief Implementation of the SystemMonitor support component.
  *
- * Init phase uses non-RT seeker calls to capture system snapshot.
- * Runtime telemetry task uses only RT-safe seeker calls.
+ * The init phase captures the system snapshot. The runtime telemetry task
+ * samples procfs and sysfs on every pass. Neither is RT-safe (see the header).
  */
 
 #include "src/system/core/support/system_monitor/inc/SystemMonitor.hpp"
@@ -16,7 +16,7 @@
 #include "src/system/core/infrastructure/system_component/posix/inc/IInternalBus.hpp"
 #include "src/system/core/infrastructure/system_component/posix/inc/TprmPayload.hpp"
 
-// Seeker RT-safe APIs (used in telemetry task)
+// Seeker APIs used in the telemetry task
 #include "src/cpu/inc/CpuUtilization.hpp" // getCpuUtilizationSnapshot, computeUtilizationDelta
 #include "src/memory/inc/MemoryStats.hpp" // getMemoryStats
 

@@ -10,7 +10,7 @@
  *    Captures static system properties: kernel version, RT config, CPU
  *    topology, memory limits, GPU info. Logged at startup.
  *
- * 2. Runtime Telemetry (RT-safe, scheduled task at configurable rate):
+ * 2. Runtime Telemetry (NOT RT-safe, scheduled task at configurable rate):
  *    Periodically samples: per-core CPU utilization, CPU temperature,
  *    RAM/swap usage, FD count, RT throttle count, and optionally GPU
  *    telemetry. Compares against configurable warn/crit thresholds.
@@ -23,7 +23,7 @@
  * componentId = 200  (support component range)
  * fullUid = 0xC800   (single instance, instanceIndex=0)
  *
- * @note NOT RT-safe in doInit(). telemetry() task is RT-safe.
+ * @note NOT RT-safe: doInit(), and the telemetry() task (see its note).
  */
 
 #include "src/system/core/support/system_monitor/inc/SystemMonitorConfig.hpp"
@@ -146,8 +146,12 @@ public:
    * Logs warnings on threshold breaches. Increments warn/crit counters.
    *
    * @return 0 on success.
-   * @note RT-safe: All seeker calls used here are RT-safe (bounded file
-   *       reads, no allocation, no directory iteration).
+   * @note NOT RT-safe: every pass opens, reads and closes procfs and sysfs
+   *       files and reads the process's descriptor directory for the FD
+   *       count, and the C library allocates for the streams it opens.
+   *       Measured on a Raspberry Pi 4 with the CPU and memory domains
+   *       enabled: 34 system calls and about 1 ms a pass, which is a whole
+   *       frame at 1 kHz.
    */
   std::uint8_t telemetry() noexcept;
 

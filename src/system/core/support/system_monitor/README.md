@@ -50,7 +50,7 @@ executive.registerSupport(&monitor);
    properties -- kernel version, RT config, CPU topology, memory limits,
    GPU info. Logged at startup.
 
-2. **Runtime Telemetry** (RT-safe, periodic task): Samples per-core CPU
+2. **Runtime Telemetry** (NOT RT-safe, periodic task): Samples per-core CPU
    utilization, CPU temperature, RAM/swap usage, FD count, RT throttle
    events, and optionally GPU telemetry. Compares against configurable
    warn/crit thresholds.
@@ -154,8 +154,11 @@ fmt::print("RAM: {:.1f} GB\n",
 
 ### SystemMonitor
 
-**RT-safe:** `telemetry()` and all accessors are RT-safe. `init()`, `setConfig()`,
-`loadTprm()` are NOT RT-safe.
+**RT-safe:** the accessors. `init()`, `setConfig()`, `loadTprm()` and `telemetry()`
+are NOT RT-safe. A `telemetry()` pass opens, reads and closes procfs and sysfs
+files and reads the process's descriptor directory, and the C library allocates
+for the streams it opens: 34 system calls and about 1 ms a pass on a Raspberry
+Pi 4 with the CPU and memory domains enabled, a whole frame at 1 kHz.
 
 | Method                 | RT-Safe | Description                                  |
 | ---------------------- | ------- | -------------------------------------------- |
@@ -163,7 +166,7 @@ fmt::print("RAM: {:.1f} GB\n",
 | `config()`             | Yes     | Get current configuration                    |
 | `loadTprm(dir)`        | No      | Load configuration from TPRM binary          |
 | `init()`               | No      | Capture system snapshot, allocate state      |
-| `telemetry()`          | Yes     | Sample all enabled domains, check thresholds |
+| `telemetry()`          | No      | Sample all enabled domains, check thresholds |
 | `snapshot()`           | Yes     | Get init-time system snapshot                |
 | `warnCount()`          | Yes     | Total warning threshold breaches             |
 | `critCount()`          | Yes     | Total critical threshold breaches            |

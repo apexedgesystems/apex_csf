@@ -181,6 +181,9 @@ any such change is called out explicitly in its entry.
   the README: `Semaphore::release()`, `SpinLock::lock()` and `tryLock()` are
   RT-DEPENDS; `Latch::countDown()` and `Barrier::arriveAndDrop()` NOT RT-safe.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `SystemMonitor::telemetry()` is labelled NOT RT-safe in its header and
+  README: a pass makes 34 system calls and takes about 1 ms on a Raspberry Pi 4.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The performance sections of the concurrency and interface READMEs are
   measured again on the current build (Jetson AGX Thor, aarch64); the
   interface tables had stood since release 0.0.1.
