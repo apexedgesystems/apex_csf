@@ -48,10 +48,8 @@ endforeach ()
 foreach (_name NamedFirst NamedSecond)
   apex_add_test_plugin(
     TARGET SystemComponentTestPlugin_${_name} SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/PluginNamed.cpp"
-  )
-  target_compile_definitions(
-    SystemComponentTestPlugin_${_name} PRIVATE APEX_TEST_PLUGIN_COMPONENT_NAME="${_name}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/PluginNamed.cpp" DEFS
+    APEX_TEST_PLUGIN_COMPONENT_NAME="${_name}"
   )
 endforeach ()
 

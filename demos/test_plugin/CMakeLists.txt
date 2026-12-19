@@ -33,15 +33,16 @@ foreach (_hook "1ms:3:1000" "10ms:4:10000" "300ms:5:300000")
   list(GET _fields 1 _version)
   list(GET _fields 2 _microseconds)
   apex_add_test_plugin(
-    TARGET TestPlugin_hook${_name} SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/TestPlugin_hook.cpp" LINK
+    TARGET
+    TestPlugin_hook${_name}
+    SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/TestPlugin_hook.cpp"
+    LINK
     system_core_system_component
+    DEFS
+    APEX_TEST_PLUGIN_VERSION=${_version}
+    APEX_TEST_PLUGIN_HOOK_US=${_microseconds}
   )
-  if (TARGET TestPlugin_hook${_name})
-    target_compile_definitions(
-      TestPlugin_hook${_name} PRIVATE APEX_TEST_PLUGIN_VERSION=${_version}
-                                      APEX_TEST_PLUGIN_HOOK_US=${_microseconds}
-    )
-  endif ()
 endforeach ()
 
 # Unit tests of the plugin's header.

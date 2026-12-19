@@ -86,7 +86,8 @@ function (_apex_test_executable)
 endfunction ()
 
 # ------------------------------------------------------------------------------
-# apex_add_test_plugin(TARGET <t> SOURCES <src...> [LINK <libs...>])
+# apex_add_test_plugin(TARGET <t> SOURCES <src...> [LINK <libs...>]
+#                      [DEFS <defs...>])
 #
 # A library a unit test loads at run time (dlopen): built as a MODULE named
 # <t>.so into test_plugins/ under the build directory. It is private to the
@@ -98,6 +99,7 @@ endfunction ()
 #   TARGET   <n>         required
 #   SOURCES  <src...>    required
 #   LINK     <libs...>   optional (linked PRIVATE)
+#   DEFS     <defs...>   optional (private compile definitions of the plugin)
 # ------------------------------------------------------------------------------
 function (_apex_test_plugin_dir _out)
   set(${_out}
@@ -112,7 +114,7 @@ function (apex_add_test_plugin)
     return()
   endif ()
 
-  cmake_parse_arguments(TP "" "TARGET" "SOURCES;LINK" ${ARGN})
+  cmake_parse_arguments(TP "" "TARGET" "SOURCES;LINK;DEFS" ${ARGN})
   apex_require(TP_TARGET TP_SOURCES)
 
   _apex_test_plugin_dir(_plugin_dir)
@@ -120,6 +122,9 @@ function (apex_add_test_plugin)
   target_include_directories(${TP_TARGET} PRIVATE "${CMAKE_SOURCE_DIR}")
   if (TP_LINK)
     target_link_libraries(${TP_TARGET} PRIVATE ${TP_LINK})
+  endif ()
+  if (NOT "${TP_DEFS}" STREQUAL "")
+    target_compile_definitions(${TP_TARGET} PRIVATE ${TP_DEFS})
   endif ()
   set_target_properties(
     ${TP_TARGET}
