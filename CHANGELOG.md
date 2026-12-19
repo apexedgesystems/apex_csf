@@ -13,9 +13,9 @@ entry that begins with **Breaking:**.
 
 ### Added
 
-- `sleepEq()` and `wakeAllSleepers()` in `compat_concurrency.hpp` sleep and wake
-  on one futex call each, and `COMPAT_NOINLINE` in `compat_attributes.hpp` keeps
-  a function out of line.
+- `sleepEq()` and `wakeAllSleepers()` in `compat_concurrency.hpp` sleep on an
+  atomic and wake its sleepers directly, and `COMPAT_NOINLINE` in
+  `compat_attributes.hpp` keeps a function out of line.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - Project documents: this changelog, `SECURITY.md` with private vulnerability
   reporting, `CONTRIBUTING.md` with the project's conventions and the standards
@@ -308,6 +308,16 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** A `SequenceGroup` counter under the multi-threaded scheduler no
+  longer returns to 1 when a tick's tasks have finished: it is set to 1 at each
+  dispatch and then counts completions. Ask `waitForInFlightTasks()` or
+  `settled()` whether the tasks have finished instead of waiting for the counter
+  to read 1.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- **Breaking:** `PluginLoader::load()` takes a file name with no directory from
+  the working directory, where the dynamic linker searched its library path.
+  Pass the plugin's path where a search was intended.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - **Breaking:** The layouts of system_component, the registry and the scheduler
   changed, the plugin ABI version is 2, `ApexRegistry::rebindComponent()`
   replaces `RegistryBase::updateComponent()` and the scheduler's preflight
@@ -555,16 +565,14 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
-- A sequenced task waiting for an earlier phase spins for at most 20 us and then
-  sleeps with one futex call, where it spun for a millisecond or more and gave
-  its CPU away with `sched_yield` before it slept.
+- `waitForPhase()` sleeps after a short spin instead of holding its CPU and then
+  yielding it repeatedly, so a sequenced task no longer keeps a CPU from the
+  task it waits for.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - A sequence group orders its tasks among those dispatched on the same tick, so
   tasks at different rates are ordered where they meet; a task its pool refuses
   takes no part, a group still running from an earlier tick is skipped until it
   has finished, and the ops and HIL demos' components sequence their own tasks.
-  The group's counter is set to 1 at each dispatch and no longer returns to 1
-  after the last completion.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - `RELOAD_LIBRARY` publishes between cycles once every task has settled, rebinds
   the component's tasks and data or refuses whole, gives the replacement its log
@@ -581,9 +589,11 @@ entry that begins with **Breaking:**.
   a task that never returns keeps it waiting; a `RELOAD_EXECUTIVE` during a
   pause reaches a parked task thread.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
-- Component bases: loader error text is not read after it is freed, logs open
-  outside a pre-made log tree, the registry refuses a 257th instance, `reset()`
-  empties task tables, and a second `provisionTransport()` keeps the open link.
+- Component bases: the loader opens the file now at its path while a library
+  opened from that path earlier is still loaded, its error text is not read
+  after it is freed, logs open outside a pre-made log tree, the registry
+  refuses a 257th instance, `reset()` empties task tables, and a second
+  `provisionTransport()` keeps the open link.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - `apex_ops` keeps a response frame that arrives in the same read as another,
   and a PING reply's echo is assembled with an overlap-safe copy.
