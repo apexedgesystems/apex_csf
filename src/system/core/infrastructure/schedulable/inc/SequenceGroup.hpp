@@ -26,8 +26,12 @@
  * RT-Safety:
  *   - Construction and addTask() are config-time (addTask inserts into
  *     the registry map); keep both out of RT paths.
- *   - Wait/advance in worker threads (hybrid spin/park) are the RT
- *     surface.
+ *   - waitForPhase() is NOT RT-safe once it has to wait: it blocks
+ *     with no deadline until the phase arrives or the abort flag is
+ *     raised.
+ *   - advancePhase() is RT-DEPENDS: its compare-and-swap loop has no
+ *     per-caller retry bound, and it makes a wake call while a
+ *     sequenced waiter of the process sleeps.
  *
  * Lifetime: the group owns the phase counter. Scheduler entries hold a
  * pointer to it, so the group must outlive every task registered with
@@ -195,14 +199,17 @@ inline apex::concurrency::cache::AlignCl<std::atomic<int>> parkedWaiters{};
 [[nodiscard]] COMPAT_NOINLINE inline bool
 waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
                  const std::atomic<bool>* abort) noexcept {
-  // Hybrid wait: spin first, then park. The spin is bounded in time, not
-  // in rounds. A round count lasts as long as the CPU makes it: a relax
-  // is about a nanosecond on one core and tens of nanoseconds on another.
-  // And a waiter that spins on keeps a CPU from the very task it waits
-  // for whenever the host has put both threads on one. The rounds double
-  // to SPIN_ROUND_RELAXES, short enough that the bound is overshot by
-  // little, and the clock is first read after the doubling, so a phase
-  // that arrives within the first rounds costs no clock read.
+  // Hybrid wait: spin first, then park. The spin has a budget in time,
+  // not in rounds. A round count lasts as long as the CPU makes it: a
+  // relax is about a nanosecond on one core and tens of nanoseconds on
+  // another. And a waiter that spins on keeps a CPU from the very task
+  // it waits for whenever the host has put both threads on one. The
+  // rounds double to SPIN_ROUND_RELAXES, short enough that the budget is
+  // overshot by little, and the clock is first read after the doubling,
+  // so a phase that arrives within the first rounds costs no clock read.
+  // SPIN_NS runs from that first read and is looked at once a round. A
+  // thread preempted inside a round spins on when it returns, so the
+  // budget is no deadline for leaving the spin.
   constexpr unsigned SPIN_ROUND_RELAXES = 64U;
   constexpr std::uint64_t SPIN_NS = 20'000U;
   unsigned relaxes = 1U;
@@ -230,11 +237,18 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
     }
   }
 
-  // Park until ready (or aborted): straight to sleep on the counter. The
-  // spin above was this waiter's whole allowance on a CPU. A library
-  // wait would spin again and then yield the CPU several times before it
-  // slept, and a yield beside a CPU-bound process gives that process the
-  // CPU for its slice while this task holds the frame open.
+  // Park until ready (or aborted). The spin above was this waiter's
+  // whole allowance on a CPU. With the futex (Linux, unless
+  // COMPAT_DISABLE_FUTEX is defined) sleepEq() goes straight to sleep on
+  // the counter. A library wait would spin again and then yield the CPU
+  // several times before it slept, and a yield beside a CPU-bound process
+  // gives that process the CPU for its slice while this task holds the
+  // frame open. Without the futex sleepEq() is that library wait where
+  // the target has one, and a spin with yields where it has not.
+  //
+  // No sleep has a timeout. A wake for an earlier phase, a signal or a
+  // spurious return comes back round the loop and sleeps again, for as
+  // long as the phase has not arrived and abort is not raised.
   //
   // The count is raised before the counter is read and advancePhase()
   // reads it after it has changed the counter, both sequentially
@@ -272,9 +286,15 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
  * @return true when the phase arrived; false when aborted.
  *
  * A phase that has already arrived costs a load and a compare, inline
- * in the caller. Otherwise the wait is hybrid: a spin bounded in time,
- * then one sleep on the counter that advancePhase() or wakeWaiters()
- * ends. The waiter does not yield the CPU on the way to that sleep.
+ * in the caller. Otherwise the wait is hybrid: a spin on a time budget,
+ * then a sleep on the counter that advancePhase() or wakeWaiters() ends,
+ * and another after each wake that finds the phase not yet arrived. On
+ * Linux with the futex the waiter does not yield the CPU on the way to
+ * a sleep.
+ *
+ * @note NOT RT-safe once it has to wait: there is no deadline. It
+ *       blocks for as long as the earlier phases have not completed and
+ *       abort is not raised.
  */
 [[nodiscard]] inline bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
                                        const std::atomic<bool>* abort = nullptr) noexcept {
@@ -292,9 +312,9 @@ waitForPhaseSlow(std::atomic<int>& counter, int expectedPhase,
  * Increments counter and wakes the waiters asleep on it. Wraps to 1
  * after maxPhase. Uses CAS loop to ensure atomic increment-with-wrap.
  *
- * @note RT-safe when no sequenced waiter of the process sleeps: the CAS
- *       and one load. One futex wake call more while any does. The CAS
- *       loop has no per-caller retry bound.
+ * @note RT-DEPENDS: the CAS loop has no per-caller retry bound; one
+ *       load follows it. While a sequenced waiter of the process sleeps
+ *       it also makes one wake call (a futex system call on Linux).
  */
 inline void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept {
   // Atomic increment with wrap using CAS loop
@@ -318,7 +338,8 @@ inline void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept {
  * shutdown stores SEQ_SHUTDOWN and calls this, and each waiter leaves
  * by its abort flag.
  *
- * @note NOT RT-safe: one futex wake call, unconditionally.
+ * @note NOT RT-safe: one wake call (a futex system call on Linux),
+ *       unconditionally.
  */
 inline void wakeWaiters(std::atomic<int>& counter) noexcept {
   apex::compat::atom::wakeAllSleepers(counter);

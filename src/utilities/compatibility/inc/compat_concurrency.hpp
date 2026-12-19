@@ -7,32 +7,35 @@
  * Provides:
  *  - apex::compat::atom::waitEq()        : atomic wait shim (C++20 forwarder or fallback)
  *  - apex::compat::atom::notifyOne/all() : atomic notify shims (C++20 forwarders or fallbacks)
- *  - apex::compat::atom::sleepEq()       : one kernel wait on an int, nothing ahead of it
+ *  - apex::compat::atom::sleepEq()       : sleep on an int; with the futex one kernel wait,
+ *                                          nothing ahead of it
  *  - apex::compat::atom::wakeAllSleepers(): the wake that pairs with sleepEq()
  *  - apex::compat::SrcLoc                : source-location shim (C++20 forwarder or FILE/LINE)
  *
  * RT-Safety Notes:
- *  - C++20 std::atomic::wait: no system call when the value has already changed. A wait that
- *    has to block is the library's: libstdc++ spins, then gives the CPU away with sched_yield
- *    several times, then sleeps. A thread that must keep its CPU until it sleeps uses sleepEq()
- *  - C++17 Linux with futex: Fast-path checks avoid unnecessary syscalls (~100ns when needed)
- *  - C++17 fallback (no futex): Pure spinlock with exponential backoff (RT-safe but CPU-intensive)
- *  - For strict RT: Define COMPAT_DISABLE_FUTEX to force pure spinlock on all platforms
- *
- * Performance Characteristics:
- *  - C++20: ~10-50ns (std::atomic::wait optimized by kernel)
- *  - C++17 + futex: ~100ns when blocking (syscall overhead)
- *  - C++17 no futex: 0ns but burns CPU cycles
- *
- * Implementation Notes:
- *  - Fast-path check before entering wait loop (line 69) avoids syscall if value already changed
- *  - Futex loop re-checks before each syscall (line 76) to minimize blocking
- *  - Exponential backoff in spinlock prevents cache-line thrashing
+ *  - waitEq() and sleepEq() block until another thread changes the value and wakes them, with
+ *    no deadline: NOT RT-safe once they have to wait. A waitEq() that finds the value already
+ *    changed returns after one load
+ *  - C++20 waitEq() is std::atomic::wait: libstdc++ spins, then gives the CPU away with
+ *    sched_yield several times, then sleeps. A thread that must keep its CPU until it sleeps
+ *    uses sleepEq()
+ *  - C++17 on Linux with the futex: waitEq() reads the value again before each system call
+ *  - Without the futex (not Linux, or COMPAT_DISABLE_FUTEX defined): C++17 waitEq() spins with
+ *    exponential backoff and yields the CPU every 64 rounds for as long as the value stays,
+ *    which has no bound; C++20 waitEq() is std::atomic::wait all the same. sleepEq() and
+ *    wakeAllSleepers() are waitEq() and notifyAll() there, so a sleep with no spin and no
+ *    yield ahead of it needs the futex
+ *  - notifyOne(), notifyAll() and wakeAllSleepers() may each make one system call
+ *    (RT-CAUTION); wakeAllSleepers() makes it under every standard, whether or not a thread
+ *    sleeps
  *
  * Recommendations:
- *  - RT systems: Use C++20 or define COMPAT_DISABLE_FUTEX for deterministic spinlocks; after a
- *    bounded spin of the caller's own, sleep with sleepEq() and wake with wakeAllSleepers()
- *  - Non-RT: C++17 with futex is a good balance (avoids burning CPU)
+ *  - A thread with a deadline does not wait here
+ *  - A thread that may block and must not give its CPU away first: on Linux with the futex,
+ *    after a bounded spin of the caller's own, sleep with sleepEq() and wake with
+ *    wakeAllSleepers()
+ *  - COMPAT_DISABLE_FUTEX does not make a wait deterministic: it puts a spin that yields in
+ *    place of the futex of the pre-C++20 path
  */
 
 #include <atomic>
@@ -64,7 +67,8 @@
 
 // Linux futex: the fast-path of pre-C++20 atomic waiting, and sleepEq()
 // with wakeAllSleepers() under every standard.
-// Define COMPAT_DISABLE_FUTEX to force pure spinlock (RT-safe, but CPU-intensive).
+// Define COMPAT_DISABLE_FUTEX to build without it: a pre-C++20 wait then
+// spins and yields, and sleepEq() is waitEq().
 #if defined(__linux__) && !defined(COMPAT_DISABLE_FUTEX)
 #define COMPAT_USE_FUTEX 1
 #include <sys/syscall.h>
@@ -85,13 +89,15 @@ namespace atom {
 
 /**
  * @brief Wait until atomic value differs from expected.
- * @note RT-CAUTION: C++20 uses kernel wait; C++17 may use futex syscalls or spinlock.
+ * @note NOT RT-safe once it has to wait: no deadline. C++20 is the library's wait (spin,
+ *       yields, then a kernel sleep); C++17 is futex system calls on Linux and elsewhere a
+ *       spin that yields every 64 rounds.
  */
 template <class T>
 inline std::enable_if_t<std::is_integral_v<T> || std::is_enum_v<T>, void>
 waitEq(std::atomic<T>& a, T expected) noexcept {
 #if __cpp_lib_atomic_wait >= 201907L
-  // C++20 fast path: kernel-optimized wait
+  // C++20: the library's wait
   a.wait(expected);
   (void)expected;
 #else
@@ -115,7 +121,7 @@ waitEq(std::atomic<T>& a, T expected) noexcept {
   }
 #endif
 
-  // Portable spinlock with exponential backoff (RT-safe but CPU-intensive)
+  // Portable spin with exponential backoff, for as long as the value stays
   apex::helpers::cpu::ExponentialBackoff bk;
   for (;;) {
     if (a.load(std::memory_order_acquire) != expected)
@@ -167,8 +173,8 @@ template <class T> inline void notifyAll(std::atomic<T>& a) noexcept {
 }
 
 /**
- * @brief Sleep while the atomic still holds expected: one kernel wait,
- *        with no spin and no yield ahead of it.
+ * @brief Sleep while the atomic still holds expected: with the futex,
+ *        one kernel wait with no spin and no yield ahead of it.
  * @param a Atomic to sleep on.
  * @param expected Value the caller last read.
  *
@@ -178,15 +184,19 @@ template <class T> inline void notifyAll(std::atomic<T>& a) noexcept {
  * a frame is waiting for, wants neither: a yield beside a CPU-bound
  * neighbour hands that neighbour the CPU for its whole slice.
  *
- * Returns on a wake, at once when the value already differs, or
- * spuriously: the caller reads the value again and decides.
+ * Returns on a wake, at once when the value already differs, on a
+ * signal, or spuriously: the caller reads the value again and decides.
+ * The wait has no timeout; while the value stays and no wake comes it
+ * does not return.
  *
  * Pairs with wakeAllSleepers() and with nothing else. waitEq() and
  * notifyAll() keep the library's own record of who waits, so notifyAll()
  * may skip the wake for a thread asleep here. Without the futex the two
  * pairs are the same functions.
  *
- * @note RT-CAUTION: one futex system call on Linux.
+ * @note NOT RT-safe: blocks with no deadline. One futex system call on
+ *       Linux; without the futex it is waitEq(), which spins and may
+ *       yield before it sleeps.
  */
 inline void sleepEq(std::atomic<int>& a, int expected) noexcept {
 #if COMPAT_USE_FUTEX
@@ -204,9 +214,10 @@ inline void sleepEq(std::atomic<int>& a, int expected) noexcept {
  * @param a Atomic the sleepers wait on.
  * @note The caller changes the value first; a sleeper woken on an
  *       unchanged value goes back to sleep.
- * @note RT-CAUTION: one futex system call on Linux, whether or not a
- *       thread sleeps; a caller on a hot path keeps its own count of
- *       sleepers and calls this only when there is one.
+ * @note RT-CAUTION: one futex system call on Linux, under every C++
+ *       standard and whether or not a thread sleeps; a caller on a hot
+ *       path keeps its own count of sleepers and calls this only when
+ *       there is one.
  */
 inline void wakeAllSleepers(std::atomic<int>& a) noexcept {
 #if COMPAT_USE_FUTEX

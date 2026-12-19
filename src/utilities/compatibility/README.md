@@ -88,30 +88,31 @@ Every header documents its real-time safety:
 | **RT-SAFE**    | Deterministic, no syscalls, no allocations, no locks |
 | **RT-CAUTION** | May have syscalls or one-time initialization         |
 | **RT-DEPENDS** | Safety depends on build config or runtime path       |
+| **RT-UNSAFE**  | Blocks, allocates or does work with no bound         |
 
 ### RT-Safety Overview
 
-| Header                   | RT Status  | Reason                    | Notes                          |
-| ------------------------ | ---------- | ------------------------- | ------------------------------ |
-| `compat_attributes.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_byteswap.hpp`    | RT-SAFE    | constexpr functions       | Zero cost on C++23             |
-| `compat_endian.hpp`      | RT-SAFE    | Compile-time detection    | Zero runtime cost              |
-| `compat_span.hpp`        | RT-SAFE    | Inline accessors          | Zero-cost wrapper              |
-| `compat_cuda_attrs.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_cuda_detect.hpp` | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_nvml_detect.hpp` | RT-SAFE    | Header detection only     | Compile-time macros            |
-| `compat_concurrency.hpp` | RT-CAUTION | Syscalls on C++17         | C++20 uses `std::atomic::wait` |
-| `compat_openssl.hpp`     | RT-CAUTION | One-time `std::call_once` | Pre-load in init               |
-| `compat_cuda_error.hpp`  | RT-DEPENDS | Depends on NDEBUG         | Safe in release mode           |
-| `compat_cuda_memory.hpp` | RT-DEPENDS | Depends on fallback       | Safe with pinned memory        |
-| `compat_array.hpp`       | RT-SAFE    | Aggregate wrapper         | Zero-cost view of a C array    |
-| `compat_lang.hpp`        | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_legacy.hpp`      | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_math.hpp`        | RT-SAFE    | Pure inline functions     | libm calls, no allocation      |
-| `compat_rt_attrs.hpp`    | RT-SAFE    | Compile-time attributes   | Enforced only under RTSan      |
-| `compat_type_traits.hpp` | RT-SAFE    | Compile-time only         | Zero runtime cost              |
-| `compat_blas.hpp`        | RT-SAFE    | constexpr functions       | Pure dimension helpers         |
-| `compat_cuda_blas.hpp`   | RT-DEPENDS | Handle ops are RT-UNSAFE  | Status mapping is RT-SAFE      |
+| Header                   | RT Status  | Reason                    | Notes                       |
+| ------------------------ | ---------- | ------------------------- | --------------------------- |
+| `compat_attributes.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_byteswap.hpp`    | RT-SAFE    | constexpr functions       | Zero cost on C++23          |
+| `compat_endian.hpp`      | RT-SAFE    | Compile-time detection    | Zero runtime cost           |
+| `compat_span.hpp`        | RT-SAFE    | Inline accessors          | Zero-cost wrapper           |
+| `compat_cuda_attrs.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_cuda_detect.hpp` | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_nvml_detect.hpp` | RT-SAFE    | Header detection only     | Compile-time macros         |
+| `compat_concurrency.hpp` | RT-UNSAFE  | Waits have no deadline    | Wake and notify: RT-CAUTION |
+| `compat_openssl.hpp`     | RT-CAUTION | One-time `std::call_once` | Pre-load in init            |
+| `compat_cuda_error.hpp`  | RT-DEPENDS | Depends on NDEBUG         | Safe in release mode        |
+| `compat_cuda_memory.hpp` | RT-DEPENDS | Depends on fallback       | Safe with pinned memory     |
+| `compat_array.hpp`       | RT-SAFE    | Aggregate wrapper         | Zero-cost view of a C array |
+| `compat_lang.hpp`        | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_legacy.hpp`      | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_math.hpp`        | RT-SAFE    | Pure inline functions     | libm calls, no allocation   |
+| `compat_rt_attrs.hpp`    | RT-SAFE    | Compile-time attributes   | Enforced only under RTSan   |
+| `compat_type_traits.hpp` | RT-SAFE    | Compile-time only         | Zero runtime cost           |
+| `compat_blas.hpp`        | RT-SAFE    | constexpr functions       | Pure dimension helpers      |
+| `compat_cuda_blas.hpp`   | RT-DEPENDS | Handle ops are RT-UNSAFE  | Status mapping is RT-SAFE   |
 
 ### Recommendations for RT Systems
 
@@ -209,9 +210,12 @@ receive(buf);   // implicit mutable_bytes_span construction
 ### Concurrency Helpers
 
 **Header:** `compat_concurrency.hpp`
-**RT-Safety:** RT-CAUTION (syscalls on C++17)
+**RT-Safety:** RT-UNSAFE to wait (`waitEq()`, `sleepEq()`: no deadline);
+RT-CAUTION to notify or wake (may be a system call, under C++20 on Linux
+too)
 
-Atomic wait/notify operations with C++20 fast-path and C++17 fallback.
+Atomic wait/notify operations: C++20 forwarders with a C++17 fallback,
+and a direct sleep/wake pair on the Linux futex.
 
 ```cpp
 #include "compat_concurrency.hpp"
@@ -226,20 +230,24 @@ status.store(1, std::memory_order_release);
 apex::compat::atom::notifyOne(status);
 ```
 
-**Performance:**
+**A `waitEq()` that has to wait:**
 
-| C++ Version      | Implementation      | Latency | RT-Safe?            |
-| ---------------- | ------------------- | ------- | ------------------- |
-| C++20            | `std::atomic::wait` | 10-50ns | Caution (see below) |
-| C++17 + futex    | Linux futex syscall | ~100ns  | Caution             |
-| C++17 + spinlock | Exponential backoff | 0ns     | Yes (CPU-intensive) |
+| Build                         | What it does                                       | RT-Safe? |
+| ----------------------------- | -------------------------------------------------- | -------- |
+| C++20                         | `std::atomic::wait`: spins, yields, then sleeps    | No       |
+| C++17, Linux futex            | Futex system calls, the value read before each     | No       |
+| C++17, no futex (or disabled) | Spins with backoff, yields the CPU every 64 rounds | No       |
 
-A `waitEq()` that has to block is the standard library's wait under
-C++20: libstdc++ spins, then gives the CPU away with `sched_yield`
+Every row waits until another thread changes the value, with no
+deadline. A call that finds the value already changed returns after one
+load. `COMPAT_DISABLE_FUTEX` changes only the C++17 row: under C++20 the
+wait is still the library's.
+
+Under C++20 libstdc++ spins, then gives the CPU away with `sched_yield`
 several times, then sleeps. Beside a CPU-bound process each yield can
 cost the caller that process's time slice. A thread that has done its
 own bounded spin and must keep its CPU until it sleeps uses the direct
-pair instead:
+pair instead, on Linux with the futex:
 
 ```cpp
 // Waiter, after its own spin: one futex wait, nothing ahead of it.
@@ -252,12 +260,15 @@ phase.store(next, std::memory_order_seq_cst);
 apex::compat::atom::wakeAllSleepers(phase);
 ```
 
-`sleepEq()` pairs only with `wakeAllSleepers()`: `notifyAll()` keeps the
-library's own record of waiters and may skip the wake for a thread
+`sleepEq()` has no timeout: it returns on a wake, on a signal, at once
+when the value already differs, or spuriously, and the caller reads the
+value again. It pairs only with `wakeAllSleepers()`: `notifyAll()` keeps
+the library's own record of waiters and may skip the wake for a thread
 asleep in `sleepEq()`. `wakeAllSleepers()` is a system call whether or
 not a thread sleeps; a hot path keeps its own count of sleepers and
 calls it only when there is one. Without the futex (non-Linux, or
-`COMPAT_DISABLE_FUTEX`) the pair forwards to `waitEq()`/`notifyAll()`.
+`COMPAT_DISABLE_FUTEX`) the pair forwards to `waitEq()`/`notifyAll()`,
+and the sleep is then preceded by that wait's spin and yields.
 
 ### OpenSSL Helpers
 
@@ -459,7 +470,7 @@ docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -
 | Endian      | `compat_endian_uTest.cpp`      | 5     |
 | Byteswap    | `compat_byteswap_uTest.cpp`    | 9     |
 | Span        | `compat_span_uTest.cpp`        | 13    |
-| Concurrency | `compat_concurrency_uTest.cpp` | 8     |
+| Concurrency | `compat_concurrency_uTest.cpp` | 10    |
 
 **Note:** CUDA tests require CUDA-enabled builds. OpenSSL tests require OpenSSL availability.
 

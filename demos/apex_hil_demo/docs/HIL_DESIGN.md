@@ -76,22 +76,22 @@ same shared libraries.
 
 ### Platform Features
 
-| Feature                           | Mechanism                                                        |
-| --------------------------------- | ---------------------------------------------------------------- |
-| Deterministic real-time execution | SCHED_FIFO, per-core thread pinning, 1 kHz clock                 |
-| Cross-platform code reuse         | Same FlightController on POSIX and STM32                         |
-| Hardware-in-the-loop              | UART/SLIP driver talks to real STM32 at 50 Hz                    |
-| Software emulation                | HW_MODEL behind PTY, driver-transparent virtual link             |
-| Real vs emulated comparison       | Comparator tracks divergence between hardware and software paths |
-| C2 command and control            | APROTO/TCP, 11 addressable components, sub-10ms outside hot-swap |
-| TPRM hot-reload                   | A/B bank swap, zero-downtime parameter changes                   |
-| Library hot-swap                  | Lock, dlopen/dlclose, identity validation, auto-unlock           |
-| Executive restart                 | Graceful shutdown + execve, CLI args preserved                   |
-| Sleep/wake mode                   | Suspend task execution while clock and C2 stay active            |
-| Action engine                     | Watchpoints, fault injection, timed actions, TPRM-driven         |
-| Platform health telemetry         | CPU, memory, thermal via SystemMonitor at 1 Hz                   |
-| Watchdog supervisor               | Separate process, heartbeat pipe, crash escalation               |
-| Headless operation                | stdin isolation via `/dev/null`, UART RX flush after restart     |
+| Feature                      | Mechanism                                                        |
+| ---------------------------- | ---------------------------------------------------------------- |
+| Real-time clock and dispatch | SCHED_FIFO, per-core thread pinning, 1 kHz clock (see Threading) |
+| Cross-platform code reuse    | Same FlightController on POSIX and STM32                         |
+| Hardware-in-the-loop         | UART/SLIP driver talks to real STM32 at 50 Hz                    |
+| Software emulation           | HW_MODEL behind PTY, driver-transparent virtual link             |
+| Real vs emulated comparison  | Comparator tracks divergence between hardware and software paths |
+| C2 command and control       | APROTO/TCP, 11 addressable components, sub-10ms outside hot-swap |
+| TPRM hot-reload              | A/B bank swap, zero-downtime parameter changes                   |
+| Library hot-swap             | Lock, dlopen/dlclose, identity validation, auto-unlock           |
+| Executive restart            | Graceful shutdown + execve, CLI args preserved                   |
+| Sleep/wake mode              | Suspend task execution while clock and C2 stay active            |
+| Action engine                | Watchpoints, fault injection, timed actions, TPRM-driven         |
+| Platform health telemetry    | CPU, memory, thermal via SystemMonitor at 1 Hz                   |
+| Watchdog supervisor          | Separate process, heartbeat pipe, crash escalation               |
+| Headless operation           | stdin isolation via `/dev/null`, UART RX flush after restart     |
 
 ## Directory Structure
 
@@ -331,12 +331,28 @@ from interfering with RT threads.
 **Core 3 -- STARTUP, SHUTDOWN, WATCHDOG (SCHED_OTHER, priority 0):** Three
 non-RT threads share one core. None are performance-sensitive.
 
+**Pool workers (SCHED_OTHER, not pinned):** TASK_EXECUTION dispatches; the
+bodies of the scheduled tasks run on the scheduler's pool, one pool of two
+worker threads in this configuration (`scheduler.toml`). The workers are given
+no real-time policy and no CPU affinity: they run time-shared on any core,
+beside EXT_IO and whatever else the board runs. The FIFO priorities and the
+pinning above cover the tick and the dispatch. They do not cover when a task's
+body runs.
+
 ### Why Dedicated Cores
 
 The Pi 4 has 4 cores: 2 for RT-critical threads, 2 for non-critical functions.
-Pinning one function per core eliminates context-switch jitter and prevents
-cache thrashing from thread migration. Result: **0 frame overruns** at both
+Pinning one function per core keeps the clock and the dispatch thread from
+migrating and from waiting behind I/O. The aim is **0 frame overruns** at both
 100 Hz and 1 kHz.
+
+That aim is not a measured bound for this deployment. With the task bodies on
+time-shared pool workers, checkout runs of the 1 kHz demo on the Pi 4 (about
+100 s of command traffic each) counted 0 to 6 frame overruns on an otherwise
+idle board and 13 to 47 with four CPU-bound processes running beside the
+executive. No task overrun was counted and every command was answered in those
+runs: a frame can cross its tick while each task keeps its own period. The
+deployment's timing under load has not been qualified.
 
 ### RT Mode: HARD_PERIOD_COMPLETE
 

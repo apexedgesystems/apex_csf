@@ -16,7 +16,7 @@ Minimal task abstractions for RT-friendly scheduling. Tasks are lightweight call
 | `SchedulableTask`     | Class          | Concrete task wrapper (~24 bytes)                        | Construction: Yes (two member assigns), Runtime: Yes   |
 | `SchedulableTaskCUDA` | Class          | CUDA-enabled task with stream/event                      | Construction: No, Runtime: Yes (except `waitComplete`) |
 | `TaskFn` (DelegateU8) | Type alias     | Function pointer + void\* context                        | Yes                                                    |
-| `SequenceGroup`       | Class          | Phase-based task sequencing for intra-frame coordination | Config: No, Wait: No, Advance: when no waiter sleeps   |
+| `SequenceGroup`       | Class          | Phase-based task sequencing for intra-frame coordination | Config: No, Wait: No, Advance: Depends                 |
 | `bindMember`          | Free function  | Zero-cost member function binding                        | Yes (constexpr)                                        |
 | `bindLambda`          | Free function  | Zero-cost stateless lambda binding                       | Yes (constexpr)                                        |
 | `bindFreeFunction`    | Free function  | Zero-cost free function binding                          | Yes (constexpr)                                        |
@@ -210,21 +210,24 @@ public:
 
 /// @note NOT RT-safe unless the phase has already arrived: hybrid
 /// spin/park wait on the counter, with no deadline.
-/// The spin is bounded in time (20 us past its first rounds), then the
-/// waiter sleeps on the counter until the phase arrives: one futex wait,
-/// with no yield of the CPU on the way to it.
+/// The spin has a time budget (20 us from its first clock read, looked
+/// at once a round), then the waiter sleeps on the counter, and again
+/// after each wake that finds the phase not yet arrived. No sleep has a
+/// timeout. On Linux with the futex a sleep is one futex wait with no
+/// yield of the CPU on the way to it.
 /// Returns false when the abort flag reads true (scheduler shutdown);
 /// shutdown drives counters to SEQ_SHUTDOWN and calls wakeWaiters().
 [[nodiscard]] bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
                                 const std::atomic<bool>* abort = nullptr) noexcept;
 
-/// @note RT-safe when no sequenced waiter of the process sleeps: CAS
-/// advance (wraps to 1 after maxPhase) and one load. Makes one futex wake
-/// call more while any does.
+/// @note RT-DEPENDS: CAS advance (wraps to 1 after maxPhase) with no
+/// per-caller retry bound, then one load. While a sequenced waiter of
+/// the process sleeps it also makes one wake call (a futex system call
+/// on Linux).
 void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept;
 
 /// Wakes every waiter asleep on a counter the caller has just changed
-/// without advancePhase(). NOT RT-safe: one futex wake call, always.
+/// without advancePhase(). NOT RT-safe: one wake call, always.
 void wakeWaiters(std::atomic<int>& counter) noexcept;
 ```
 
