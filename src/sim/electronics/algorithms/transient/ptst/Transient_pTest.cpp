@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -710,3 +711,92 @@ PERF_TEST(TransientNewton, ExhaustedAndRefused_100step) {
   UB_PERF_GUARD(perf);
   runNewtonCase(perf, /*fixedPoint=*/false, /*refuse=*/true, "newton_refused");
 }
+
+/* ----------------------------- Newton Steps on a Ladder ----------------------------- */
+
+namespace {
+
+/**
+ * @brief Sparse steps solved by Newton iteration on a ladder that has a
+ *        capacitor and a nonlinear load at every net.
+ *
+ * A source on net `nets - 1` alternates between 5 V and 0.2 V from one step to
+ * the next. Resistors of 1 kOhm chain the nets down to net 1, and each of
+ * nets 1 to `nets - 2` has 1 nF and a load to ground that draws 0.1 mA/V^3
+ * times the cube of its voltage. A step is 1 us, so the nets beside the
+ * source follow it most of the way and every step takes several iterations
+ * at the solver's default limit and tolerances.
+ *
+ * One measured operation is two steps, one each way. Every step is checked
+ * to return SUCCESS and none may be counted as unconverged. The line printed
+ * last is ten steps from a reset, for a reader who compares two builds.
+ */
+void runNewtonLadderCase(std::size_t nets, const char* label) {
+  UB_PERF_GUARD(perf);
+  constexpr double STEP = 1e-6;
+  constexpr double SIEMENS = 1e-3;
+  constexpr double LOAD = 1e-4;
+  const auto SOURCE_NET = static_cast<std::uint32_t>(nets - 1);
+
+  TransientSolver solver(nets);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  for (std::uint32_t net = 1; net < SOURCE_NET; ++net) {
+    solver.companions().addCapacitor(net, 0, 1e-9);
+  }
+  solver.setStatefulStampCallbackSparse(
+      [=](MnaSystemSparse& mna, double seconds, const std::vector<double>& iterate) {
+        const bool HIGH = (std::llround(seconds / STEP) % 2) == 1;
+        mna.addVoltageSource(SOURCE_NET, 0, HIGH ? 5.0 : 0.2);
+        for (std::uint32_t net = 1; net < SOURCE_NET; ++net) {
+          mna.addConductance(net, net + 1, SIEMENS);
+          // The load linearized at the iterate v: a conductance 3 k v^2 and
+          // the current the tangent carries at 0 V, -2 k v^3.
+          const double V = iterate[net];
+          mna.addConductance(net, 0, 3.0 * LOAD * V * V);
+          mna.addCurrent(net, 0, 2.0 * LOAD * V * V * V);
+        }
+      });
+  TransientState state;
+  state.resize(nets, 1);
+
+  std::size_t steps = 0;
+  std::size_t succeeded = 0;
+  const auto BODY = [&] {
+    succeeded += (solver.step(STEP, state) == TransientStatus::SUCCESS) ? 1U : 0U;
+    succeeded += (solver.step(STEP, state) == TransientStatus::SUCCESS) ? 1U : 0U;
+    steps += 2;
+  };
+  perf.warmup(BODY);
+  const auto RESULT = perf.throughputLoop(BODY, label);
+
+  const std::size_t ITERATIONS = solver.newtonIterationCount();
+  EXPECT_EQ(succeeded, steps);
+  EXPECT_EQ(solver.unconvergedStepCount(), 0U);
+  EXPECT_GE(ITERATIONS, 3 * steps);
+
+  solver.reset();
+  std::fill(state.nodeVoltages.begin(), state.nodeVoltages.end(), 0.0);
+  const std::size_t BEFORE = solver.newtonIterationCount();
+  std::size_t delivered = 0;
+  for (int i = 0; i < 10; ++i) {
+    delivered += (solver.step(STEP, state) == TransientStatus::SUCCESS) ? 1U : 0U;
+  }
+  EXPECT_EQ(delivered, 10U);
+  std::printf("  %s: %.3f us/step; %zu steps, %zu returned SUCCESS, %.2f iterations a step; "
+              "ten steps from a reset: %zu iterations, V(%zu) %.17g\n",
+              label, 1e6 / (RESULT.callsPerSecond * 2.0), steps, succeeded,
+              static_cast<double>(ITERATIONS) / static_cast<double>(steps),
+              solver.newtonIterationCount() - BEFORE, nets - 2, state.voltage(nets - 2));
+}
+
+} // namespace
+
+/** @brief Newton steps on the ladder at 150 nets: 148 capacitors and loads. */
+PERF_TEST(TransientNewtonLadder, Step_150net) {
+  std::printf("\n=== Sparse Newton steps on a ladder with capacitors and nonlinear loads ===\n");
+  runNewtonLadderCase(150, "newton_ladder_150");
+}
+
+/** @brief Newton steps on the ladder at 1024 nets: 1022 capacitors and loads. */
+PERF_TEST(TransientNewtonLadder, Step_1024net) { runNewtonLadderCase(1024, "newton_ladder_1024"); }

@@ -25,6 +25,10 @@ entry that begins with **Breaking:**.
 - `apex::compat::atom::parkIfEq()`, `unparkOne()` and `unparkAll()`: one futex
   wait on a 32-bit word with no polling before it, and its wakes.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `MnaSystemSparse` assembles through declared matrix entries and from held
+  stamps and can leave the pivot-growth measurement to the solution that is
+  relied on, and `CompanionSet` stamps through declared entries.
+  ([#222](https://github.com/apexedgesystems/apex_csf/pull/222))
 - Project documents: this changelog, `SECURITY.md` with private vulnerability
   reporting, `CONTRIBUTING.md` with the project's conventions and the standards
   they follow, `SUPPORT.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
@@ -333,6 +337,12 @@ entry that begins with **Breaking:**.
   first sixteen failures and a count of the rest, and allocates nothing. Read
   `errors`, `count` and `dropped` in place of the vector.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
+  elements once, so what a stamp callback changes in one during a step takes
+  effect from the next step, and the layout and exported symbols of
+  `MnaSystemSparse` changed. Make a change the step must see in the callback
+  of `setNrPreBatchCallback`, and rebuild everything that links the sparse
+  solver. ([#222](https://github.com/apexedgesystems/apex_csf/pull/222))
 - **Breaking:** Tools are organized by role (build, ops, analysis) and install
   to `bin/tools/<role>/`; the Python package `apex_tools` is the `apex_ops` and
   `apex_analysis` wheels, and `make tools-build`, `tools-ops` and

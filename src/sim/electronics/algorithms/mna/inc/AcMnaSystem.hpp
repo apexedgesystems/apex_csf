@@ -248,8 +248,8 @@ public:
   /**
    * @brief Solve for complex node voltages and branch currents.
    *
-   * Uses LAPACKE_zgesv (complex LU factorization) when available for
-   * 5-10x speedup, falling back to complex Gaussian elimination otherwise.
+   * Uses LAPACKE_zgesv (complex LU factorization) when available, falling
+   * back to complex Gaussian elimination otherwise.
    *
    * @return AcMnaResult containing voltages, currents, and success status.
    *

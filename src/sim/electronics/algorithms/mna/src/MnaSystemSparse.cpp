@@ -6,6 +6,7 @@
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 
@@ -18,11 +19,19 @@ namespace {
 /// measure, not a bound on the error of a solution.
 constexpr double KEPT_ORDER_GROWTH_FLOOR = 1.4901161193847656e-08;
 
+/// The next system's serial(). Counted for the process, from 1, so that 0
+/// stands for no system.
+std::uint64_t nextSerial() noexcept {
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 } // namespace
 
 /* ----------------------------- Constructor ----------------------------- */
 
-MnaSystemSparse::MnaSystemSparse(std::size_t netCount) : netCount_(netCount), I_(netCount, 0.0) {
+MnaSystemSparse::MnaSystemSparse(std::size_t netCount)
+    : netCount_(netCount), serial_(nextSerial()), I_(netCount, 0.0) {
   // Reserve for ~4 entries per net (typical for circuit matrices: each
   // transistor stamps 3-5 entries, and most circuits have more transistors
   // than nets). The vector retains capacity across clear() calls, so this
@@ -46,6 +55,7 @@ void MnaSystemSparse::freeKluFactors() {
   analysisCurrent_ = false;
   stampsAreFactors_ = false;
   factoredTripletsHeld_ = false;
+  factoredEntriesHeld_ = false;
   factorized_ = false;
 }
 
@@ -55,6 +65,13 @@ bool MnaSystemSparse::kluSolve(double* rhsSolution, std::size_t dim) {
 }
 
 /* ----------------------------- Stamping ----------------------------- */
+
+namespace {
+inline std::int64_t packRowCol(int row, int col) noexcept {
+  return (static_cast<std::int64_t>(static_cast<std::uint32_t>(row)) << 32) |
+         static_cast<std::uint32_t>(col);
+}
+} // namespace
 
 void MnaSystemSparse::addConductance(NetID a, NetID b, double g) {
   assert(a < netCount_ && b < netCount_);
@@ -70,15 +87,35 @@ void MnaSystemSparse::addConductance(NetID a, NetID b, double g) {
   }
 }
 
-void MnaSystemSparse::addCurrent(NetID a, NetID b, double i) {
-  assert(a < netCount_ && b < netCount_);
-  I_[a] += i;
-  I_[b] -= i;
-}
-
 void MnaSystemSparse::addMatrixEntry(NetID row, NetID col, double value) {
   assert(row < netCount_ && col < netCount_);
   triplets_.push_back({static_cast<int>(row), static_cast<int>(col), value});
+}
+
+MnaSystemSparse::EntryId MnaSystemSparse::declareEntry(NetID row, NetID col) {
+  assert(row < netCount_ && col < netCount_);
+  if (row == 0 || col == 0) {
+    return 0;
+  }
+  const std::int64_t KEY = packRowCol(static_cast<int>(row), static_cast<int>(col));
+  const auto FOUND = entryIndex_.find(KEY);
+  if (FOUND != entryIndex_.end()) {
+    return FOUND->second;
+  }
+  const auto ENTRY = static_cast<EntryId>(entryValue_.size());
+  entryValue_.push_back(0.0);
+  entryRow_.push_back(static_cast<int>(row));
+  entryCol_.push_back(static_cast<int>(col));
+  entryIndex_.emplace(KEY, ENTRY);
+  return ENTRY;
+}
+
+MnaSystemSparse::ConductanceEntries MnaSystemSparse::declareConductance(NetID a, NetID b) {
+  if (a == b) {
+    // A conductance from a net to itself is its diagonal entry alone.
+    return {declareEntry(a, a), 0, 0, 0};
+  }
+  return {declareEntry(a, a), declareEntry(b, b), declareEntry(a, b), declareEntry(b, a)};
 }
 
 std::size_t MnaSystemSparse::addVoltageSource(NetID pos, NetID neg, double v) {
@@ -89,19 +126,15 @@ std::size_t MnaSystemSparse::addVoltageSource(NetID pos, NetID neg, double v) {
 
 /* ----------------------------- Matrix Build ----------------------------- */
 
-namespace {
-inline std::int64_t packRowCol(int row, int col) noexcept {
-  return (static_cast<std::int64_t>(static_cast<std::uint32_t>(row)) << 32) |
-         static_cast<std::uint32_t>(col);
-}
-} // namespace
-
-bool MnaSystemSparse::patternMatchesCached() const noexcept {
+inline bool MnaSystemSparse::patternMatchesCached() const noexcept {
   if (!cscPatternCached_) {
     return false;
   }
   if (tripletToCscIdx_.size() != triplets_.size()) {
     return false;
+  }
+  if (entryToCscIdx_.size() != entryValue_.size()) {
+    return false; // An entry was declared since the pattern was recorded.
   }
   if (vsourceCscIdx_.size() != vsources_.size() * 4) {
     return false;
@@ -139,6 +172,14 @@ void MnaSystemSparse::buildCscFromCachedPattern() {
     if (slot >= 0) {
       AX[slot] += TRIP[i].value;
     }
+  }
+
+  // Declared entries, each at its recorded slot.
+  const std::size_t N_ENTRY = entryValue_.size();
+  const int* ENTRY_MAP = entryToCscIdx_.data();
+  const double* ENTRY_VALUE = entryValue_.data();
+  for (std::size_t i = 1; i < N_ENTRY; ++i) {
+    AX[ENTRY_MAP[i]] += ENTRY_VALUE[i];
   }
 
   // Scatter voltage-source stamps (always +/- 1.0; written, not accumulated,
@@ -183,6 +224,16 @@ void MnaSystemSparse::recordCscPattern() {
     int end = cscAp_[col + 1];
     auto it = std::lower_bound(cscAi_.begin() + start, cscAi_.begin() + end, row);
     tripletToCscIdx_[i] = static_cast<int>(it - cscAi_.begin());
+  }
+
+  // Declared entries: every one is off the ground row and column.
+  const std::size_t N_ENTRY = entryValue_.size();
+  entryToCscIdx_.assign(N_ENTRY, -1);
+  for (std::size_t i = 1; i < N_ENTRY; ++i) {
+    const int START = cscAp_[entryCol_[i]];
+    const int END = cscAp_[entryCol_[i] + 1];
+    auto it = std::lower_bound(cscAi_.begin() + START, cscAi_.begin() + END, entryRow_[i]);
+    entryToCscIdx_[i] = static_cast<int>(it - cscAi_.begin());
   }
 
   // Record voltage-source slots (4 per vsource, each -1 if pos/neg == 0).
@@ -236,12 +287,17 @@ void MnaSystemSparse::buildCsc() {
 
   // Collect augmented COO entries (persistent vector avoids reallocation).
   augCoo_.clear();
-  augCoo_.reserve(triplets_.size() + 4 * m + 1);
+  augCoo_.reserve(triplets_.size() + entryValue_.size() + 4 * m + 1);
 
   for (const auto& t : triplets_) {
     if (t.row != 0 && t.col != 0) {
       augCoo_.push_back(t);
     }
+  }
+
+  // Declared entries belong to the pattern whatever their value.
+  for (std::size_t i = 1; i < entryValue_.size(); ++i) {
+    augCoo_.push_back({entryRow_[i], entryCol_[i], entryValue_[i]});
   }
 
   // Voltage source stamps (skip ground-connected)
@@ -329,7 +385,10 @@ void MnaSystemSparse::buildRhsVector() {
   std::size_t m = vsources_.size();
   std::size_t dim = n + m;
 
-  b_.assign(dim, 0.0);
+  // The loops below overwrite the whole right-hand side: the net currents,
+  // then the sources' voltages. A vector kept at its size therefore needs
+  // no fill first; resize() initializes only the elements it adds.
+  b_.resize(dim);
 
   for (std::size_t i = 0; i < n; ++i) {
     b_[i] = I_[i];
@@ -344,7 +403,7 @@ void MnaSystemSparse::buildRhsVector() {
 
 /* ----------------------------- Factorize ----------------------------- */
 
-bool MnaSystemSparse::factorize() {
+bool MnaSystemSparse::factorize(GrowthCheck check) {
   buildCsc();
   buildRhsVector();
   // A solve copies the right-hand side here. Sized now, solveInto() allocates
@@ -361,18 +420,42 @@ bool MnaSystemSparse::factorize() {
   // keeps the pivot order and redoes the numeric work only. This is every
   // Newton iteration after the first, where the structure is stable and the
   // values change.
-  if (kluNumeric_ != nullptr &&
-      klu_refactor(cscAp_.data(), cscAi_.data(), cscAx_.data(), kluSymbolic_, kluNumeric_,
-                   &kluCommon_) != 0 &&
-      keptOrderSuits()) {
-    markFactorized();
-    return true;
+  if (kluNumeric_ != nullptr && klu_refactor(cscAp_.data(), cscAi_.data(), cscAx_.data(),
+                                             kluSymbolic_, kluNumeric_, &kluCommon_) != 0) {
+    growthUnmeasured_ = check == GrowthCheck::LATER;
+    if (growthUnmeasured_ || keptOrderSuits()) {
+      // The values of declared entries are not copied on this path, which a
+      // Newton iteration takes every time: tripletsMatch() then has nothing
+      // to hold them against.
+      factoredEntriesHeld_ = false;
+      markFactorized();
+      return true;
+    }
   }
 
   // No numeric factor, or a pivot order given up for these values (a zero
   // pivot, a growth that cannot be measured or is below the floor): pivot
   // anew.
   return factorNumeric();
+}
+
+bool MnaSystemSparse::confirmFactors() {
+  if (!growthUnmeasured_) {
+    return true;
+  }
+  // The matrix the factors were computed from is still in the CSC arrays:
+  // only the next factorize() writes them.
+  growthUnmeasured_ = false;
+  if (keptOrderSuits()) {
+    return true;
+  }
+  klu_free_numeric(&kluNumeric_, &kluCommon_);
+  kluNumeric_ = nullptr;
+  factorized_ = false;
+  stampsAreFactors_ = false;
+  factoredTripletsHeld_ = false;
+  factoredEntriesHeld_ = false;
+  return false;
 }
 
 bool MnaSystemSparse::keptOrderSuits() {
@@ -414,6 +497,8 @@ bool MnaSystemSparse::factorNumeric() {
   }
   stampsAreFactors_ = false;
   factoredTripletsHeld_ = false;
+  factoredEntriesHeld_ = false;
+  growthUnmeasured_ = false;
 
   // KLU returns no factor for a singular matrix.
   kluNumeric_ = klu_factor(cscAp_.data(), cscAi_.data(), cscAx_.data(), kluSymbolic_, &kluCommon_);
@@ -422,11 +507,19 @@ bool MnaSystemSparse::factorNumeric() {
     return false;
   }
 
+  factoredEntryValue_ = entryValue_;
+  factoredEntriesHeld_ = true;
   markFactorized();
   return true;
 }
 
 bool MnaSystemSparse::tripletsMatch() const {
+  // Factors whose growth is unmeasured are not offered for another
+  // right-hand side: the factorize() that follows measures or pivots anew.
+  if (growthUnmeasured_) {
+    return false;
+  }
+
   // A voltage source's nets place rows and columns of the matrix; its value
   // is in the right-hand side only. cachedVsourceRc_ holds the sources of the
   // pattern last built, which is the pattern of the factors in hand.
@@ -438,6 +531,14 @@ bool MnaSystemSparse::tripletsMatch() const {
         cachedVsourceRc_[i]) {
       return false;
     }
+  }
+
+  // Declared entries hold values of the matrix as the stamps do. Index 0
+  // collects discarded stamps and is not part of it.
+  if (entryValue_.size() > 1 &&
+      (!factoredEntriesHeld_ || entryValue_.size() != factoredEntryValue_.size() ||
+       !std::equal(entryValue_.begin() + 1, entryValue_.end(), factoredEntryValue_.begin() + 1))) {
+    return false;
   }
 
   // Still the list the factors were computed from: nothing was added to it.
@@ -534,6 +635,10 @@ void MnaSystemSparse::computeMatvec(const double* x, double* ax, std::size_t dim
     ax[t.row] += t.value * x[t.col];
   }
 
+  for (std::size_t i = 1; i < entryValue_.size(); ++i) {
+    ax[entryRow_[i]] += entryValue_[i] * x[entryCol_[i]];
+  }
+
   for (std::size_t i = 0; i < m; ++i) {
     const auto& VS = vsources_[i];
     std::size_t vsRow = n + i;
@@ -559,7 +664,7 @@ bool MnaSystemSparse::solveCached(const double* rhs, double* dx, std::size_t dim
 
 /* ----------------------------- Clear ----------------------------- */
 
-void MnaSystemSparse::setStampsAside() {
+inline void MnaSystemSparse::keepFactorsList() {
   // The list being cleared is the one the factors in hand were computed
   // from: it is kept, by exchange and without a copy, for tripletsMatch() to
   // hold the next stamps against. Anything stamped after the factorization
@@ -570,20 +675,55 @@ void MnaSystemSparse::setStampsAside() {
     factoredTripletsHeld_ = true;
     stampsAreFactors_ = false;
   }
+}
+
+inline void MnaSystemSparse::clearToNothing() {
+  keepFactorsList();
   triplets_.clear();
+  // Index 0 collects discarded stamps. A system with no declared entry has
+  // only that one to zero, without a call to fill a range.
+  entryValue_.front() = 0.0;
+  if (entryValue_.size() > 1) {
+    std::fill(entryValue_.begin() + 1, entryValue_.end(), 0.0);
+  }
   std::fill(I_.begin(), I_.end(), 0.0);
   vsources_.clear();
 }
 
 void MnaSystemSparse::clear() {
-  setStampsAside();
+  clearToNothing();
   factorized_ = false;
 }
 
 void MnaSystemSparse::clearStamps() {
   // factorized_ is left as it is: the factors in hand stay usable for a
   // back-solve while the stamps are rebuilt.
-  setStampsAside();
+  clearToNothing();
+}
+
+void MnaSystemSparse::holdStampsAsStart() {
+  startTriplets_ = triplets_;
+  startEntryValue_ = entryValue_;
+  startI_ = I_;
+  startVsources_ = vsources_;
+  startHeld_ = true;
+}
+
+void MnaSystemSparse::clearToStart() {
+  factorized_ = false;
+  if (!startHeld_) {
+    clearToNothing();
+    return;
+  }
+  keepFactorsList();
+  // Entries are only ever added: those declared since the hold lie after
+  // the held ones and start from zero.
+  triplets_ = startTriplets_;
+  const auto HELD_END =
+      std::copy(startEntryValue_.begin(), startEntryValue_.end(), entryValue_.begin());
+  std::fill(HELD_END, entryValue_.end(), 0.0);
+  std::copy(startI_.begin(), startI_.end(), I_.begin());
+  vsources_ = startVsources_;
 }
 
 } // namespace sim::electronics::algorithms::mna

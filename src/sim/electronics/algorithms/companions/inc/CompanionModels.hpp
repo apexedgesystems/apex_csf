@@ -32,7 +32,8 @@
  * taken. One value supports a first-order formula, so GEAR2 takes its first
  * step as backward Euler and is Gear's formula from the second step on.
  *
- * RT-safety: All methods are RT-safe (no allocations) after initialization.
+ * RT-safety: depends on the operation and on the capacity prepared for it;
+ * each method's notes give its conditions.
  *
  * CUDA: geq(), ieq() and update() are host and device functions; the batch
  * evaluators in CompanionSetCuda call these same definitions.
@@ -505,7 +506,7 @@ public:
    */
   void stampAll(MnaSystem& mna, double dt,
                 IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) const {
-    stampAllInto(mna, dt, method);
+    stampAllInto(mna, dt, method, [](NetID, NetID, const CompanionTerms&, double) {});
   }
 
   /**
@@ -513,11 +514,84 @@ public:
    * @param mna Sparse MNA system.
    * @param dt Time step.
    * @param method Integration method.
-   * @note RT-safe: no allocations, iterates pre-sized vectors.
+   * @note RT-safe within the room of the system's triplet list, which the
+   *       stamps append to by net: see MnaSystemSparse::addConductance().
    */
   void stampAll(MnaSystemSparse& mna, double dt,
                 IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) const {
-    stampAllInto(mna, dt, method);
+    stampAllInto(mna, dt, method, [](NetID, NetID, const CompanionTerms&, double) {});
+  }
+
+  /**
+   * @brief Stamp all companion models into a sparse system and hold what was stamped.
+   *
+   * The same stamp as stampAll(). The set keeps, for each element, the nets
+   * and the terms it stamped, the voltage or current they were taken from,
+   * and the step's length. updateAllHeld() then takes the step from the
+   * equations that were solved, whatever is written to the set in between.
+   * It is the pair for a caller that runs code it does not own between the
+   * stamp and the update, as a Newton iteration runs stamp callbacks. The
+   * record belongs to the set: a copy has it too, and a move takes it and
+   * leaves the set moved from without one.
+   *
+   * @param mna Sparse MNA system.
+   * @param dt Time step.
+   * @param method Integration method.
+   * @note As stampAll() once the record has room for the set: the first
+   *       call, and the first after companions are added, allocate.
+   */
+  void stampAllHeld(MnaSystemSparse& mna, double dt,
+                    IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) {
+    const std::size_t COUNT = capacitors_.size() + inductors_.size();
+    if (held_.size() != COUNT) {
+      held_.resize(COUNT);
+    }
+    pending_.capacitors = capacitors_.size();
+    heldStep_ = dt;
+    HeldStamp* next = held_.data();
+    stampAllInto(mna, dt, method,
+                 [&next](NetID pos, NetID neg, const CompanionTerms& terms, double before) {
+                   *next++ = {pos, neg, terms, before};
+                 });
+    pending_.count = COUNT;
+  }
+
+  /**
+   * @brief Stamp all companion models into a sparse system through declared entries.
+   *
+   * The same stamp as stampAll(): each companion's conductance goes into
+   * matrix entries declared once for this system, instead of the list of
+   * triplets the system sorts into its matrix on every assembly. The
+   * entries are declared on the first call for a system, again when
+   * companions have been added since, and for a companion whose nets have
+   * been changed since. A companion that is moved leaves the entries of its
+   * old nets in the system's pattern, without a value.
+   *
+   * @note RT-safe on a call that declares nothing: after the first for a
+   *       system, with no companion added and none moved to other nets
+   *       since. Declaring allocates.
+   */
+  void stampAllDeclared(MnaSystemSparse& mna, double dt,
+                        IntegrationMethod method = IntegrationMethod::BACKWARD_EULER) {
+    const std::size_t COUNT = capacitors_.size() + inductors_.size();
+    if (declaredFor_ != mna.serial() || declared_.size() != COUNT) {
+      declared_.clear();
+      declared_.reserve(COUNT);
+      for (const auto& cap : capacitors_) {
+        declared_.push_back(
+            {netsOf(cap.posNet, cap.negNet), mna.declareConductance(cap.posNet, cap.negNet)});
+      }
+      for (const auto& ind : inductors_) {
+        declared_.push_back(
+            {netsOf(ind.posNet, ind.negNet), mna.declareConductance(ind.posNet, ind.negNet)});
+      }
+      declaredFor_ = mna.serial();
+    }
+    GearWeightsOfPass gear(dt);
+    std::size_t at = 0;
+    while (!stampDeclaredInPlace(mna, dt, method, gear, at)) {
+      declareAt(mna, at);
+    }
   }
 
   /**
@@ -585,6 +659,41 @@ public:
   }
 
   /**
+   * @brief Update the companions stampAllHeld() stamped, from what it held.
+   *
+   * Each element takes the step between the nets and with the terms it was
+   * stamped with, from the voltage or current those terms were taken from.
+   * What has been written to the set since the stamp does not enter the
+   * step: a changed value or net is stamped from the next step on, a
+   * changed history is replaced by this step's, and a companion added
+   * since is left as it was added. The record is used once: a second call
+   * without a stamp between changes nothing.
+   *
+   * @param nodeVoltages Solved node voltages.
+   * @note RT-safe.
+   */
+  void updateAllHeld(const std::vector<double>& nodeVoltages) noexcept {
+    const auto ACROSS = [&nodeVoltages](const HeldStamp& held) {
+      const double POS = held.posNet < nodeVoltages.size() ? nodeVoltages[held.posNet] : 0.0;
+      const double NEG = held.negNet < nodeVoltages.size() ? nodeVoltages[held.negNet] : 0.0;
+      return POS - NEG;
+    };
+    for (std::size_t i = 0; i < pending_.capacitors; ++i) {
+      const HeldStamp& HELD = held_[i];
+      CapacitorCompanion& cap = capacitors_[i];
+      cap.prevVoltage = HELD.before;
+      cap.update(ACROSS(HELD), heldStep_, HELD.terms);
+    }
+    for (std::size_t i = pending_.capacitors; i < pending_.count; ++i) {
+      const HeldStamp& HELD = held_[i];
+      InductorCompanion& ind = inductors_[i - pending_.capacitors];
+      ind.prevCurrent = HELD.before;
+      ind.update(ACROSS(HELD), heldStep_, HELD.terms);
+    }
+    pending_ = {};
+  }
+
+  /**
    * @brief The factor a method puts on C/dt for a step of dt taken now (and
    *        divides dt/L by): 1 for backward Euler, 2 for the trapezoidal
    *        rule, and for GEAR2 1 on a first step, 3/2 after a step of the
@@ -640,6 +749,7 @@ public:
    * so GEAR2 takes its first step from it as backward Euler.
    * @param nodeVoltages The resting state's voltages.
    * @param inductorSiemens The conductance each inductor was solved as.
+   * @note RT-safe: no allocations.
    */
   void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSiemens = 0.0) {
     const auto AT = [&nodeVoltages](NetID net) {
@@ -699,16 +809,123 @@ private:
     Gear2Weights weights_{1.0, 1.0, 0.0};
   };
 
-  /** @brief Stamp every element's conductance and source into a dense or a sparse system. */
-  template <typename Mna> void stampAllInto(Mna& mna, double dt, IntegrationMethod method) const {
+  /// What stampAllHeld() stamped for one companion.
+  struct HeldStamp {
+    NetID posNet;
+    NetID negNet;
+    CompanionTerms terms;
+    double before; ///< The capacitor's voltage or the inductor's current the terms were taken from.
+  };
+
+  /// How much of the record of stampAllHeld() no update has used: the
+  /// capacitors' stamps and the whole count, both 0 once one has. The counts
+  /// index the set's vectors, so they go where the vectors go: a set that is
+  /// moved from is left without a record, and updateAllHeld() on it changes
+  /// nothing. A copy has the record too.
+  struct PendingRecord {
+    std::size_t capacitors = 0;
+    std::size_t count = 0;
+
+    PendingRecord() = default;
+    PendingRecord(const PendingRecord&) = default;
+    PendingRecord& operator=(const PendingRecord&) = default;
+    ~PendingRecord() = default;
+    PendingRecord(PendingRecord&& other) noexcept
+        : capacitors(other.capacitors), count(other.count) {
+      other.capacitors = 0;
+      other.count = 0;
+    }
+    // The source is emptied after the copy, so a set moved onto itself, whose
+    // vectors the library leaves in a state it does not specify, has no
+    // record either.
+    PendingRecord& operator=(PendingRecord&& other) noexcept {
+      capacitors = other.capacitors;
+      count = other.count;
+      other.capacitors = 0;
+      other.count = 0;
+      return *this;
+    }
+  };
+
+  /// What stampAllDeclared() declared for one companion: its entries and the nets they are between.
+  struct DeclaredStamp {
+    std::uint64_t nets; ///< netsOf() the two nets.
+    MnaSystemSparse::ConductanceEntries entries;
+  };
+
+  /** @brief Two nets as one number, so that a companion is compared with its entries' nets once. */
+  static constexpr std::uint64_t netsOf(NetID posNet, NetID negNet) noexcept {
+    static_assert(2 * sizeof(NetID) <= sizeof(std::uint64_t));
+    return (static_cast<std::uint64_t>(negNet) << (8 * sizeof(NetID))) | posNet;
+  }
+
+  /**
+   * @brief Stamp the companions from `at` on through their declared entries, as far as each is
+   *        between the nets its entries are for.
+   *
+   * The loops call nothing that declares: a companion that has been moved ends the call, and
+   * declaring for it is the caller's, outside them. A call that could grow the system's entries
+   * inside the loop would make every iteration load the entries' storage again.
+   *
+   * @param at In: the first companion to stamp, capacitors before inductors. Out: the companion
+   *           that is between other nets, when the return is false.
+   * @return True when every companion from `at` on is stamped.
+   */
+  bool stampDeclaredInPlace(MnaSystemSparse& mna, double dt, IntegrationMethod method,
+                            GearWeightsOfPass& gear, std::size_t& at) const {
+    const std::size_t CAPACITORS = capacitors_.size();
+    const std::size_t COUNT = CAPACITORS + inductors_.size();
+    std::size_t index = at;
+    for (; index < CAPACITORS; ++index) {
+      const CapacitorCompanion& cap = capacitors_[index];
+      const DeclaredStamp& declared = declared_[index];
+      if (declared.nets != netsOf(cap.posNet, cap.negNet)) {
+        at = index;
+        return false;
+      }
+      const CompanionTerms TERMS = cap.terms(dt, method, gear.of(cap.prevStep));
+      mna.addConductance(declared.entries, TERMS.geq);
+      mna.addCurrent(cap.posNet, cap.negNet, TERMS.ieq);
+    }
+    for (; index < COUNT; ++index) {
+      const InductorCompanion& ind = inductors_[index - CAPACITORS];
+      const DeclaredStamp& declared = declared_[index];
+      if (declared.nets != netsOf(ind.posNet, ind.negNet)) {
+        at = index;
+        return false;
+      }
+      const CompanionTerms TERMS = ind.terms(dt, method, gear.of(ind.prevStep));
+      mna.addConductance(declared.entries, TERMS.geq);
+      mna.addCurrent(ind.negNet, ind.posNet, TERMS.ieq);
+    }
+    return true;
+  }
+
+  /** @brief Declare entries for companion `at`, capacitors before inductors, where it is. */
+  void declareAt(MnaSystemSparse& mna, std::size_t at) {
+    const std::size_t CAPACITORS = capacitors_.size();
+    const NetID POS = at < CAPACITORS ? capacitors_[at].posNet : inductors_[at - CAPACITORS].posNet;
+    const NetID NEG = at < CAPACITORS ? capacitors_[at].negNet : inductors_[at - CAPACITORS].negNet;
+    declared_[at] = {netsOf(POS, NEG), mna.declareConductance(POS, NEG)};
+  }
+
+  /**
+   * @brief Stamp every element's conductance and source into a dense or a sparse system.
+   * @param keep Called for each element before it is stamped, with its nets,
+   *        its terms and the voltage or current they were taken from.
+   */
+  template <typename Mna, typename Keep>
+  void stampAllInto(Mna& mna, double dt, IntegrationMethod method, Keep&& keep) const {
     GearWeightsOfPass gear(dt);
     for (const auto& cap : capacitors_) {
       const CompanionTerms TERMS = cap.terms(dt, method, gear.of(cap.prevStep));
+      keep(cap.posNet, cap.negNet, TERMS, cap.prevVoltage);
       mna.addConductance(cap.posNet, cap.negNet, TERMS.geq);
       mna.addCurrent(cap.posNet, cap.negNet, TERMS.ieq);
     }
     for (const auto& ind : inductors_) {
       const CompanionTerms TERMS = ind.terms(dt, method, gear.of(ind.prevStep));
+      keep(ind.posNet, ind.negNet, TERMS, ind.prevCurrent);
       mna.addConductance(ind.posNet, ind.negNet, TERMS.geq);
       // The source carries Ieq from posNet to negNet: it arrives at negNet.
       mna.addCurrent(ind.negNet, ind.posNet, TERMS.ieq);
@@ -717,6 +934,18 @@ private:
 
   std::vector<CapacitorCompanion> capacitors_;
   std::vector<InductorCompanion> inductors_;
+  /// Entries of stampAllDeclared(), one set per companion in stamping
+  /// order, and the serial of the system they were declared in: 0 for none.
+  /// An address would not do, since a later system can be built at it.
+  std::vector<DeclaredStamp> declared_;
+  std::uint64_t declaredFor_ = 0;
+  /// The record of stampAllHeld(): the capacitors' stamps, then the
+  /// inductors', and the length of the step they were stamped for. The
+  /// vector keeps its size between steps; pending_ says how much of it is a
+  /// record no update has used.
+  std::vector<HeldStamp> held_;
+  PendingRecord pending_;
+  double heldStep_ = 0.0;
 };
 
 } // namespace sim::electronics::algorithms::companions
