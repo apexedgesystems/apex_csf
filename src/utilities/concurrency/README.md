@@ -1161,77 +1161,88 @@ void reportErrors() {
 
 ## 6. Performance
 
-Figures from the module's benchmark on a Jetson AGX Thor (14 aarch64 cores,
-Linux 6.8, GCC 13 release build, glibc's allocator), cores pinned and
-clocks locked, measured 2026-12-13. Each is the median of six runs of 15
-repeats. They describe that host and build. No figure here is a budget.
+Figures from the module's benchmark on two aarch64 hosts, measured
+2026-12-19 with the GCC 13 release build and glibc's allocator. They
+describe those hosts and that build. No figure here is a budget.
+
+- **Thor**: a Jetson AGX Thor, 14 cores, Linux 6.8, cores pinned and
+  clocks locked. Each figure is the median of six runs of 15 repeats.
+- **Pi 4**: a Raspberry Pi 4, four Cortex-A72 cores, Linux 6.18, as it
+  boots: the `ondemand` governor and nothing pinned. Each figure is the
+  median of five runs of 15 repeats.
 
 ### One thread
 
-| Operation                               | Time    | Rate   | CV     |
-| --------------------------------------- | ------- | ------ | ------ |
-| `RingBuffer` push and pop               | 3.1 ns  | 323M/s | 0.1%   |
-| `SPSCQueue` push and pop                | 8.5 ns  | 118M/s | < 0.1% |
-| `LockFreeQueue` push and pop            | 27.2 ns | 37M/s  | 0.1%   |
-| `SpinLock` lock and unlock              | 10.7 ns | 93M/s  | < 0.1% |
-| `Semaphore` tryAcquire and release      | 19.1 ns | 52M/s  | < 0.1% |
-| `Latch::tryWait()` on a triggered latch | 8.3 ns  | 121M/s | 0.1%   |
+| Operation                               | Thor    | Thor rate | Thor CV | Pi 4    |
+| --------------------------------------- | ------- | --------- | ------- | ------- |
+| `RingBuffer` push and pop               | 3.1 ns  | 323M/s    | 0.1%    | 10.6 ns |
+| `SPSCQueue` push and pop                | 8.5 ns  | 118M/s    | < 0.1%  | 42.9 ns |
+| `LockFreeQueue` push and pop            | 27.2 ns | 37M/s     | 0.1%    | 84.8 ns |
+| `SpinLock` lock and unlock              | 10.7 ns | 93M/s     | < 0.1%  | 42.5 ns |
+| `Semaphore` tryAcquire and release      | 19.6 ns | 51M/s     | < 0.1%  | 58.1 ns |
+| `Latch::tryWait()` on a triggered latch | 8.3 ns  | 120M/s    | 0.1%    | 66.6 ns |
 
 CV is the variation within a run. Each figure includes the benchmark's own
-call, 1.0 ns. `Latch::tryWait()` on a triggered latch takes the mutex; on a
-latch that is still counting it is one atomic load.
+call, 1.0 ns on the Thor and 3.7 ns on the Pi. `Latch::tryWait()` on a
+triggered latch takes the mutex; on a latch that is still counting it is
+one atomic load.
 
 ### Between threads
 
-| Operation                                                     | Time    | Lowest and highest run |
-| ------------------------------------------------------------- | ------- | ---------------------- |
-| `SPSCQueue`, per item, a producer and a consumer              | 11.4 ns | 10.6 to 12.8 ns        |
-| `LockFreeQueue` push and pop, four threads                    | 1.03 us | 999 ns to 1.12 us      |
-| `SpinLock` lock and unlock, four threads                      | 161 ns  | 152 to 169 ns          |
-| `std::mutex` lock and unlock, four threads                    | 551 ns  | 500 to 977 ns          |
-| `Semaphore` tryAcquire and release, two permits, four threads | 69.5 ns | 54.5 to 79.5 ns        |
-| `Semaphore` hand-off, there and back between two threads      | 519 ns  | 415 to 562 ns          |
-| `Latch`, a round of four threads arriving and released        | 8.9 us  | 8.4 to 8.9 us          |
-| `Barrier`, a phase of four threads arriving and released      | 7.5 us  | 6.5 to 7.7 us          |
+| Operation                                                     | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| ------------------------------------------------------------- | ------- | ---------------------------- | ------- | ---------------------------- |
+| `SPSCQueue`, per item, a producer and a consumer              | 11.6 ns | 10.7 to 12.7 ns              | 40.1 ns | 39.8 to 41.2 ns              |
+| `LockFreeQueue` push and pop, four threads                    | 1.08 us | 993 ns to 1.13 us            | 304 ns  | 303 to 304 ns                |
+| `SpinLock` lock and unlock, four threads                      | 163 ns  | 151 to 169 ns                | 335 ns  | 306 to 372 ns                |
+| `std::mutex` lock and unlock, four threads                    | 652 ns  | 549 to 681 ns                | 494 ns  | 401 to 515 ns                |
+| `Semaphore` tryAcquire and release, two permits, four threads | 61.8 ns | 49.7 to 80.1 ns              | 123 ns  | 115 to 128 ns                |
+| `Semaphore` hand-off, there and back between two threads      | 524 ns  | 409 to 558 ns                | 296 ns  | 292 to 299 ns                |
+| `Latch`, a round of four threads arriving and released        | 8.8 us  | 8.5 to 8.9 us                | 10.3 us | 10.2 to 10.5 us              |
+| `Barrier`, a phase of four threads arriving and released      | 6.8 us  | 6.6 to 7.2 us                | 10.0 us | 9.6 to 10.3 us               |
 
-The four-thread rows are one thread's time per operation while all four
-run it without pause; the threads are running before the measurement
-starts. The `SPSCQueue` row is the time per item with the items back to
-back, a rate and not the delay of one item. The `Semaphore` row with two
-permits is the time per try: a try that finds no permit returns at once.
-The `std::mutex` row is the lock a caller would use in the `SpinLock`'s
-place, around the same single increment. These rows move more from run to
-run than within one, so the table gives the runs' range.
+The four-thread rows are one thread's time per operation while all the
+threads run it without pause; the threads are running before the
+measurement starts. On the Pi, which has four cores, the first four of
+those rows ran three threads, and the `Semaphore` row one permit; the
+`Latch` and `Barrier` rows ran four on both hosts. The `SPSCQueue` row is
+the time per item with the items back to back, a rate and not the delay of
+one item. The `Semaphore` row with permits is the time per try: a try that
+finds no permit returns at once. The `std::mutex` row is the lock a caller
+would use in the `SpinLock`'s place, around the same single increment.
+These rows move more from run to run than within one, so the table gives
+the runs' range.
 
 The hand-off's waiting thread looks at the count a bounded number of times
-before it sleeps. On this host the permit nearly always arrives within the
-looks, so the row is time on the CPU, about 4,350 instructions a hand-off,
-and not a sleep and a wake.
+before it sleeps. On both hosts the permit nearly always arrives within
+the looks, so the row is time on the CPU (about 4,350 instructions a
+hand-off on the Thor) and not a sleep and a wake.
 
 ### Task dispatch
 
-| Measure                                                   | ThreadPool | ThreadPoolLockFree |
-| --------------------------------------------------------- | ---------- | ------------------ |
-| Enqueue, every worker busy                                | 31 ns      | 16 ns              |
-| Enqueue, one of four producers, every worker busy         | 1.0 us     | 624 ns             |
-| Enqueue the full ring refuses                             | n/a        | 2.9 ns             |
-| Enqueue to the task's first instruction, worker asleep    | 4.9 us     | 4.1 us             |
-| Wall time per queued task, one worker                     | 26 ns      | 15 ns              |
-| Wall time per queued task, four workers sharing the queue | 237 ns     | 85 ns              |
+| Measure                                                   | Thor, ThreadPool | Thor, ThreadPoolLockFree | Pi 4, ThreadPool | Pi 4, ThreadPoolLockFree |
+| --------------------------------------------------------- | ---------------- | ------------------------ | ---------------- | ------------------------ |
+| Enqueue, every worker busy                                | 30 ns            | 16 ns                    | 126 ns           | 66 ns                    |
+| Enqueue, one of four producers, every worker busy         | 959 ns           | 597 ns                   | 944 ns           | 285 ns                   |
+| Enqueue the full ring refuses                             | n/a              | 3.5 ns                   | n/a              | 19 ns                    |
+| Enqueue to the task's first instruction, worker asleep    | 4.7 us           | 4.0 us                   | 16.5 us          | 14.6 us                  |
+| Wall time per queued task, one worker                     | 26 ns            | 15 ns                    | 95 ns            | 124 ns                   |
+| Wall time per queued task, four workers sharing the queue | 213 ns           | 81 ns                    | 244 ns           | 97 ns                    |
 
 The tasks do nothing, so the last two rows are the pool's own cost per
 task, in wall time from the first task taken to the last one finished.
-Four workers draining empty tasks contend for the queue and move fewer
-tasks per second than one; with tasks that do work, the queue is a small
-share of each. The mutex pool's enqueue figures include its queue growing
-through the measurement: with libstdc++ the queue allocates a block for
-every 21 tasks. The lock-free pool's enqueue neither allocates nor waits
-for a lock.
+Four workers draining empty tasks contend for the queue and, the lock-free
+pool on the Pi excepted, move fewer tasks per second than one; with tasks
+that do work, the queue is a small share of each. The producers row ran
+three producers on the Pi.
+The mutex pool's enqueue figures include its queue growing through the
+measurement: with libstdc++ the queue allocates a block for every 21
+tasks. The lock-free pool's enqueue neither allocates nor waits for a
+lock.
 
-| `threadsRunning()`                                 | Time                  |
-| -------------------------------------------------- | --------------------- |
-| Workers parked: one, four, sixteen workers         | 2.3 ns, 4.6 ns, 14 ns |
-| Four task chains running on four workers meanwhile | 13 ns (11 to 15 ns)   |
+| `threadsRunning()`                                 | Thor                  | Pi 4                 |
+| -------------------------------------------------- | --------------------- | -------------------- |
+| Workers parked: one, four, sixteen workers         | 2.3 ns, 4.6 ns, 14 ns | 12 ns, 39 ns, 141 ns |
+| Four task chains running on four workers meanwhile | 11 ns (11 to 14 ns)   | 76 ns (76 to 85 ns)  |
 
 The query reads two counts per worker, so its cost grows with the worker
 count; that is the price of each task no longer writing a line all workers

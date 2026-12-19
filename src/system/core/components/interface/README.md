@@ -86,89 +86,104 @@ iface.pollSockets(10);  // 10ms timeout
 
 ## 3. Performance
 
-Figures from the module's benchmark on a Jetson AGX Thor (14 aarch64 cores,
-Linux 6.8, GCC 13 release build, glibc's allocator), pinned to six cores
-with the clocks locked, measured 2026-12-13. Each is the median of six runs
-of 15 repeats, with the lowest and the highest run beside it. They describe
-that host and build. No figure here is a budget.
+Figures from the module's benchmark on two aarch64 hosts, measured
+2026-12-19 with the GCC 13 release build and glibc's allocator. Each is
+the median of the runs, with the lowest and the highest run beside it.
+They describe those hosts and that build. No figure here is a budget.
+
+- **Thor**: a Jetson AGX Thor, 14 cores, Linux 6.8, pinned to six cores
+  with the clocks locked; six runs of 15 repeats.
+- **Pi 4**: a Raspberry Pi 4, four Cortex-A72 cores, Linux 6.18, as it
+  boots: the `ondemand` governor and nothing pinned; five runs of 15
+  repeats.
 
 ### Buffer Pool Operations
 
-| Operation                                     | Time    | Lowest and highest run | Rate   |
-| --------------------------------------------- | ------- | ---------------------- | ------ |
-| Acquire and release                           | 20.9 ns | 19.7 to 22.5 ns        | 48M/s  |
-| Acquire, copy 256 bytes, release              | 23.8 ns | 22.6 to 24.7 ns        | 42M/s  |
-| Acquire all 32 buffers of a pool, release all | 641 ns  | 634 to 667 ns          | 1.6M/s |
-| Acquire, share four ways, release four times  | 62.1 ns | 61.5 to 62.9 ns        | 16M/s  |
-| Acquire and release, four threads on one pool | 328 ns  | 283 to 331 ns          | 3.0M/s |
+| Operation                                     | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
+| --------------------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
+| Acquire and release                           | 20.7 ns | 19.6 to 37.0 ns              | 48M/s     | 53.0 ns | 51.9 to 55.7 ns              |
+| Acquire, copy 256 bytes, release              | 24.7 ns | 22.8 to 24.8 ns              | 41M/s     | 81.8 ns | 81.8 to 85.7 ns              |
+| Acquire all 32 buffers of a pool, release all | 642 ns  | 634 to 645 ns                | 1.6M/s    | 1.73 us | 1.70 to 1.83 us              |
+| Acquire, share four ways, release four times  | 61.8 ns | 61.7 to 62.2 ns              | 16M/s     | 134 ns  | 134 to 147 ns                |
+| Acquire and release, four threads on one pool | 325 ns  | 309 to 341 ns                | 3.1M/s    | 384 ns  | 367 to 389 ns                |
 
 The four-thread row is one thread's time for an acquire and a release
-while the other three do the same on a pool of 128 buffers; the threads
-are running before the measurement starts.
+while the others do the same on a pool of 128 buffers; the threads are
+running before the measurement starts. On the Pi, which has four cores,
+that row ran three threads.
+
+That row is an average. A thread that acquires and releases without pause
+can hold up another thread's call on the same pool, and by how much
+depends on the core. With one such thread, a probe that timed every call
+of a second thread for 10 s, three times, read on the Pi a longest acquire
+of 14 to 80 ms and a longest release of 92 to 168 ms; on the Thor, with
+one to six such threads, the longest call was 19 us. `BufferPool.hpp` says
+what bounds one atomic update on each kind of core (Atomic updates).
 
 ### Queue Operations
 
 The queues carry `MessageBuffer` pointers.
 
-| Operation                         | Time    | Lowest and highest run | Rate   |
-| --------------------------------- | ------- | ---------------------- | ------ |
-| `SPSCQueue` push and pop          | 34.7 ns | 33.4 to 44.4 ns        | 29M/s  |
-| `LockFreeQueue` push and pop      | 48.2 ns | 48.0 to 48.5 ns        | 21M/s  |
-| `QueueManager` lookup by full UID | 3.9 ns  | 3.8 to 4.0 ns          | 259M/s |
+| Operation                         | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
+| --------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
+| `SPSCQueue` push and pop          | 35.9 ns | 33.5 to 51.2 ns              | 28M/s     | 99.8 ns | 97.0 to 103 ns               |
+| `LockFreeQueue` push and pop      | 48.0 ns | 47.9 to 48.5 ns              | 21M/s     | 136 ns  | 136 to 137 ns                |
+| `QueueManager` lookup by full UID | 3.9 ns  | 3.8 to 4.0 ns                | 255M/s    | 15.3 ns | 15.3 to 15.6 ns              |
 
 ### Internal Bus
 
 Each row is a post, the delivery and the buffer's release.
 
-| Operation                                       | Time    | Lowest and highest run | Rate   |
-| ----------------------------------------------- | ------- | ---------------------- | ------ |
-| Command of 64 bytes to one component            | 57.3 ns | 56.7 to 59.6 ns        | 17M/s  |
-| Telemetry of 128 bytes, encoded at the boundary | 75.2 ns | 75.0 to 76.4 ns        | 13M/s  |
-| Command of 32 bytes shared by four recipients   | 169 ns  | 168 to 213 ns          | 5.9M/s |
-| Command of 16 bytes broadcast to eight          | 342 ns  | 341 to 447 ns          | 2.9M/s |
+| Operation                                       | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
+| ----------------------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
+| Command of 64 bytes to one component            | 57.9 ns | 56.8 to 63.4 ns              | 17M/s     | 208 ns  | 207 to 220 ns                |
+| Telemetry of 128 bytes, encoded at the boundary | 75.3 ns | 74.8 to 76.7 ns              | 13M/s     | 260 ns  | 258 to 264 ns                |
+| Command of 32 bytes shared by four recipients   | 169 ns  | 168 to 170 ns                | 5.9M/s    | 625 ns  | 616 to 648 ns                |
+| Command of 16 bytes broadcast to eight          | 341 ns  | 341 to 342 ns                | 2.9M/s    | 1.27 us | 1.25 to 1.40 us              |
 
-The two shared rows have a second level on this host: the four-recipient
-case read 168 to 170 ns in four runs and 199 and 213 ns in the other two,
-and the broadcast read 341 to 343 ns in five and 447 ns in one. What sets
-the level is not established.
+The two shared rows have been seen at a second level on the Thor: in six
+runs taken six days earlier the four-recipient case read 199 and 213 ns in
+two, and the broadcast 447 ns in one. What sets the level is not
+established.
 
 ### Protocol Codecs
 
-| Operation                                 | Time    | Lowest and highest run | Rate   |
-| ----------------------------------------- | ------- | ---------------------- | ------ |
-| APROTO header encode                      | 5.0 ns  | 4.5 to 5.4 ns          | 199M/s |
-| APROTO header decode                      | 22.2 ns | 21.4 to 22.9 ns        | 45M/s  |
-| APROTO encode and decode, 64-byte payload | 47.6 ns | 46.8 to 48.9 ns        | 21M/s  |
-| APROTO encode, 1 KiB payload              | 18.5 ns | 18.4 to 20.0 ns        | 54M/s  |
-| SLIP encode of a 22-byte packet           | 28.3 ns | 28.2 to 28.7 ns        | 35M/s  |
-| SLIP decode of that frame                 | 15.4 ns | 15.4 to 15.5 ns        | 65M/s  |
+| Operation                                 | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
+| ----------------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
+| APROTO header encode                      | 5.4 ns  | 4.5 to 5.4 ns                | 185M/s    | 16.1 ns | 16.1 to 16.1 ns              |
+| APROTO header decode                      | 22.7 ns | 21.4 to 22.9 ns              | 44M/s     | 44.3 ns | 40.7 to 45.1 ns              |
+| APROTO encode and decode, 64-byte payload | 48.0 ns | 46.8 to 48.9 ns              | 21M/s     | 81.4 ns | 80.2 to 83.5 ns              |
+| APROTO encode, 1 KiB payload              | 18.6 ns | 18.5 to 19.1 ns              | 54M/s     | 122 ns  | 122 to 137 ns                |
+| SLIP encode of a 22-byte packet           | 28.4 ns | 28.2 to 28.7 ns              | 35M/s     | 101 ns  | 101 to 101 ns                |
+| SLIP decode of that frame                 | 15.4 ns | 15.3 to 15.5 ns              | 65M/s     | 71.0 ns | 71.0 to 71.0 ns              |
 
 ### Full Pipeline
 
-| Operation                                              | Time    | Lowest and highest run | Rate   |
-| ------------------------------------------------------ | ------- | ---------------------- | ------ |
-| RX: SLIP decode, APROTO parse, buffer acquire and copy | 64.8 ns | 64.6 to 65.1 ns        | 15M/s  |
-| TX: buffer read, APROTO encode, SLIP frame             | 137 ns  | 136 to 138 ns          | 7.3M/s |
-| Internal bus round trip: post, queue, drain, dispatch  | 46.9 ns | 46.6 to 47.1 ns        | 21M/s  |
+| Operation                                              | Thor    | Thor, lowest and highest run | Thor rate | Pi 4   | Pi 4, lowest and highest run |
+| ------------------------------------------------------ | ------- | ---------------------------- | --------- | ------ | ---------------------------- |
+| RX: SLIP decode, APROTO parse, buffer acquire and copy | 64.9 ns | 64.6 to 65.1 ns              | 15M/s     | 201 ns | 198 to 208 ns                |
+| TX: buffer read, APROTO encode, SLIP frame             | 136 ns  | 135 to 137 ns                | 7.4M/s    | 538 ns | 533 to 538 ns                |
+| Internal bus round trip: post, queue, drain, dispatch  | 46.8 ns | 46.6 to 47.1 ns              | 21M/s     | 146 ns | 143 to 149 ns                |
 
 ### TX Wire and Chain
 
 The frame is a SLIP-framed telemetry packet of 128 bytes, sent over
 loopback TCP to a thread that discards it.
 
-| Operation                                    | Time    | Lowest and highest run | Frames/s |
-| -------------------------------------------- | ------- | ---------------------- | -------- |
-| Wire write, one frame a call                 | 3.51 us | 3.43 to 3.56 us        | 285K     |
-| Wire write, 64 frames a call                 | 4.36 us | 4.15 to 4.57 us        | 15M      |
-| Chain drain, 32 frames a tick                | 119 us  | 115 to 124 us          | 270K     |
-| Burst, 8 ticks of 32 frames before one flush | 970 us  | 594 to 982 us          | n/a      |
+| Operation                                    | Thor    | Thor, lowest and highest run | Thor frames/s | Pi 4    | Pi 4, lowest and highest run |
+| -------------------------------------------- | ------- | ---------------------------- | ------------- | ------- | ---------------------------- |
+| Wire write, one frame a call                 | 3.40 us | 2.24 to 3.62 us              | 294K          | 11.1 us | 11.1 to 11.3 us              |
+| Wire write, 64 frames a call                 | 4.45 us | 4.37 to 4.50 us              | 14M           | 13.9 us | 13.7 to 14.0 us              |
+| Chain drain, 32 frames a tick                | 122 us  | 77 to 124 us                 | 263K          | 467 us  | 451 to 470 us                |
+| Burst, 8 ticks of 32 frames before one flush | 846 us  | 585 to 966 us                | n/a           | 3.69 ms | 3.61 to 3.70 ms              |
 
 The chain path (post, outbox drain, pipe, flush, SLIP, wire) is bound by
-the system call: one `send()` per frame at 3.5 us is most of the chain's
-3.7 us per frame, and 64 frames a call brings the write to 0.07 us per
-frame, headroom held in reserve and not used. The burst row read 952 to
-982 us in five runs and 594 us in one. The burst case asserts that no
-frame is dropped.
+the system call: one `send()` per frame, 3.4 us on the Thor and 11.1 us on
+the Pi, is most of the chain's 3.8 us and 14.6 us per frame, and 64 frames
+a call brings the write to 0.07 us and 0.22 us per frame, headroom held in
+reserve and not used. On the Thor the chain and burst rows move from run
+to run: the chain drain read 115 to 124 us in five runs and 77 us in one.
+The burst case asserts that no frame is dropped.
 Wire throughput scales as external-I/O poll cadence x TX pipe depth (1 ms
 x 256 messages by default); frames dropped at the TX boundary are counted
 per server and reported in the stats summary.
@@ -180,7 +195,7 @@ has not been repeated on the current build.
 
 ### Where the Time Goes
 
-Sampling profiles of two cases on the same host, recorded 2026-12-12
+Sampling profiles of two cases on the Thor, recorded 2026-12-12
 (`perf record`, about 15,000 samples each, one core).
 
 **TX pipeline:**
@@ -205,8 +220,7 @@ Sampling profiles of two cases on the same host, recorded 2026-12-12
 
 The atomic helpers are the out-of-line calls GCC emits for each atomic
 update on aarch64 unless the build names a CPU with the LSE instructions.
-The case ran at 172 ns under the profiler, near the lower of its two
-levels in the table above.
+The case ran at 172 ns under the profiler.
 
 ---
 

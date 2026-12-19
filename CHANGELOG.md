@@ -450,7 +450,7 @@ entry that begins with **Breaking:**.
   every pass opens and reads procfs and sysfs files.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The performance sections of the concurrency and interface READMEs are measured
-  again on the current build.
+  again on the current build, on a Jetson AGX Thor and a Raspberry Pi 4.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Performance tests allocate with the C library's allocator, as the shipped
   executables do; `-DAPEX_PTEST_TCMALLOC=ON` links gperftools' tcmalloc.
