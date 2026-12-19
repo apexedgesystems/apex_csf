@@ -164,23 +164,50 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         nrAcceptedV_.assign(prevVoltages_.begin(), prevVoltages_.end());
       }
 
-      // nrPreBatchCallback runs AFTER copy (Entry 16: reordering didn't
-      // unlock multi-instruction, structural limit is elsewhere).
+      // The pre-batch callback runs after the copy: what it writes to
+      // prevVoltages() is not in the first iterate.
       if (nrPreBatchCallback_) {
         nrPreBatchCallback_(dt);
+      }
+
+      // The reactive elements' stamps depend on the step's length and on
+      // the last accepted state, not on the iterate: they are stamped once,
+      // after the pre-batch callback, and every iteration starts from them.
+      // The first iteration finds them in place; a later one clears to them.
+      // The companion set holds what it stamped, and the step is accepted
+      // from that: a callback that writes to an element while the step is
+      // being solved changes neither its equations nor the history it
+      // leaves. A circuit without reactive elements holds nothing and
+      // clears to nothing.
+      const bool REACTIVE = companions_.capacitorCount() + companions_.inductorCount() != 0;
+      sparseMna_->clear();
+      if (REACTIVE) {
+        companions_.stampAllHeld(*sparseMna_, dt, method_);
+        sparseMna_->holdStampsAsStart();
       }
 
       bool converged = false;
       for (std::size_t iter = 0; iter < nrMaxIterations_; ++iter) {
         ++newtonIterationCount_;
-        sparseMna_->clear();
+        if (iter > 0) {
+          if (REACTIVE) {
+            sparseMna_->clearToStart();
+          } else {
+            sparseMna_->clear();
+          }
+        }
 
         if (statefulStampCallbackSparse_) {
           statefulStampCallbackSparse_(*sparseMna_, time_ + dt, nrPrevIterV_);
         }
-        companions_.stampAll(*sparseMna_, dt, method_);
 
-        if (!sparseMna_->factorize()) {
+        // Only the iterate that settles is a solution, so the growth of a
+        // kept pivot order is measured for its factors alone, below. The
+        // last iterate allowed is accepted unsettled unless convergence is
+        // required: its factors are measured at once.
+        const bool LAST_ALLOWED = iter + 1 == nrMaxIterations_;
+        if (!sparseMna_->factorize(LAST_ALLOWED ? MnaSystemSparse::GrowthCheck::NOW
+                                                : MnaSystemSparse::GrowthCheck::LATER)) {
           return TransientStatus::ERROR_STEP_FAILED;
         }
 
@@ -197,7 +224,6 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         // Limits max voltage change per NR iteration to 5V to prevent
         // divergence. Per-device fetlim/limvds handles most limiting during
         // stamp evaluation; this is a safety net for the full circuit.
-        // See COMPONENT_ARCHITECTURE.md Entry 10 for pass gate analysis.
         {
           double maxChange = 0;
           for (std::size_t i = 0; i < n; ++i) {
@@ -236,7 +262,10 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
         std::copy(state.nodeVoltages.begin(), state.nodeVoltages.begin() + n, nrPrevIterV_.begin());
 
-        if (maxDelta == 0.0) {
+        // An iterate that stopped moving on factors whose growth fails the
+        // measure has not settled: the factors are given up and the next
+        // iteration pivots anew.
+        if (maxDelta == 0.0 && sparseMna_->confirmFactors()) {
           converged = true;
           break;
         }
@@ -258,7 +287,9 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
       // Accept the result, converged or counted as not, and advance time
       prevVoltages_ = state.nodeVoltages;
-      companions_.updateAll(state.nodeVoltages, dt, method_);
+      if (REACTIVE) {
+        companions_.updateAllHeld(state.nodeVoltages);
+      }
       time_ += dt;
 
       sparseCacheValid_ = false;

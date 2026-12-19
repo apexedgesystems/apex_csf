@@ -110,7 +110,7 @@ using StatefulStampCallbackSparse =
  *
  * Performance optimizations:
  * - Cached LU factorization for constant-topology circuits
- * - Sparse LU solver (Eigen::SparseLU or KLU) for low-fill matrices
+ * - Sparse LU solver (KLU) for low-fill matrices
  * - CUDA acceleration via MnaSystemCuda
  */
 class TransientSolver {
@@ -126,6 +126,16 @@ public:
 
   /**
    * @brief Access companion models for adding reactive elements.
+   *
+   * A sparse step solved by Newton iteration stamps the reactive elements
+   * once, before its first iteration, and is accepted from what it stamped.
+   * What a stamp callback writes to the set while the step is being solved
+   * does not enter that step: a changed value or net is in the equations
+   * from the next step, a changed history is replaced by the step's own,
+   * and an element that is added starts with the next step, as it was
+   * added. The pre-batch callback runs before the stamp: what it changes
+   * is in the step it precedes.
+   *
    * @return Reference to companion set.
    * @note RT-safe: accessor.
    */
@@ -365,15 +375,15 @@ private:
   TransientStatus solveCachedStepSparse(double dt, TransientState& state);
 
 public:
-  /// Mutable access to previous voltages (for clock forcing, Entry 14).
+  /// Mutable access to previous voltages (for clock forcing).
   /// @note RT-safe: accessor.
   std::vector<double>& prevVoltages() { return prevVoltages_; }
   /**
    * @brief Enable or disable cached LU optimization.
    * @param enable True to enable (default), false to use full solve each step.
    *
-   * Cached LU provides ~6-8x speedup when circuit topology is constant.
-   * Disable if topology changes dynamically during simulation.
+   * Cached LU applies while the circuit's topology is constant. Disable
+   * it if topology changes dynamically during simulation.
    * @note RT-safe: sets boolean flag.
    */
   void setCachedLU(bool enable) noexcept { useCachedLU_ = enable; }
@@ -413,12 +423,11 @@ public:
   }
 
   /**
-   * @brief Enable sparse LU solver via Eigen::SparseLU.
+   * @brief Enable the sparse KLU solve path.
    * @param enable True to enable sparse solve path.
    *
-   * For circuits with low fill ratio (< 5%), sparse LU provides 10-50x
-   * speedup over dense LAPACK by only processing non-zero matrix entries.
-   * The 150-net Apex4Grid has ~2% fill (450 non-zeros in 22,500 entries).
+   * The sparse path factorizes and solves on the stored matrix entries
+   * only, which suits circuits whose matrices are mostly empty.
    * @note RT-safe: sets boolean flag (allocation deferred to first solve).
    */
   void setSparse(bool enable) noexcept { useSparse_ = enable; }
@@ -506,6 +515,8 @@ public:
   void setNrLimitCallback(NrLimitCallback cb) { nrLimitCallback_ = std::move(cb); }
 
   /// Set pre-batch callback (called once before each NR iteration batch).
+  /// It runs before the reactive elements are stamped for the step: what it
+  /// changes in them is in that step's equations.
   /// @note NOT RT-safe: moves std::function (may allocate).
   void setNrPreBatchCallback(std::function<void(double)> cb) {
     nrPreBatchCallback_ = std::move(cb);
