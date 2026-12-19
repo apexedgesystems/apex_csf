@@ -47,11 +47,16 @@ public:
    * @return 0 on success, nonzero error code on failure.
    *
    * The library loaded is the file at soPath when the call is made, also
-   * when a library opened earlier from the same path is still loaded: the
-   * file is opened under a spelling of the path that no other load of the
-   * process has used (separators repeated between directory and file name),
-   * and that spelling is what the linker's messages and a debugger show.
-   * Two paths to one unchanged file still share one mapped library.
+   * when a library opened earlier from that path, or from another spelling
+   * of it, is still loaded: the file is opened under a spelling of the path
+   * that no other load of the process has used (empty and "." components
+   * added between directory and file name, 193 characters at most), and
+   * that spelling is what the linker's messages and a debugger show. The
+   * directory is resolved by the file system as the caller wrote it. Two
+   * paths to one unchanged file still share one mapped library, and a
+   * library the plugin depends on that is already loaded is not loaded
+   * again.
+   * A path the added characters take past PATH_MAX is refused (17).
    *
    * Error codes:
    *   17 — dlopen failed

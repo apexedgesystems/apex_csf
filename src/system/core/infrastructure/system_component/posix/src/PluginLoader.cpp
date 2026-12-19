@@ -25,23 +25,41 @@ std::atomic<std::uint64_t> loadCount{0};
 
 /**
  * @brief Spell SO_PATH for the dynamic linker in a way no other load of
- *        this process has: the directory, a run of separators that writes
- *        NUMBER in binary, and the file name.
+ *        this process has, whatever spelling of the directory each caller
+ *        used: the directory, NUMBER written as path components that name
+ *        no other place, and the file name.
  *
  * The linker knows a loaded library by the text it was opened under and
  * answers a second request for the same text with the library it already
- * has, whatever the file holds by then. "/" and "/./" between a directory
- * and a file name both leave the path naming the same file, so one stands
- * for a zero bit and the other for a one bit, lowest bit first, and a
- * closing "/" follows. Load 0 is the plain path; the text grows by at
- * most three characters for each doubling of NUMBER.
+ * has, whatever the file holds by then. An empty component ("//") and a
+ * "." component between a directory and a file name both leave the path
+ * naming the same file, so they serve as the two digits.
+ *
+ * Each bit of NUMBER is two components, and the lowest bit stands next to
+ * the file name. The left one of a pair is "." at the highest bit and
+ * empty at every other; the right one is "." for a one and empty for a
+ * zero. Read from the file name leftward, the pairs give the number and
+ * say where it ends, so the text left of them (the caller's directory,
+ * which may itself end in such components) cannot make two numbers read
+ * alike. Load 0 of "dir/a.so" is "dir/.//a.so" and load 5 is
+ * "dir/././///./a.so"; the text grows by two or three characters for
+ * each doubling of NUMBER, 193 at most.
  */
 std::string spellingForLoad(const std::filesystem::path& soPath, std::uint64_t number) {
   std::string text = soPath.has_parent_path() ? soPath.parent_path().string() : std::string(".");
-  for (; number != 0U; number >>= 1U) {
-    text += ((number & 1U) != 0U) ? "/./" : "/";
+  if (text.back() != '/') {
+    text += '/';
   }
-  text += '/';
+
+  std::uint64_t bit = 1U;
+  while ((number / bit) > 1U) {
+    bit <<= 1U;
+  }
+  const std::uint64_t HIGHEST = bit;
+  for (; bit != 0U; bit >>= 1U) {
+    text += (bit == HIGHEST) ? "./" : "/";
+    text += ((number & bit) != 0U) ? "./" : "/";
+  }
   text += soPath.filename().string();
   return text;
 }

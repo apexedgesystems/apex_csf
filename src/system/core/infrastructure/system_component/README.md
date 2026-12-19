@@ -414,7 +414,7 @@ protected:
 | ------------- | ----------------- | ----- | --------------------- |
 | `base/utst/`  | Unit tests        | 15    | Yes                   |
 | `core/utst/`  | Unit tests        | 17    | Yes                   |
-| `posix/utst/` | Unit tests        | 150   | Yes                   |
+| `posix/utst/` | Unit tests        | 157   | Yes                   |
 | `mcu/utst/`   | Unit tests        | 10    | Yes                   |
 | `posix/ptst/` | Performance tests | 11    | No (manual)           |
 
@@ -424,8 +424,9 @@ protected:
 - Tests verify lifecycle transitions, status codes, A/B staging, rollback
 - Tests verify the component log, the registry's instance limit, the task
   tables across reset, the transport link, the plugin loader's refusals
-  and its loads that follow one another from one path; the loader tests
-  open small libraries built beside them
+  and its loads that follow one another from one path, under one spelling
+  of it and under several; the loader tests open small libraries built
+  beside them
 - Tests verify IComponent interface contract across implementations
 - Tests verify PackedTprm archive extraction and entry lookup
 - Tests verify McuComponentBase lifecycle and registration

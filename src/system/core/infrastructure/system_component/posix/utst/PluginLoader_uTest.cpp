@@ -189,6 +189,106 @@ TEST(PluginLoaderTest, EveryLoadOfALongRunGetsTheFileThenAtThePath) {
   std::filesystem::remove_all(DIR);
 }
 
+/**
+ * @test A load through another spelling of a path opens the file now at
+ *       the path, while the library opened through the first spelling is
+ *       still loaded: "dir/./name" and then "dir/name" after the file was
+ *       replaced. The three rounds stand one load apart, so the first
+ *       load of a round has an even number above zero in one of them and
+ *       an odd number in another, whatever was loaded before the test.
+ */
+TEST(PluginLoaderTest, AnotherSpellingOfThePathGetsTheFileNowThere) {
+  const auto DIR = std::filesystem::temp_directory_path() /
+                   ("apex_plugin_loader_spell_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(DIR);
+  std::filesystem::create_directories(DIR);
+  const auto PATH = DIR / "Named_0.so";
+  const auto DOTTED = DIR / "." / "Named_0.so";
+  const auto ASIDE = DIR / "aside.so";
+
+  constexpr std::size_t ROUNDS = 3;
+  std::vector<PluginLoader> loaders(ROUNDS * 3U);
+  for (std::size_t round = 0; round < ROUNDS; ++round) {
+    PluginLoader& first = loaders[round * 3U];
+    PluginLoader& second = loaders[(round * 3U) + 1U];
+
+    std::filesystem::copy_file(pluginPath("SystemComponentTestPlugin_NamedFirst.so"), PATH);
+    ASSERT_EQ(first.load(DOTTED), 0) << first.lastError();
+    ASSERT_NE(first.component(), nullptr);
+    EXPECT_STREQ(first.component()->componentName(), "NamedFirst") << "round " << round;
+
+    std::filesystem::rename(PATH, ASIDE);
+    std::filesystem::copy_file(pluginPath("SystemComponentTestPlugin_NamedSecond.so"), PATH);
+    ASSERT_EQ(second.load(PATH), 0) << second.lastError();
+    ASSERT_NE(second.component(), nullptr);
+    EXPECT_STREQ(second.component()->componentName(), "NamedSecond") << "round " << round;
+    EXPECT_STREQ(first.component()->componentName(), "NamedFirst") << "round " << round;
+
+    std::filesystem::remove(PATH);
+    std::filesystem::remove(ASIDE);
+
+    // One load between the rounds.
+    PluginLoader& between = loaders[(round * 3U) + 2U];
+    std::filesystem::copy_file(pluginPath("SystemComponentTestPlugin_NamedFirst.so"), ASIDE);
+    ASSERT_EQ(between.load(ASIDE), 0) << between.lastError();
+    std::filesystem::remove(ASIDE);
+  }
+
+  loaders.clear();
+  std::filesystem::remove_all(DIR);
+}
+
+/**
+ * @test Over a run of loads that goes round the spellings of one path
+ *       (repeated separators, "." components, a directory entered and
+ *       left again, a symbolic link to the directory), with every earlier
+ *       library still loaded, each load gets the file then at the path.
+ */
+TEST(PluginLoaderTest, EverySpellingOfThePathGetsTheFileThenThere) {
+  constexpr std::size_t LOADS = 42;
+  const auto BASE = std::filesystem::temp_directory_path() /
+                    ("apex_plugin_loader_spellings_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(BASE);
+  const auto DIR = BASE / "bank";
+  std::filesystem::create_directories(DIR / "sub");
+  std::filesystem::create_directory_symlink(DIR, BASE / "link");
+  const auto PATH = DIR / "Named_0.so";
+  const std::array<std::string, 7> SPELLING = {
+      DIR.string() + "/Named_0.so",
+      DIR.string() + "/./Named_0.so",
+      DIR.string() + "//Named_0.so",
+      DIR.string() + "/.//./Named_0.so",
+      DIR.string() + "/././Named_0.so",
+      DIR.string() + "/sub/../Named_0.so",
+      (BASE / "link").string() + "/Named_0.so",
+  };
+  const std::array<std::filesystem::path, 2> HOME = {DIR / "first.so", DIR / "second.so"};
+  const std::array<const char*, 2> NAME = {"NamedFirst", "NamedSecond"};
+  std::filesystem::copy_file(pluginPath("SystemComponentTestPlugin_NamedFirst.so"), HOME[0]);
+  std::filesystem::copy_file(pluginPath("SystemComponentTestPlugin_NamedSecond.so"), HOME[1]);
+
+  std::vector<PluginLoader> loaders(LOADS);
+  for (std::size_t i = 0; i < LOADS; ++i) {
+    // The parity of the ones in I: the same for no two numbers a power of two apart.
+    std::size_t which = 0;
+    for (std::size_t bits = i; bits != 0U; bits >>= 1U) {
+      which ^= bits & 1U;
+    }
+    const std::size_t WHICH = which;
+    const std::string& spelling = SPELLING[i % SPELLING.size()];
+    std::filesystem::rename(HOME[WHICH], PATH);
+    const std::uint8_t RC = loaders[i].load(spelling);
+    std::filesystem::rename(PATH, HOME[WHICH]);
+    ASSERT_EQ(RC, 0) << "load " << i << " of " << spelling << ": " << loaders[i].lastError();
+    ASSERT_NE(loaders[i].component(), nullptr);
+    EXPECT_STREQ(loaders[i].component()->componentName(), NAME[WHICH])
+        << "load " << i << " of " << spelling;
+  }
+
+  loaders.clear();
+  std::filesystem::remove_all(BASE);
+}
+
 /** @test A file name with no directory is the file of that name in the working directory. */
 TEST(PluginLoaderTest, AFileNameAloneIsTakenFromTheWorkingDirectory) {
   const auto DIR = std::filesystem::temp_directory_path() /
