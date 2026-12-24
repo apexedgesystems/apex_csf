@@ -34,6 +34,11 @@ x-build-args: &build-args
   HOST_GID: ${HOST_GID}
   HOST_KERNEL: ${HOST_KERNEL:-}
 
+# The tools image: the `toolkeeper` service, whose two files toolkeeper writes
+# from toolkeeper.toml. The lint and base builds below start from it.
+include:
+  - docker/docker-compose.toolkeeper.yml
+
 services:
   # ============================================================================
   # Base image (build-only, not meant to be run directly)
@@ -44,6 +49,8 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: dev-base
+      additional_contexts:
+        tools: service:toolkeeper
       args:
         <<: *build-args
     profiles: ["build-only"]
@@ -64,8 +71,8 @@ services:
     privileged: true
     command: bash
 
-  # Lint tier: pre-commit, the tools its hooks call, and gitleaks, on the
-  # distro image alone (no C++ or CUDA compiler stack, no baked dependencies).
+  # Lint tier: toolkeeper and the tools toolkeeper.toml names, with make, on
+  # the tools image (no C++ or CUDA compiler stack, no baked dependencies).
   # The CI lint job runs `make format-check` and `make gitleaks` here.
   lint:
     <<: *common
@@ -74,6 +81,8 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: lint
+      additional_contexts:
+        tools: service:toolkeeper
       args:
         <<: *build-args
     command: bash

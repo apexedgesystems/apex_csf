@@ -443,6 +443,11 @@ check-ci-classify:
 	  fi; \
 	  rm -rf "$$scratch"; \
 	  [ $$fail -eq 0 ] || exit 1
+	@named=$$(echo docker/toolkeeper.Dockerfile | python3 "$(CI_CLASSIFY)" --dockerfiles 2>&1); \
+	  if ! printf '%s\n' "$$named" | grep -qxF 'docker/base.Dockerfile'; then \
+	    echo "[check-ci-classify] a change to the tools image does not rebuild the base file's images (rebuilt: [$$named])"; \
+	    exit 1; \
+	  fi
 	@out=$$(python3 "$(CI_CLASSIFY)" --check-crates < "$(CI_CLASSIFY_MISSED)" 2>&1); rc=$$?; \
 	  if [ $$rc -ne 1 ] || ! printf '%s\n' "$$out" | grep -qxF '[check-ci-crates] 4 crates, 2 missed'; then \
 	    printf '%s\n' "$$out"; \

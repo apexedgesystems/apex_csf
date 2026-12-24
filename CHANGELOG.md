@@ -307,6 +307,10 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- The format tools, their versions and the commit hook are stated in
+  `toolkeeper.toml` and run by toolkeeper in place of pre-commit. `make format`,
+  `make format-check` and `make PRE_COMMIT_INSTALL=yes prep` are unchanged; a
+  check no longer rewrites files or downloads tools.
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
   effect from the next step, and the layout and exported symbols of

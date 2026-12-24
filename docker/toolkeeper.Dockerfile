@@ -3,10 +3,10 @@
 # pass --build-arg TOOLKEEPER=<an image holding /toolkeeper>.
 ARG TOOLKEEPER=toolkeeper-source
 FROM rust:1.89-slim-bullseye AS toolkeeper-source
-RUN cargo install --locked --root /opt/build --git 'https://github.com/apexedgesystems/toolkeeper' --tag v0.1.0 toolkeeper \
+RUN cargo install --locked --root /opt/build --git 'https://github.com/apexedgesystems/toolkeeper' --rev 'd256c2cc66bf54653967ae9661075d279e727d77' toolkeeper \
  && mv /opt/build/bin/toolkeeper /toolkeeper
 FROM ${TOOLKEEPER} AS toolkeeper
-FROM node:22-bookworm-slim AS node
+FROM node:26.13.0-bookworm-slim AS node
 RUN npm install --global --prefix /opt/node \
       markdownlint-cli@0.42.0 \
       prettier@3.1.0
@@ -55,4 +55,4 @@ COPY --from=hadolint/hadolint:v2.14.0 /bin/hadolint /usr/local/bin/hadolint
 COPY --from=koalaman/shellcheck:v0.10.0 /bin/shellcheck /usr/local/bin/shellcheck
 COPY --from=mvdan/shfmt:v3.12.0 /bin/shfmt /usr/local/bin/shfmt
 COPY --from=toolkeeper /toolkeeper /usr/local/bin/toolkeeper
-# Project commands, not installed here: asan-ubsan, clippy, coverage-check, coverage-py, coverage-rust, debug, hardened, osv, pinned-deps, rtsan, semgrep, static, trivy, tsan, ubsan
+# Project commands, not installed here: pinned-deps, taplo, tools-image

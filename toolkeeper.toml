@@ -1,67 +1,69 @@
-# The tools Apex CSF checks itself with: which run, at which version, on
-# which files and in which tier. toolkeeper reads this file.
+# The tools Apex CSF formats and checks its files with: which run, at which
+# version, on which files and in which tier. toolkeeper reads this file. It
+# writes docker/toolkeeper.Dockerfile, the image every tool here is installed
+# in, and runs the tools for `make format`, `make format-check`, the commit
+# hook, `make gitleaks` and `make cppcheck`.
 
-# What the format tier reads: the same directories and root files the
-# pre-commit configuration names.
+# What the format tier reads: these directories and root files.
 include = [
     "src/**", "demos/**", "apps/**", "cmake/**", "mk/**", "docs/**", "docker/**", "tools/**", ".github/**",
     "CMakeLists.txt", "ExternalDependencies.cmake", "Makefile",
     "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SECURITY.md", "SUPPORT.md",
     "LICENSE*", "Dockerfile*",
-    ".pre-commit-config.yaml", ".cmake-format.yaml", ".clang-format", ".clang-tidy", ".hadolint.yaml",
+    ".cmake-format.yaml", ".clang-format", ".clang-tidy", ".hadolint.yaml",
     ".markdownlint.yaml", ".flake8", ".gitignore", "toolkeeper.toml",
 ]
 exclude = ["**/.auto/**", "**/compile_commands.json"]
 
 [tiers]
-commit  = "at each commit, on the staged files"
-format  = "formatters and linters that read files: what `make format-check` runs"
-gate    = "every pull request"
-nightly = "07:00 UTC on main"
-manual  = "run by hand"
+commit = "at each commit, on the staged files"
+format = "formatters and linters that read files: what `make format-check` runs"
 
-# The git hooks `toolkeeper install-hooks` writes, and the tier each runs.
+# The git hook `toolkeeper install-hooks` writes, and the tier it runs.
 [hooks]
 pre-commit = "commit"
 
+# toolkeeper is built into the image from this commit of its repository.
 [image]
-name = "apex-tools"
+name = "apex.tools"
 dir  = "docker"
+node           = "26.13.0-bookworm-slim"
+toolkeeper_rev = "d256c2cc66bf54653967ae9661075d279e727d77"
 
 # --- Formatters and linters (catalogue tools, run on files) --------------
 
 [tool.clang-format]
 version = "21"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 # The Rust tools' workspace; the version is the toolchain's.
 [tool.cargo-fmt]
 version = "1.98"
 args    = ["--manifest-path", "tools/Cargo.toml"]
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.cmake-format]
 version = "0.6.13"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.cmake-lint]
 version = "0.6.13"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.black]
 version = "24.8.0"
 args    = ["--line-length=100"]
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.isort]
 version = "7.0.0"
 args    = ["--profile=black", "--line-length=100"]
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.flake8]
 version = "7.1.1"
 with    = ["flake8-bugbear", "flake8-comprehensions"]
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.mypy]
 version = "1.14.1"
@@ -71,141 +73,109 @@ args    = [
     "--explicit-package-bases", "--disable-error-code=attr-defined", "--disable-error-code=return-value",
     "--disable-error-code=var-annotated", "--disable-error-code=assignment",
 ]
-tiers   = ["format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.prettier]
 version = "3.1.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
+# Reports only: `make format` leaves a Markdown file's wording and list markers
+# to prettier, so --fix runs the check.
 [tool.markdownlint]
 version = "0.42.0"
 config  = ".markdownlint.yaml"
-tiers   = ["commit", "format", "gate"]
+fix     = ["{files}"]
+tiers   = ["commit", "format"]
 
 [tool.shfmt]
 version = "3.12.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.shellcheck]
 version = "0.10.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.hadolint]
 version = "2.14.0"
 config  = ".hadolint.yaml"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.check-json]
 version = "5.0.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.check-toml]
 version = "5.0.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.check-xml]
 version = "5.0.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.check-yaml]
 version = "5.0.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.check-docstring-first]
 version = "5.0.0"
-tiers   = ["commit", "format", "gate"]
+tiers   = ["commit", "format"]
 
 [tool.trailing-whitespace]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
 [tool.mixed-line-ending]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
 # What git's index says about the tree.
 [tool.check-added-large-files]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
 [tool.check-merge-conflict]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
 [tool.check-symlinks]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
 [tool.forbid-submodules]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
 [tool.forbid-new-submodules]
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
+# --- Run by name: `make cppcheck` and `make gitleaks` ---------------------
+
+# Advisory: it reports and does not fail. build/ is left out. The MISRA
+# addon is not used: it implements MISRA C 2012, which is noise against
+# this C++23 code.
 [tool.cppcheck]
-args       = ["--std=c++23", "--language=c++", "--suppress=missingInclude", "--suppress=missingIncludeSystem", "--suppress=unmatchedSuppression", "--suppress=syntaxError"]
-files      = ["src/**/*.cpp", "src/**/*.cc"]
-tiers      = ["nightly"]
-on_finding = "report"
+files = []
+run = [
+    "cppcheck", "--enable=warning,style,performance,portability", "--std=c++23", "--language=c++",
+    "--inline-suppr", "--quiet", "--suppress=missingInclude", "--suppress=missingIncludeSystem",
+    "--suppress=unmatchedSuppression", "--suppress=syntaxError", "-i", "build", "src",
+]
 
+# The repository's history, not only the working tree. Clean through the
+# .gitleaks.toml allowlist (crypto test vectors), which gitleaks reads from
+# the scanned directory.
 [tool.gitleaks]
 version = "8.30.1"
-config  = ".gitleaks.toml"
-tiers   = ["gate", "nightly"]
+run     = ["gitleaks", "detect", "--source", ".", "--no-banner", "--redact"]
 
 # --- The project's own commands, in the same tiers -----------------------
 
 [tool.pinned-deps]
 run   = "bash scripts/check-pinned-deps.sh"
-tiers = ["commit", "format", "gate"]
+tiers = ["commit", "format"]
 
-[tool.static]
-run   = "make static"
-tiers = ["gate", "nightly"]
+# The image files are written from this manifest: stale ones fail here.
+[tool.tools-image]
+run   = "toolkeeper image --check"
+tiers = ["commit", "format"]
 
-[tool.clippy]
-run   = "make clippy"
-tiers = ["gate", "nightly"]
-
-[tool.asan-ubsan]
-run   = "make asan-ubsan"
-tiers = ["gate", "nightly"]
-
-[tool.ubsan]
-run   = "make ubsan"
-tiers = ["nightly"]
-
-[tool.tsan]
-run   = "make tsan"
-tiers = ["nightly"]
-
-[tool.rtsan]
-run   = "make rtsan"
-tiers = ["nightly"]
-
-[tool.hardened]
-run   = "make hardened"
-tiers = ["nightly"]
-
-[tool.debug]
-run   = "make debug"
-tiers = ["nightly"]
-
-[tool.coverage-check]
-run   = "make coverage-check"
-tiers = ["nightly"]
-
-[tool.coverage-rust]
-run   = "make coverage-rust"
-tiers = ["nightly"]
-
-[tool.coverage-py]
-run   = "make coverage-py"
-tiers = ["nightly"]
-
-[tool.trivy]
-run   = "make trivy SCAN_GATE=1"
-tiers = ["nightly"]
-
-[tool.osv]
-run   = "make osv SCAN_GATE=1"
-tiers = ["nightly"]
-
-[tool.semgrep]
-run   = "make semgrep SCAN_GATE=1"
-tiers = ["nightly"]
+# Formats TOML where taplo is installed, and passes where it is not.
+[tool.taplo]
+files = ["*.toml"]
+run   = ["sh", "-c", 'command -v taplo >/dev/null 2>&1 || { echo "taplo not found, skipping"; exit 0; }; taplo fmt --check "$@"', "taplo", "{files}"]
+fix   = ["-c", 'command -v taplo >/dev/null 2>&1 || { echo "taplo not found, skipping"; exit 0; }; taplo fmt "$@"', "taplo", "{files}"]
+tiers = ["commit", "format"]

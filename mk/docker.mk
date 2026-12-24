@@ -351,7 +351,7 @@ docker-disk-usage:
 
 docker-lint:
 	$(call log,docker,Running hadolint on all Dockerfiles)
-	@find docker -name "*.Dockerfile" -exec hadolint {} \;
+	@toolkeeper run --tool hadolint
 
 docker-validate: docker-lint
 	$(call log,docker,Validating docker compose configuration)

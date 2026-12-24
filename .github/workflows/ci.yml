@@ -94,8 +94,8 @@ jobs:
     name: Lint and secret scan
     needs: changes
     runs-on: ubuntu-24.04
-    # Runs in the lint image: pre-commit, the tools its hooks call and
-    # gitleaks, with no C++ or CUDA compiler stack and no baked dependency.
+    # Runs in the lint image: toolkeeper and the tools toolkeeper.toml names,
+    # with no C++ or CUDA compiler stack and no baked dependency.
     # It is rebuilt only when an image definition changed (`images`), and that
     # rebuild is of the lint stage alone, so a lock bump leaves the job on
     # the pulled image and a Dockerfile change costs it one small stage.
