@@ -4,11 +4,13 @@
  * @file ComponentQueues.hpp
  * @brief Per-component queue pairs for async command/telemetry routing.
  *
- * Each component gets a dedicated pair of queues:
- * - cmdInbox: MPMC queue (multiple producers: EXTERNAL_IO + TASK_EXEC threads)
- * - tlmOutbox: MPMC queue (producers: any TASK_EXEC task posting for the component, which
- *   under the multi-thread scheduler is more than one thread: the telemetry manager posts
- *   with a subscribed component's UID from its own task; one consumer: the interface's drain)
+ * Each component gets a dedicated pair of queues, each with several producers and one consumer:
+ * - cmdInbox: producers are the EXTERNAL_IO and TASK_EXEC threads; the consumer is the
+ *   interface's command drain
+ * - tlmOutbox: producers are any TASK_EXEC task posting for the component, which under the
+ *   multi-thread scheduler is more than one thread (the telemetry manager posts with a
+ *   subscribed component's UID from its own task); the consumer is the interface's
+ *   telemetry drain
  *
  * This decouples network I/O timing from scheduler-driven component execution.
  *
@@ -39,7 +41,7 @@ inline constexpr std::size_t DEFAULT_TLM_QUEUE_CAPACITY = 64;
 
 /**
  * @struct ComponentQueues
- * @brief RT-safe queue pair for a single component.
+ * @brief Queue pair for a single component.
  *
  * Message Flow:
  * 1. Interface receives APROTO command, allocates MessageBuffer, pushes pointer to cmdInbox
@@ -57,12 +59,21 @@ inline constexpr std::size_t DEFAULT_TLM_QUEUE_CAPACITY = 64;
  * Ownership:
  * - cmdInbox: Interface allocates -> pushes -> pops -> releases
  * - tlmOutbox: Interface allocates -> pushes -> pops -> releases
+ *
+ * Consumers: each queue is popped by one ApexInterface drain, on the one thread that runs it:
+ * cmdInbox by drainCommandsToComponents(), tlmOutbox by drainTelemetryOutboxes(). The drains
+ * pop with LockFreeQueue::tryPopSoleConsumer(), which is correct only while nothing else
+ * pops the queue. No other thread may pop either queue while its drain can run, and that
+ * covers a holder of the pointer ApexInterface::getQueues() returns.
+ *
+ * @note RT-DEPENDS: a push is LockFreeQueue::tryPush(), which repeats its claim while other
+ *       producers push to the same queue. The drains' pop is RT-safe (LockFreeQueue.hpp).
  */
 struct ComponentQueues {
   apex::concurrency::LockFreeQueue<MessageBuffer*>
-      cmdInbox; ///< MPMC: EXTERNAL_IO + TASK_EXEC producers.
+      cmdInbox; ///< EXTERNAL_IO and TASK_EXEC producers; the command drain consumes.
   apex::concurrency::LockFreeQueue<MessageBuffer*>
-      tlmOutbox; ///< MPMC: TASK_EXEC producers, the interface's drain consumes.
+      tlmOutbox; ///< TASK_EXEC producers; the telemetry drain consumes.
 
   /**
    * @brief Construct queue pair with specified capacities.
@@ -91,7 +102,8 @@ struct ComponentQueues {
  * component registration (before freeze). After freeze, queue allocation
  * is disabled and only queue operations are allowed.
  *
- * @note Thread safety: Allocation is NOT RT-safe, queue operations ARE RT-safe.
+ * @note Allocation is NOT RT-safe. The queues' own operations carry the labels
+ *       ComponentQueues gives them.
  */
 class QueueManager {
 public:

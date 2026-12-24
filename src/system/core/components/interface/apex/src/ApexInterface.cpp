@@ -832,7 +832,7 @@ bool ApexInterface::postInternalCommand(std::uint32_t srcFullUid, std::uint32_t 
   }
   buf->length = payload.size();
 
-  // Push pointer to cmdInbox (RT-safe, lock-free).
+  // Push the pointer to cmdInbox: no lock, no allocation.
   const bool success = queues->cmdInbox.tryPush(buf);
   if (success) {
     stats_.internalCommandsSent.fetch_add(1U, std::memory_order_relaxed);
@@ -871,7 +871,7 @@ bool ApexInterface::postInternalTelemetry(std::uint32_t srcFullUid, std::uint16_
   }
   buf->length = payload.size();
 
-  // Push pointer to tlmOutbox (RT-safe, lock-free).
+  // Push the pointer to tlmOutbox: no lock, no allocation.
   const bool success = queues->tlmOutbox.tryPush(buf);
   if (success) {
     stats_.internalTelemetrySent.fetch_add(1U, std::memory_order_relaxed);

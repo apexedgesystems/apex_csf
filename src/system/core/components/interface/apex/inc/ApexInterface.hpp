@@ -146,6 +146,8 @@ public:
    * @param fullUid Component's fullUid.
    * @return Pointer to queues, or nullptr if not found.
    * @note RT-safe.
+   * @note The pointer is for posting and for reading the queues' state. Each queue has one
+   *       consumer, the drain that pops it; nothing else may pop it (ComponentQueues).
    */
   [[nodiscard]] ComponentQueues* getQueues(std::uint32_t fullUid) noexcept {
     return queueMgr_.get(fullUid);
@@ -159,7 +161,13 @@ public:
 
   /**
    * @brief Drain telemetry from all component outboxes and transmit.
-   * @note RT-safe. Call periodically (e.g., during pollSockets).
+   * @note Call from the external-I/O thread only, where pollSockets() runs. The drain is
+   *       the outboxes' one consumer and uses that thread's encode scratch and its frame
+   *       counter; no other thread may pop an outbox while it can run.
+   * @note RT-DEPENDS: no lock and no allocation. It runs until every outbox is empty, so
+   *       the outboxes' capacity bounds its work only while no producer refills one. Each
+   *       message is a pop, an encode into fixed scratch, enqueueTxMessage() and a
+   *       BufferPool::release() (BufferPool.hpp, RT-Safety).
    */
   void drainTelemetryOutboxes() noexcept;
 
@@ -171,6 +179,8 @@ public:
    * production side of the TX pipe). Executed commands cross back on
    * a pool-buffer outbox: this drain pops, emits, and releases.
    * @note Call from the external-I/O cycle (pollSockets path).
+   * @note RT-DEPENDS: no lock and no allocation; per completed command a queue pop, a frame
+   *       encode, enqueueTxMessage() and a BufferPool::release() (BufferPool.hpp, RT-Safety).
    */
   void drainCompletionFrames() noexcept;
 
@@ -178,8 +188,15 @@ public:
    * @brief Process pending commands for all registered components.
    * @param maxPerComponent Maximum commands to process per component (0 = unlimited).
    * @return Total number of commands processed across all components.
-   * @note RT-safe. Call at start of scheduler tick before task execution.
-   * @note Each component's processCommandQueue() is called via registry iteration.
+   * @note Call from the thread that owns component dispatch only: at the start of the
+   *       scheduler tick, before task execution, and in the startup flush before the first
+   *       tick. The drain is the inboxes' one consumer; no other thread may pop an inbox
+   *       while it can run.
+   * @note RT-DEPENDS: on the components. Each command runs its component's handleCommand()
+   *       here, with a response vector the handler may grow on the heap. The drain's own
+   *       work per command is a pop, at most one completion push and one
+   *       BufferPool::release() (BufferPool.hpp, RT-Safety). With maxPerComponent 0 an inbox
+   *       is drained until it is empty, however long its producers keep it filled.
    */
   std::size_t drainCommandsToComponents(std::size_t maxPerComponent = 0) noexcept;
 

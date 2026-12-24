@@ -130,7 +130,9 @@ public:
    *        This handles accepting new TCP connections, readable/writable I/O, and will invoke the
    *        derived hooks (processBytesRx/Tx) via registered callbacks.
    * @param timeoutMs Poll timeout per server tick (ms).
-   * @note RT-safe: No allocation; bounded poll + callback dispatch.
+   * @note NOT RT-safe: socket system calls. Each server waits up to timeoutMs for events,
+   *       then reads and writes without blocking, and a TCP server takes its client lock to
+   *       write. Meant for the external-I/O thread.
    */
   void pollSockets(int timeoutMs) noexcept;
 
@@ -139,7 +141,7 @@ public:
    *        Same semantics as pollSockets() but scoped to a single server.
    * @param serverId Server index.
    * @param timeoutMs Poll timeout (ms).
-   * @note RT-safe: No allocation; bounded poll + callback dispatch.
+   * @note NOT RT-safe: as pollSockets().
    */
   void pollSocket(std::uint8_t serverId, int timeoutMs) noexcept;
 
@@ -147,7 +149,8 @@ public:
 
   /**
    * @brief Pop one decoded RX message from a server pipe.
-   * @note RT-safe: Lock-free SPSC pop.
+   * @note RT-DEPENDS: an SPSC pop with no lock. The message's storage moves into outMsg,
+   *       and the storage outMsg held before is freed.
    */
   [[nodiscard]] bool popRxMessage(std::uint8_t serverId,
                                   std::vector<std::uint8_t>& outMsg) noexcept;

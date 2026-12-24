@@ -30,7 +30,7 @@ External command/telemetry interface for bidirectional communication with ground
 | `InterfaceBase`         | Abstract socket management, RX/TX pipes     | Partial |
 | `ApexInterface`         | Concrete APROTO implementation with routing | Partial |
 | `BufferPool`            | Lock-free buffer pool                       | Depends |
-| `ComponentQueues`       | Per-component lock-free queue pairs         | Yes     |
+| `ComponentQueues`       | Per-component lock-free queue pairs         | Depends |
 | `MessageBuffer`         | Zero-copy message buffer with refcount      | Depends |
 | `ApexInterfaceTunables` | Configuration struct (host, port, framing)  | Yes     |
 | `Status`                | Typed status codes                          | Yes     |
@@ -80,7 +80,7 @@ iface.pollSockets(10);  // 10ms timeout
 | Raw TCP/UDP socket management                              | No -- use `protocols/network/tcp` or `udp` directly       |
 | Serial/UART communication                                  | No -- use `protocols/serial/uart`                         |
 
-**Design intent:** External communication component for the executive. Single TCP socket with APROTO protocol, configurable framing (SLIP/COBS), lock-free queue routing to registered components. All runtime operations (poll, drain, route) are RT-safe.
+**Design intent:** External communication component for the executive. Single TCP socket with APROTO protocol, configurable framing (SLIP/COBS), lock-free queue routing to registered components. Runtime posts and drains take no lock and allocate no queue or buffer storage; how long they take depends on queue and pool contention, on the components' command handlers and, for the poll, on socket I/O. The RT-Safety Summary gives each operation's label.
 
 ---
 
@@ -311,7 +311,7 @@ The interface uses a zero-copy architecture with pointer-based queues:
 
 **BufferPool**: Lock-free buffer pool with pre-allocated buffers and one free bit per buffer. `acquire()` and `release()` take no lock and allocate nothing. `release()` returns a held buffer with one atomic update that cannot be refused, so a buffer is never lost to what other threads are doing, and the pool adds no loop of its own; a pointer that is not one of the pool's buffers is refused with `false` in every build before anything is read or written through it: how long that update takes depends on the target and the build (`BufferPool.hpp`, Atomic updates); `acquire()` retries only when another thread took or returned a buffer of the same 64-buffer word, with no per-caller retry bound. Which free buffer `acquire()` returns is unspecified.
 
-**Pointer-based queues**: queues of `MessageBuffer*` instead of copying large structs. A component's command inbox and telemetry outbox both take several producers: under the multi-thread scheduler more than one task can post for the same component.
+**Pointer-based queues**: queues of `MessageBuffer*` instead of copying large structs. A component's command inbox and telemetry outbox both take several producers: under the multi-thread scheduler more than one task can post for the same component. Each has one consumer, the drain that pops it: `drainCommandsToComponents()` on the thread that owns component dispatch, `drainTelemetryOutboxes()` on the external I/O thread. Nothing else may pop either queue while its drain can run, the holder of a `getQueues()` pointer included.
 
 **Interface-owned lifecycle**: ApexInterface manages all buffer allocation/release.
 
@@ -334,15 +334,28 @@ iface.postInternalCommand(targetUid, opcode, payload);  // Interface allocates b
 
 ### RT-Safety Summary
 
-| Operation                     | RT-Safe | Notes                               |
-| ----------------------------- | ------- | ----------------------------------- |
-| `configure()`                 | No      | Network setup, allocations          |
-| `shutdown()`                  | No      | Tears down servers                  |
-| `pollSockets()`               | Yes     | Bounded work per call               |
-| `allocateQueues()`            | No      | Before freeze only                  |
-| `getQueues()`                 | Yes     | O(1) lookup                         |
-| `drainTelemetryOutboxes()`    | Yes     | Lock-free queue operations          |
-| `drainCommandsToComponents()` | Yes     | Lock-free, calls component handlers |
+| Operation                     | RT-Safe | Notes                              |
+| ----------------------------- | ------- | ---------------------------------- |
+| `configure()`                 | No      | Network setup, allocations         |
+| `shutdown()`                  | No      | Tears down servers                 |
+| `pollSockets()`               | No      | Socket system calls                |
+| `allocateQueues()`            | No      | Before freeze only                 |
+| `getQueues()`                 | Yes     | O(1) lookup                        |
+| `postInternalCommand()`       | Depends | Pool acquire and queue push        |
+| `postInternalTelemetry()`     | Depends | Pool acquire and queue push        |
+| `drainTelemetryOutboxes()`    | Depends | Runs until the outboxes are empty  |
+| `drainCompletionFrames()`     | Depends | Pool release per completed command |
+| `drainCommandsToComponents()` | Depends | Runs the component handlers        |
+
+"Depends" is the RT-DEPENDS label of the headers. The operations marked Yes
+or Depends take no lock of their own and allocate no queue or buffer storage. A
+post repeats its pool acquire and its queue push while other posters contend
+for the same pool or queue. A drain's work grows with the messages waiting,
+and each message ends in a `BufferPool::release()`, whose bound is the
+target's bound on one atomic update (`BufferPool.hpp`, Atomic updates). The
+command drain also runs each component's `handleCommand()`, which may grow
+its response on the heap. `pollSockets()` waits for socket events up to its
+timeout, then reads and writes without blocking.
 
 ### Dedicated Component Log
 

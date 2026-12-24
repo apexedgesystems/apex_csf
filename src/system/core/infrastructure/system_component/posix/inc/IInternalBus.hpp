@@ -37,7 +37,11 @@ namespace system_component {
  *   - Components call postInternalCommand() to send messages to other components.
  *   - Components call postInternalTelemetry() to send telemetry to external interface.
  *
- * @note RT-safe: Implementations must ensure methods are RT-safe (lock-free queues).
+ * @note Required of an implementation: every method is callable from a task inside the
+ *       frame, so it takes no lock, allocates nothing and makes no system call.
+ * @note ApexInterface meets that and is RT-DEPENDS, not RT-safe: its buffer acquire and its
+ *       queue push repeat while other posters contend for the same pool or queue
+ *       (ApexInterface.hpp).
  */
 class IInternalBus {
 public:
@@ -50,7 +54,7 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload.
    * @return true if queued successfully, false if queue full or component not found.
-   * @note RT-safe: Lock-free queue push, no allocation.
+   * @note Required of an implementation: no lock, no allocation, no system call.
    * @note Message is routed directly to target component's cmdInbox.
    * @note Target component receives message via handleCommand() on next tick.
    */
@@ -64,7 +68,7 @@ public:
    * @param opcode Telemetry opcode.
    * @param payload Telemetry payload.
    * @return true if queued successfully, false if queue full.
-   * @note RT-safe: Lock-free queue push, no allocation.
+   * @note Required of an implementation: no lock, no allocation, no system call.
    * @note Telemetry is broadcast to external socket clients.
    */
   [[nodiscard]] virtual bool
@@ -78,7 +82,8 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload (shared read-only by all recipients).
    * @return Number of components successfully queued.
-   * @note RT-safe: Lock-free operations, zero-copy (single buffer, refcounted).
+   * @note Required of an implementation: no lock, no allocation, no system call. Zero-copy
+   *       (single buffer, refcounted).
    * @note Recipients receive read-only access; must copy if persistence needed.
    */
   [[nodiscard]] virtual std::size_t
@@ -92,7 +97,7 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload (shared read-only by all recipients).
    * @return Number of components successfully queued.
-   * @note RT-safe: Lock-free operations, zero-copy.
+   * @note Required of an implementation: no lock, no allocation, no system call. Zero-copy.
    * @note Excludes source component from recipients.
    */
   [[nodiscard]] virtual std::size_t

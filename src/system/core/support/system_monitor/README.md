@@ -224,7 +224,7 @@ and FD count.
 | `seeker_memory`                | Private            | Memory statistics                |
 | `seeker_system`                | Private            | Kernel info, process limits      |
 | `seeker_timing`                | Private            | Clock source, timer config       |
-| `seeker_helpers`               | Private            | RT-safe file reads               |
+| `seeker_helpers`               | Private            | System file reads                |
 | `seeker_gpu`                   | Private (optional) | GPU telemetry (CUDA builds)      |
 | `utilities_helpers`            | Private            | TPRM binary loading              |
 | `fmt`                          | Private            | Log formatting                   |
