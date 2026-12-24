@@ -9,6 +9,7 @@
 
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
 #include "src/utilities/concurrency/utst/support/MoveTracking.hpp"
+#include "src/utilities/concurrency/utst/support/QueueAccess.hpp"
 #include "src/utilities/concurrency/utst/support/Crew.hpp"
 #include "src/utilities/concurrency/utst/support/SizeReader.hpp"
 #include "src/utilities/concurrency/utst/support/Waiting.hpp"
@@ -29,6 +30,7 @@
 #include <vector>
 
 using apex::concurrency::LockFreeQueue;
+using apex::concurrency::LockFreeQueueTestAccess;
 using apex::concurrency::test::Crew;
 using apex::concurrency::test::CrewState;
 using apex::concurrency::test::readSizeFromAThirdThread;
@@ -543,6 +545,26 @@ TEST_F(LockFreeQueueTest, PopFindsNothingBehindACellAProducerStillHolds) {
     ASSERT_TRUE(crew->queue.tryPop(out));
     EXPECT_EQ(out.value, i);
   }
+}
+
+/** @test The white-box claim that other suites stop a producer with claims nothing from a full
+ * ring or a closed one, and what it stores is popped in the order it was claimed. */
+TEST_F(LockFreeQueueTest, TestAccessClaimIsRefusedByAFullOrClosedRing) {
+  LockFreeQueue<int> queue(2);
+  ASSERT_TRUE(queue.tryPush(1));
+  const LockFreeQueueTestAccess::Claim HELD = LockFreeQueueTestAccess::claim(queue);
+  ASSERT_TRUE(HELD);
+  EXPECT_FALSE(LockFreeQueueTestAccess::claim(queue)) << "a claim came from a full ring";
+
+  LockFreeQueueTestAccess::store(queue, HELD, 2);
+  int out = 0;
+  ASSERT_TRUE(queue.tryPop(out));
+  EXPECT_EQ(out, 1);
+  ASSERT_TRUE(queue.tryPop(out));
+  EXPECT_EQ(out, 2);
+
+  EXPECT_TRUE(queue.close());
+  EXPECT_FALSE(LockFreeQueueTestAccess::claim(queue)) << "a claim came from a closed ring";
 }
 
 /* ----------------------------- Index Wrap Tests ----------------------------- */
