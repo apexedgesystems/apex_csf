@@ -1156,6 +1156,24 @@ TEST(DataWatchpoint, WatchFunctionStopsAtTheDatumsLength) {
   EXPECT_GT(applyWatchFunction(wp, BYTES.data(), 8), 0.0);
 }
 
+/** @test The typed read stops at the datum's length by itself, at every width. */
+TEST(DataWatchpoint, TypedReadStopsAtTheDatumsLength) {
+  using system_core::data::detail::extractDouble;
+
+  // Every byte set, so a read of any width that happened would not give zero.
+  const std::array<std::uint8_t, 8> BYTES{0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01};
+  const std::array<WatchDataType, 11> TYPES{
+      WatchDataType::UINT8,   WatchDataType::UINT16,  WatchDataType::UINT32, WatchDataType::UINT64,
+      WatchDataType::INT8,    WatchDataType::INT16,   WatchDataType::INT32,  WatchDataType::INT64,
+      WatchDataType::FLOAT32, WatchDataType::FLOAT64, WatchDataType::RAW};
+  for (const WatchDataType TYPE : TYPES) {
+    // RAW has no width of its own and reads one byte.
+    const std::size_t WIDTH = (TYPE == WatchDataType::RAW) ? 1U : dataTypeSize(TYPE);
+    EXPECT_EQ(extractDouble(BYTES.data(), WIDTH - 1, TYPE), 0.0) << static_cast<int>(TYPE);
+    EXPECT_NE(extractDouble(BYTES.data(), WIDTH, TYPE), 0.0) << static_cast<int>(TYPE);
+  }
+}
+
 /** @test A flicker shorter than the debounce never dispatches: each false restarts the run. */
 TEST(DataWatchpoint, DebounceFlickerNeverFires) {
   DataWatchpoint wp{};

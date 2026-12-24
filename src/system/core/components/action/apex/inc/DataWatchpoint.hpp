@@ -322,63 +322,51 @@ struct DataWatchpoint {
 namespace detail {
 
 /**
+ * @brief One value of type T from the front of a datum, as a double.
+ * @return The value; 0.0 for a datum shorter than T.
+ * @note RT-safe: O(1).
+ *
+ * The length is checked beside the read, where the width is the type's own,
+ * so the read stays inside the datum whatever path reached it.
+ */
+template <typename T>
+[[nodiscard]] inline double readAsDouble(const std::uint8_t* data, std::size_t dataLen) noexcept {
+  T value{};
+  if (dataLen >= sizeof(T)) {
+    std::memcpy(&value, data, sizeof(T));
+  }
+  return static_cast<double>(value);
+}
+
+/**
  * @brief Extract a double from raw bytes based on WatchDataType.
+ * @return The value; 0.0 for a datum shorter than the type. RAW reads one byte.
  * @note RT-safe: O(1).
  */
-[[nodiscard]] inline double extractDouble(const std::uint8_t* data, WatchDataType type) noexcept {
+[[nodiscard]] inline double extractDouble(const std::uint8_t* data, std::size_t dataLen,
+                                          WatchDataType type) noexcept {
   switch (type) {
-  case WatchDataType::UINT8: {
-    std::uint8_t v;
-    std::memcpy(&v, data, 1);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::UINT16: {
-    std::uint16_t v;
-    std::memcpy(&v, data, 2);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::UINT32: {
-    std::uint32_t v;
-    std::memcpy(&v, data, 4);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::UINT64: {
-    std::uint64_t v;
-    std::memcpy(&v, data, 8);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT8: {
-    std::int8_t v;
-    std::memcpy(&v, data, 1);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT16: {
-    std::int16_t v;
-    std::memcpy(&v, data, 2);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT32: {
-    std::int32_t v;
-    std::memcpy(&v, data, 4);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT64: {
-    std::int64_t v;
-    std::memcpy(&v, data, 8);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::FLOAT32: {
-    float v;
-    std::memcpy(&v, data, 4);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::FLOAT64: {
-    double v;
-    std::memcpy(&v, data, 8);
-    return v;
-  }
+  case WatchDataType::UINT8:
   case WatchDataType::RAW:
-    return static_cast<double>(data[0]);
+    return readAsDouble<std::uint8_t>(data, dataLen);
+  case WatchDataType::UINT16:
+    return readAsDouble<std::uint16_t>(data, dataLen);
+  case WatchDataType::UINT32:
+    return readAsDouble<std::uint32_t>(data, dataLen);
+  case WatchDataType::UINT64:
+    return readAsDouble<std::uint64_t>(data, dataLen);
+  case WatchDataType::INT8:
+    return readAsDouble<std::int8_t>(data, dataLen);
+  case WatchDataType::INT16:
+    return readAsDouble<std::int16_t>(data, dataLen);
+  case WatchDataType::INT32:
+    return readAsDouble<std::int32_t>(data, dataLen);
+  case WatchDataType::INT64:
+    return readAsDouble<std::int64_t>(data, dataLen);
+  case WatchDataType::FLOAT32:
+    return readAsDouble<float>(data, dataLen);
+  case WatchDataType::FLOAT64:
+    return readAsDouble<double>(data, dataLen);
   }
   return 0.0;
 }
@@ -398,10 +386,11 @@ namespace detail {
  */
 [[nodiscard]] inline bool watchFunctionInputFits(const DataWatchpoint& wp, const std::uint8_t* data,
                                                  std::size_t dataLen) noexcept {
-  const std::size_t FIELDS =
-      (wp.function == WatchFunction::MAGNITUDE && wp.magnitudeFields > 0) ? wp.magnitudeFields : 1U;
-  const std::size_t NEEDED = static_cast<std::size_t>(dataTypeSize(wp.dataType)) * FIELDS;
-  return data != nullptr && dataLen != 0 && dataLen >= NEEDED;
+  const std::size_t WIDTH = dataTypeSize(wp.dataType);
+  if (data == nullptr || dataLen == 0 || dataLen < WIDTH) {
+    return false;
+  }
+  return wp.function != WatchFunction::MAGNITUDE || dataLen >= WIDTH * wp.magnitudeFields;
 }
 
 /**
@@ -427,7 +416,7 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
     return 0.0;
   }
 
-  const double CURRENT = detail::extractDouble(data, wp.dataType);
+  const double CURRENT = detail::extractDouble(data, dataLen, wp.dataType);
 
   switch (wp.function) {
   case WatchFunction::NONE:
@@ -459,7 +448,7 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
         (wp.magnitudeFields > 0) ? wp.magnitudeFields : static_cast<std::uint8_t>(1);
     for (std::uint8_t f = 0; f < FIELDS; ++f) {
       const std::size_t OFFSET = static_cast<std::size_t>(f) * FIELD_SIZE;
-      const double V = detail::extractDouble(data + OFFSET, wp.dataType);
+      const double V = detail::extractDouble(data + OFFSET, dataLen - OFFSET, wp.dataType);
       sumSq += V * V;
     }
     // Fast inverse sqrt approximation for RT, or just use sqrt
