@@ -5,7 +5,8 @@
  * @brief What can be learned about a thread from outside the code under test:
  *        the CPUs it may run on and its name, which a task or thread body
  *        records about itself, and whether it is asleep in a futex wait on a
- *        given object, read from the kernel's record of its system call.
+ *        given object, or on which word one thread is, read from the kernel's
+ *        record of its system call.
  */
 
 #include <array>
@@ -23,6 +24,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 namespace apex {
 namespace concurrency {
@@ -155,6 +157,26 @@ inline int threadsAsleepIn(const void* object, std::size_t size,
     }
   }
   return readable ? asleep : -1;
+}
+
+/// The calling thread's kernel thread id, which futexWordOf() takes.
+inline long threadIdHere() noexcept { return ::syscall(SYS_gettid); }
+
+/// The address of the word that thread `tid` of this process is in a futex system call on, read
+/// from its /proc syscall record. 0 when the thread is not in one or the record cannot be read.
+/// A thread that stays on one word from one look to the next is asleep on it; a thread that
+/// only contends for a lock does not stay.
+inline std::uintptr_t futexWordOf(long tid) {
+  std::ifstream record("/proc/self/task/" + std::to_string(tid) + "/syscall");
+  std::string line;
+  unsigned long long number = 0;
+  unsigned long long address = 0;
+  if (!std::getline(record, line) ||
+      std::sscanf(line.c_str(), "%llu %llx", &number, &address) != 2 ||
+      number != static_cast<unsigned long long>(SYS_futex)) {
+    return 0;
+  }
+  return static_cast<std::uintptr_t>(address);
 }
 
 } // namespace test
