@@ -64,13 +64,17 @@ using apex::concurrency::perf::measureContended;
 
 namespace {
 
+/// The component the codec and pipeline cases address their packets to.
+constexpr std::uint32_t PACKET_UID = 0x006500;
+
 /// Build a valid APROTO packet with payload into buf. Returns bytes written.
 inline std::size_t buildTestPacket(std::uint8_t* buf, std::size_t bufSize,
                                    const std::uint8_t* payload, std::size_t payloadLen) {
   aproto::AprotoHeader hdr =
-      aproto::buildHeader(0x006500, 0x0001, 0, static_cast<std::uint16_t>(payloadLen));
+      aproto::buildHeader(PACKET_UID, 0x0001, 0, static_cast<std::uint16_t>(payloadLen));
   std::size_t written = 0;
-  (void)aproto::encodePacket(hdr, {payload, payloadLen}, {buf, bufSize}, written);
+  EXPECT_EQ(aproto::encodePacket(hdr, {payload, payloadLen}, {buf, bufSize}, written),
+            aproto::Status::SUCCESS);
   return written;
 }
 
@@ -80,7 +84,35 @@ inline std::size_t buildFramedPacket(std::uint8_t* frameBuf, std::size_t frameBu
   std::array<std::uint8_t, 4096> packet{};
   const std::size_t PACKET_LEN = buildTestPacket(packet.data(), packet.size(), payload, payloadLen);
   auto r = apex::protocols::slip::encode({packet.data(), PACKET_LEN}, frameBuf, frameBufSize);
+  EXPECT_EQ(r.status, apex::protocols::slip::Status::OK);
   return static_cast<std::size_t>(r.bytesProduced);
+}
+
+/// Fails the case unless the bytes parse as an APROTO packet to PACKET_UID carrying `payload`.
+/// A case calls it after its runs, on what its last timed call wrote.
+inline void expectPacket(const std::uint8_t* packet, std::size_t packetLen,
+                         const std::uint8_t* payload, std::size_t payloadLen) {
+  aproto::PacketView view{};
+  ASSERT_EQ(aproto::createPacketView({packet, packetLen}, view), aproto::Status::SUCCESS);
+  EXPECT_EQ(view.header.fullUid, PACKET_UID);
+  ASSERT_EQ(view.payload.size(), payloadLen);
+  if (payloadLen > 0) {
+    EXPECT_EQ(std::memcmp(view.payload.data(), payload, payloadLen), 0);
+  }
+}
+
+/// Fails the case unless the bytes are one SLIP frame that decodes to `packet`.
+inline void expectFrame(const std::uint8_t* frame, std::size_t frameLen, const std::uint8_t* packet,
+                        std::size_t packetLen) {
+  std::array<std::uint8_t, 4096> decoded{};
+  apex::protocols::slip::DecodeState st;
+  apex::protocols::slip::DecodeConfig cfg;
+  const auto R = apex::protocols::slip::decodeChunk(st, cfg, {frame, frameLen}, decoded.data(),
+                                                    decoded.size());
+  EXPECT_EQ(R.status, apex::protocols::slip::Status::OK);
+  EXPECT_TRUE(R.frameCompleted);
+  ASSERT_EQ(static_cast<std::size_t>(R.bytesProduced), packetLen);
+  EXPECT_EQ(std::memcmp(decoded.data(), packet, packetLen), 0);
 }
 
 } // namespace
@@ -116,20 +148,25 @@ PERF_TEST(BufferPoolPerf, AcquireCopyRelease) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(payload.size());
+    if (buf == nullptr) {
+      ++lost;
+      return;
+    }
     std::memcpy(buf->data, payload.data(), payload.size());
     buf->length = payload.size();
     buf->fullUid = 0x006500;
     buf->opcode = 0x0001;
     buf->sequence = 42;
-    pool.release(buf);
+    lost += pool.release(buf) ? 0U : 1U;
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireCopyRelease_256B");
 
-  // A call that got no buffer would have written through a null pointer.
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer, or a release refused one";
   EXPECT_EQ(pool.available(), pool.size());
 }
 
@@ -168,20 +205,26 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
 
   BufferPool pool(128, 512);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(64);
+    if (buf == nullptr) {
+      ++lost;
+      return;
+    }
     // Simulate multicast: set refcount to 4, then release 4 times.
     buf->setRefCount(4);
-    pool.release(buf); // refcount 4->3
-    pool.release(buf); // refcount 3->2
-    pool.release(buf); // refcount 2->1
-    pool.release(buf); // last reference: no decrement, returns to pool
+    std::size_t refused = pool.release(buf) ? 0U : 1U; // refcount 4->3
+    refused += pool.release(buf) ? 0U : 1U;            // refcount 3->2
+    refused += pool.release(buf) ? 0U : 1U;            // refcount 2->1
+    refused += pool.release(buf) ? 0U : 1U; // last reference: no decrement, returns to pool
+    lost += refused;
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_RefcountRelease_4x");
 
-  // A call that got no buffer would have written through a null pointer.
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer, or a release refused one";
   EXPECT_EQ(pool.available(), pool.size());
 }
 
@@ -277,6 +320,10 @@ PERF_TEST(QueuePerf, QueueManagerLookup) {
     (void)mgr.allocate(uid);
   }
   mgr.freeze();
+  // The timed lookups are these twelve, over and over; each finds its queues.
+  for (std::uint32_t uid = 0; uid < 12; ++uid) {
+    ASSERT_NE(mgr.get(uid), nullptr);
+  }
 
   std::uint32_t idx = 0;
   auto fn = [&]() {
@@ -396,6 +443,9 @@ PERF_TEST(InternalBusPerf, PostAndDrainTelemetry) {
   perf.throughputLoop(fn, "InternalBus_PostAndDrainTelemetry_128B");
 
   EXPECT_EQ(refused, 0U);
+  // The drain counts a frame only when its encode succeeded.
+  EXPECT_EQ(iface.stats().telemetryFrames.load(), iface.stats().internalTelemetrySent.load())
+      << "a posted message was not framed";
 }
 
 /** @brief One 32-byte command shared by four recipients: post, deliver four times, release. */
@@ -471,15 +521,20 @@ PERF_TEST(AprotoCodecPerf, EncodeHeaderOnly) {
   UB_PERF_GUARD(perf);
 
   std::array<std::uint8_t, 64> buf{};
-  aproto::AprotoHeader hdr = aproto::buildHeader(0x006500, 0x0001, 0, 0);
+  aproto::AprotoHeader hdr = aproto::buildHeader(PACKET_UID, 0x0001, 0, 0);
 
+  std::size_t failed = 0;
+  std::size_t written = 0;
   auto fn = [&]() {
-    std::size_t written = 0;
-    (void)aproto::encodePacket(hdr, {}, {buf.data(), buf.size()}, written);
+    failed += static_cast<std::size_t>(aproto::encodePacket(hdr, {}, {buf.data(), buf.size()},
+                                                            written) != aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_EncodeHeaderOnly");
+
+  EXPECT_EQ(failed, 0U) << "an encode was refused";
+  expectPacket(buf.data(), written, nullptr, 0);
 }
 
 /** @brief Benchmark APROTO header-only decoding. */
@@ -488,17 +543,26 @@ PERF_TEST(AprotoCodecPerf, DecodeHeaderOnly) {
 
   std::array<std::uint8_t, 64> buf{};
   std::size_t written = 0;
-  (void)aproto::encodePacket(aproto::buildHeader(0x006500, 0x0001, 42, 0), {},
-                             {buf.data(), buf.size()}, written);
+  ASSERT_EQ(aproto::encodePacket(aproto::buildHeader(PACKET_UID, 0x0001, 42, 0), {},
+                                 {buf.data(), buf.size()}, written),
+            aproto::Status::SUCCESS);
   apex::compat::rospan<std::uint8_t> inSpan{buf.data(), written};
 
+  std::size_t failed = 0;
+  aproto::PacketView view{};
   auto fn = [&]() {
-    aproto::PacketView view{};
-    (void)aproto::createPacketView(inSpan, view);
+    view = aproto::PacketView{};
+    failed +=
+        static_cast<std::size_t>(aproto::createPacketView(inSpan, view) != aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_DecodeHeaderOnly");
+
+  EXPECT_EQ(failed, 0U) << "a decode was refused";
+  EXPECT_EQ(view.header.fullUid, PACKET_UID);
+  EXPECT_EQ(view.header.sequence, 42U);
+  EXPECT_TRUE(view.payload.empty());
 }
 
 /** @brief Benchmark APROTO encode + decode round-trip with 64B payload. */
@@ -511,17 +575,26 @@ PERF_TEST(AprotoCodecPerf, RoundTrip64B) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::size_t failed = 0;
+  aproto::PacketView view{};
   auto fn = [&]() {
-    aproto::AprotoHeader hdr = aproto::buildHeader(0x006500, 0x0001, 0, 64);
+    aproto::AprotoHeader hdr = aproto::buildHeader(PACKET_UID, 0x0001, 0, 64);
     std::size_t written = 0;
-    (void)aproto::encodePacket(hdr, {payload.data(), payload.size()}, {buf.data(), buf.size()},
-                               written);
-    aproto::PacketView view{};
-    (void)aproto::createPacketView({buf.data(), written}, view);
+    failed += static_cast<std::size_t>(aproto::encodePacket(hdr, {payload.data(), payload.size()},
+                                                            {buf.data(), buf.size()},
+                                                            written) != aproto::Status::SUCCESS);
+    view = aproto::PacketView{};
+    failed += static_cast<std::size_t>(aproto::createPacketView({buf.data(), written}, view) !=
+                                       aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_RoundTrip_64B");
+
+  EXPECT_EQ(failed, 0U) << "an encode or a decode was refused";
+  EXPECT_EQ(view.header.fullUid, PACKET_UID);
+  ASSERT_EQ(view.payload.size(), payload.size());
+  EXPECT_EQ(std::memcmp(view.payload.data(), payload.data(), payload.size()), 0);
 }
 
 /** @brief Benchmark APROTO encode with 1KB payload (data copy dominated). */
@@ -534,16 +607,21 @@ PERF_TEST(AprotoCodecPerf, Encode1KB) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
-  aproto::AprotoHeader hdr = aproto::buildHeader(0x006500, 0x0001, 0, 1024);
+  aproto::AprotoHeader hdr = aproto::buildHeader(PACKET_UID, 0x0001, 0, 1024);
 
+  std::size_t failed = 0;
+  std::size_t written = 0;
   auto fn = [&]() {
-    std::size_t written = 0;
-    (void)aproto::encodePacket(hdr, {payload.data(), payload.size()}, {buf.data(), buf.size()},
-                               written);
+    failed += static_cast<std::size_t>(aproto::encodePacket(hdr, {payload.data(), payload.size()},
+                                                            {buf.data(), buf.size()},
+                                                            written) != aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_Encode_1KB");
+
+  EXPECT_EQ(failed, 0U) << "an encode was refused";
+  expectPacket(buf.data(), written, payload.data(), payload.size());
 }
 
 /* ----------------------------- SLIP Framing Benchmarks ----------------------------- */
@@ -558,13 +636,20 @@ PERF_TEST(SlipFramingPerf, EncodeSmallPacket) {
       buildTestPacket(packet.data(), packet.size(), payload.data(), payload.size());
   std::array<std::uint8_t, 256> frameBuf{};
 
+  std::size_t failed = 0;
+  std::size_t framed = 0;
   auto fn = [&]() {
-    (void)apex::protocols::slip::encode({packet.data(), PACKET_LEN}, frameBuf.data(),
-                                        frameBuf.size());
+    const auto R = apex::protocols::slip::encode({packet.data(), PACKET_LEN}, frameBuf.data(),
+                                                 frameBuf.size());
+    failed += static_cast<std::size_t>(R.status != apex::protocols::slip::Status::OK);
+    framed = static_cast<std::size_t>(R.bytesProduced);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "SLIP_Encode_22B_Packet");
+
+  EXPECT_EQ(failed, 0U) << "a frame was not encoded";
+  expectFrame(frameBuf.data(), framed, packet.data(), PACKET_LEN);
 }
 
 /** @brief Benchmark SLIP decode of framed APROTO packet. */
@@ -577,15 +662,22 @@ PERF_TEST(SlipFramingPerf, DecodeSmallPacket) {
       buildFramedPacket(frameBuf.data(), frameBuf.size(), payload.data(), payload.size());
   std::array<std::uint8_t, 128> decodeBuf{};
 
+  std::size_t failed = 0;
+  std::size_t decoded = 0;
   auto fn = [&]() {
     apex::protocols::slip::DecodeState st;
     apex::protocols::slip::DecodeConfig cfg;
-    (void)apex::protocols::slip::decodeChunk(st, cfg, {frameBuf.data(), FRAME_LEN},
-                                             decodeBuf.data(), decodeBuf.size());
+    const auto R = apex::protocols::slip::decodeChunk(st, cfg, {frameBuf.data(), FRAME_LEN},
+                                                      decodeBuf.data(), decodeBuf.size());
+    failed += static_cast<std::size_t>(!R.frameCompleted);
+    decoded = static_cast<std::size_t>(R.bytesProduced);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "SLIP_Decode_22B_Packet");
+
+  EXPECT_EQ(failed, 0U) << "a frame was not decoded to its end";
+  expectPacket(decodeBuf.data(), decoded, payload.data(), payload.size());
 }
 
 /* ----------------------------- End-to-End Benchmarks ----------------------------- */
@@ -607,6 +699,8 @@ PERF_TEST(InterfacePerf, RxPipeline) {
 
   std::array<std::uint8_t, 256> decodeBuf{};
 
+  std::size_t failed = 0;
+  std::size_t copied = 0;
   auto fn = [&]() {
     // 1. SLIP decode
     apex::protocols::slip::DecodeState st;
@@ -617,7 +711,9 @@ PERF_TEST(InterfacePerf, RxPipeline) {
     // 2. APROTO parse
     aproto::PacketView view{};
     const std::size_t DECODED_LEN = static_cast<std::size_t>(slipR.bytesProduced);
-    (void)aproto::createPacketView({decodeBuf.data(), DECODED_LEN}, view);
+    failed += static_cast<std::size_t>(
+        !slipR.frameCompleted ||
+        aproto::createPacketView({decodeBuf.data(), DECODED_LEN}, view) != aproto::Status::SUCCESS);
 
     // 3. Buffer acquire + payload copy (what routeToComponent does)
     MessageBuffer* buf = pool.acquire(view.payload.size());
@@ -629,12 +725,26 @@ PERF_TEST(InterfacePerf, RxPipeline) {
       buf->fullUid = view.header.fullUid;
       buf->opcode = view.header.opcode;
       buf->sequence = view.header.sequence;
-      pool.release(buf);
+      copied = buf->length;
+      failed += static_cast<std::size_t>(!pool.release(buf));
+    } else {
+      ++failed;
     }
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "Interface_RxPipeline_64B");
+
+  EXPECT_EQ(failed, 0U) << "a frame was not decoded, parsed and copied into a buffer";
+  EXPECT_EQ(copied, payload.size());
+  EXPECT_EQ(pool.available(), pool.size());
+  // What the last run decoded is the packet that was framed.
+  apex::protocols::slip::DecodeState st;
+  apex::protocols::slip::DecodeConfig cfg;
+  const auto LAST = apex::protocols::slip::decodeChunk(st, cfg, {frameBuf.data(), FRAME_LEN},
+                                                       decodeBuf.data(), decodeBuf.size());
+  expectPacket(decodeBuf.data(), static_cast<std::size_t>(LAST.bytesProduced), payload.data(),
+               payload.size());
 }
 
 /** @brief Full TX pipeline: buffer read -> APROTO encode -> SLIP frame. */
@@ -657,24 +767,36 @@ PERF_TEST(InterfacePerf, TxPipeline) {
   std::array<std::uint8_t, 4096> responseBuf{};
   std::array<std::uint8_t, 4096> frameBuf{};
 
+  std::size_t failed = 0;
+  std::size_t packetLen = 0;
+  std::size_t framed = 0;
   auto fn = [&]() {
     // 1. APROTO encode (what drainTelemetryOutboxes does)
     const aproto::AprotoHeader HDR =
         aproto::buildHeader(tlmBuf->fullUid, tlmBuf->opcode, tlmBuf->sequence,
                             static_cast<std::uint16_t>(tlmBuf->length), true, false, false);
     std::size_t bytesWritten = 0;
-    (void)aproto::encodePacket(HDR, {tlmBuf->data, tlmBuf->length},
-                               {responseBuf.data(), responseBuf.size()}, bytesWritten);
+    failed +=
+        static_cast<std::size_t>(aproto::encodePacket(HDR, {tlmBuf->data, tlmBuf->length},
+                                                      {responseBuf.data(), responseBuf.size()},
+                                                      bytesWritten) != aproto::Status::SUCCESS);
 
     // 2. SLIP frame
-    (void)apex::protocols::slip::encode({responseBuf.data(), bytesWritten}, frameBuf.data(),
-                                        frameBuf.size());
+    const auto R = apex::protocols::slip::encode({responseBuf.data(), bytesWritten},
+                                                 frameBuf.data(), frameBuf.size());
+    failed += static_cast<std::size_t>(R.status != apex::protocols::slip::Status::OK);
+    packetLen = bytesWritten;
+    framed = static_cast<std::size_t>(R.bytesProduced);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "Interface_TxPipeline_128B");
 
-  pool.release(tlmBuf);
+  EXPECT_EQ(failed, 0U) << "a message was not encoded and framed";
+  expectPacket(responseBuf.data(), packetLen, tlmBuf->data, tlmBuf->length);
+  expectFrame(frameBuf.data(), framed, responseBuf.data(), packetLen);
+  EXPECT_TRUE(pool.release(tlmBuf));
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Full internal bus round-trip: post command -> queue -> drain -> dispatch. */
@@ -690,16 +812,21 @@ PERF_TEST(InterfacePerf, InternalBusRoundTrip) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     // 1. Post: acquire + copy + push (what postInternalCommand does)
     MessageBuffer* buf = pool.acquire(payload.size());
+    if (buf == nullptr) {
+      ++lost;
+      return;
+    }
     std::memcpy(buf->data, payload.data(), payload.size());
     buf->length = payload.size();
     buf->fullUid = 0x006500;
     buf->opcode = 0x0001;
     buf->sequence = 0;
     buf->internalOrigin = true;
-    (void)cmdInbox.tryPush(buf);
+    lost += static_cast<std::size_t>(!cmdInbox.tryPush(buf));
 
     // 2. Drain: pop + read metadata + release (what drainCommandsToComponents does)
     MessageBuffer* out = nullptr;
@@ -709,12 +836,18 @@ PERF_TEST(InterfacePerf, InternalBusRoundTrip) {
       volatile auto len = out->length;
       (void)op;
       (void)len;
-      pool.release(out);
+      lost += static_cast<std::size_t>(!pool.release(out));
+    } else {
+      ++lost;
     }
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "InternalBus_FullRoundTrip_64B");
+
+  EXPECT_EQ(lost, 0U) << "a command did not make the trip through the inbox";
+  EXPECT_EQ(pool.available(), pool.size());
+  EXPECT_EQ(cmdInbox.sizeApprox(), 0U);
 }
 
 /* ----------------------------- TX Wire Boundary ----------------------------- */
@@ -802,11 +935,13 @@ std::vector<std::uint8_t> makeWireFrame() {
       aproto::buildHeader(0x006500, 0x0001, 42, payload.size(), true, false, false);
   std::array<std::uint8_t, 512> pkt{};
   std::size_t pktLen = 0;
-  (void)aproto::encodePacket(HDR, {payload.data(), payload.size()}, {pkt.data(), pkt.size()},
-                             pktLen);
+  EXPECT_EQ(
+      aproto::encodePacket(HDR, {payload.data(), payload.size()}, {pkt.data(), pkt.size()}, pktLen),
+      aproto::Status::SUCCESS);
   std::array<std::uint8_t, 1024> framed{};
   const auto SLIP_RESULT =
       apex::protocols::slip::encode({pkt.data(), pktLen}, framed.data(), framed.size());
+  EXPECT_EQ(SLIP_RESULT.status, apex::protocols::slip::Status::OK);
   return {framed.begin(), framed.begin() + static_cast<std::ptrdiff_t>(SLIP_RESULT.bytesProduced)};
 }
 
@@ -819,8 +954,17 @@ PERF_TEST(InterfacePerf, TxWirePerFrameWrite) {
   ASSERT_TRUE(wire.init());
   const std::vector<std::uint8_t> FRAME = makeWireFrame();
 
-  auto fn = [&]() { (void)::send(wire.writeFd, FRAME.data(), FRAME.size(), MSG_NOSIGNAL); };
+  ASSERT_FALSE(FRAME.empty());
+  const auto WHOLE = static_cast<ssize_t>(FRAME.size());
+
+  std::size_t shortWrites = 0;
+  auto fn = [&]() {
+    shortWrites += static_cast<std::size_t>(
+        ::send(wire.writeFd, FRAME.data(), FRAME.size(), MSG_NOSIGNAL) != WHOLE);
+  };
   perf.throughputLoop(fn, "Interface_TxWire_PerFrameWrite_128B");
+
+  EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole frame";
 }
 
 /** @brief The batched alternative: 64 frames coalesced into one write(). */
@@ -836,8 +980,17 @@ PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
 
   // Per-op time divides by 64 for the per-frame comparison; the
   // summary line reports batch calls, ops_per_lambda converts.
-  auto fn = [&]() { (void)::send(wire.writeFd, batch.data(), batch.size(), MSG_NOSIGNAL); };
+  ASSERT_FALSE(batch.empty());
+  const auto WHOLE = static_cast<ssize_t>(batch.size());
+
+  std::size_t shortWrites = 0;
+  auto fn = [&]() {
+    shortWrites += static_cast<std::size_t>(
+        ::send(wire.writeFd, batch.data(), batch.size(), MSG_NOSIGNAL) != WHOLE);
+  };
   perf.throughputLoop(fn, "Interface_TxWire_BatchedWrite_64x128B");
+
+  EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole batch";
 }
 
 /* ----------------------------- Real TX Chain ----------------------------- */
@@ -904,6 +1057,16 @@ struct TxChain {
     iface.pollSockets(0);
   }
 
+  /// The interface's own counts after the runs: no post was refused for a full outbox or an
+  /// empty pool, and the drain framed every message that was posted.
+  void expectEveryPostFramed() const {
+    const auto& stats = iface.stats();
+    EXPECT_NE(stats.internalTelemetrySent.load(), 0U);
+    EXPECT_EQ(stats.tlmQueueOverflows.load(), 0U) << "a post found the outbox or the pool full";
+    EXPECT_EQ(stats.telemetryFrames.load(), stats.internalTelemetrySent.load())
+        << "a posted message was not framed";
+  }
+
   ~TxChain() {
     // shutdown() unblocks the reader's recv(); join BEFORE close so no
     // thread touches an fd another thread is closing.
@@ -932,6 +1095,7 @@ PERF_TEST(InterfacePerf, TxChainDrainThroughput32) {
   auto fn = [&]() { chain.burst(32, payload.data(), payload.size()); };
   perf.throughputLoop(fn, "Interface_TxChain_Burst32x128B");
   EXPECT_EQ(chain.iface.txDropCount(), 0U) << "drops while draining every burst";
+  chain.expectEveryPostFramed();
 }
 
 /** @brief Burst absorption: ticks the pipe must hold when the flush is late.
@@ -956,6 +1120,7 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
   perf.throughputLoop(fn, "Interface_TxChain_Absorb8x32");
   EXPECT_EQ(chain.iface.txDropCount(), 0U)
       << "pipe must absorb 8 ticks x 32 frames between flushes";
+  chain.expectEveryPostFramed();
 }
 
 namespace {
