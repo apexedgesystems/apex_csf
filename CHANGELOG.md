@@ -575,9 +575,7 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
-- `waitForPhase()` sleeps after a short spin instead of holding its CPU and then
-  yielding it repeatedly, so a sequenced task no longer keeps a CPU from the
-  task it waits for.
+- `waitForPhase()` reduces CPU use while a task waits for its predecessor.
   ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - A sequence group orders its tasks among those dispatched on the same tick, so
   tasks at different rates are ordered where they meet; a task its pool refuses
