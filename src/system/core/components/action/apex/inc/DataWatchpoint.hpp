@@ -386,22 +386,44 @@ namespace detail {
 } // namespace detail
 
 /**
+ * @brief Whether a datum is long enough for a watchpoint's watch function to read.
+ * @param wp Watchpoint whose data type, function and field count set the read.
+ * @param data Pointer to raw watched bytes.
+ * @param dataLen Byte count available.
+ * @return True if the function has a value to compute from.
+ * @note RT-safe: O(1).
+ *
+ * The read is one value of the data type, or magnitudeFields of them for
+ * MAGNITUDE, and at least one byte. A shorter datum has no value.
+ */
+[[nodiscard]] inline bool watchFunctionInputFits(const DataWatchpoint& wp, const std::uint8_t* data,
+                                                 std::size_t dataLen) noexcept {
+  const std::size_t FIELDS =
+      (wp.function == WatchFunction::MAGNITUDE && wp.magnitudeFields > 0) ? wp.magnitudeFields : 1U;
+  const std::size_t NEEDED = static_cast<std::size_t>(dataTypeSize(wp.dataType)) * FIELDS;
+  return data != nullptr && dataLen != 0 && dataLen >= NEEDED;
+}
+
+/**
  * @brief Apply a WatchFunction to compute a derived value from raw data.
  * @param wp Watchpoint (modified: compute state updated).
  * @param data Pointer to raw watched bytes.
  * @param dataLen Byte count available.
  * @param dtSeconds Time step in seconds (for RATE function).
  * @return Computed value as double. For NONE, returns the raw typed value.
+ *         0.0, with no state updated, for a datum watchFunctionInputFits()
+ *         refuses.
  * @note RT-safe: O(magnitudeFields) for MAGNITUDE, O(1) otherwise.
  *
  * Updates internal state (previousValue, sampleSum, staleTicks) each call.
  * The caller compares the returned value against the threshold using the
- * standard predicate.
+ * standard predicate. The 0.0 of a refused datum is not a reading: a caller
+ * that compares the value asks watchFunctionInputFits() first, as
+ * evaluateEdge() does.
  */
 inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, std::size_t dataLen,
                                  double dtSeconds = 0.01) noexcept {
-  // The typed read takes the type's width: a shorter datum gives no value.
-  if (data == nullptr || dataLen == 0 || dataLen < dataTypeSize(wp.dataType)) {
+  if (!watchFunctionInputFits(wp, data, dataLen)) {
     return 0.0;
   }
 
@@ -437,9 +459,6 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
         (wp.magnitudeFields > 0) ? wp.magnitudeFields : static_cast<std::uint8_t>(1);
     for (std::uint8_t f = 0; f < FIELDS; ++f) {
       const std::size_t OFFSET = static_cast<std::size_t>(f) * FIELD_SIZE;
-      if (OFFSET + FIELD_SIZE > dataLen) {
-        break;
-      }
       const double V = detail::extractDouble(data + OFFSET, wp.dataType);
       sumSq += V * V;
     }
@@ -670,6 +689,13 @@ template <typename T>
  * the run of true evaluations so far and latched records that this
  * excursion has dispatched; both clear when the predicate is false.
  * fireCount counts dispatches; a notification keeps its own invokeCount.
+ *
+ * A datum shorter than the read is an evaluation that is false, on the
+ * direct path and through a watch function alike. The read is the data
+ * type's width (for MAGNITUDE, that width for each of magnitudeFields).
+ * Nothing dispatches, a debounced run starts over as it does on any false
+ * evaluation, and the watch function's state (previous value, running sum,
+ * stale count) stays as the last readable datum left it.
  */
 inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
                          std::size_t dataLen) noexcept {
@@ -680,9 +706,11 @@ inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
   bool result = false;
 
   if (wp.function != WatchFunction::NONE) {
-    // Compute pipeline: raw -> function -> computed double -> predicate
-    const double COMPUTED = applyWatchFunction(wp, data, dataLen);
-    result = detail::compareComputed(COMPUTED, wp.threshold.data(), wp.predicate);
+    // Compute pipeline: raw -> function -> computed double -> predicate.
+    // A datum the function cannot read has no value to compare.
+    result = watchFunctionInputFits(wp, data, dataLen) &&
+             detail::compareComputed(applyWatchFunction(wp, data, dataLen), wp.threshold.data(),
+                                     wp.predicate);
   } else {
     // Direct pipeline: raw bytes -> predicate
     result = evaluatePredicate(wp, data, dataLen);
