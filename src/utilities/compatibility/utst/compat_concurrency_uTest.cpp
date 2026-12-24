@@ -3,6 +3,7 @@
  * @brief Unit tests for compat_concurrency.hpp (concurrency shims).
  */
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -224,6 +225,10 @@ std::int64_t threadCpuNs() {
 /// How long the parked threads are held before the word changes.
 constexpr std::chrono::milliseconds HOLD{100};
 
+/// Whether a wait on a 32-bit word that finds it unchanged sleeps. Below C++20 and without the
+/// futex the shim has only its spin.
+constexpr bool WAIT_SLEEPS = (__cpp_lib_atomic_wait >= 201907L) || (COMPAT_USE_FUTEX != 0);
+
 } // namespace
 
 /**
@@ -247,6 +252,9 @@ TEST(CompatConcurrency, Park_ReturnsAtOnceWhenTheWordDiffers) {
  * time: a sleeping thread uses next to none of the hold, a polling one uses all of it.
  */
 TEST(CompatConcurrency, Park_SleepsUntilUnparkOne) {
+  if (!WAIT_SLEEPS) {
+    GTEST_SKIP() << "no futex and no std::atomic::wait in this build: the park is a spin";
+  }
   std::atomic<std::uint32_t> word{0};
   std::atomic<std::int64_t> waiterCpuNs{0};
 
@@ -296,4 +304,76 @@ TEST(CompatConcurrency, Park_UnparkAllWakesEveryThread) {
   }
 
   EXPECT_EQ(returned.load(), WAITERS);
+}
+
+// =============================================================================
+// Waits by Word Width
+// =============================================================================
+
+/**
+ * @test AtomicWait_SleepsOnA32BitWord
+ * @brief Verifies a thread in waitEq on a 32-bit word sleeps while the word is unchanged and
+ *        returns for notifyOne after the change.
+ */
+TEST(CompatConcurrency, AtomicWait_SleepsOnA32BitWord) {
+  if (!WAIT_SLEEPS) {
+    GTEST_SKIP() << "no futex and no std::atomic::wait in this build: the wait is a spin";
+  }
+  std::atomic<std::uint32_t> word{0};
+  std::atomic<std::int64_t> waiterCpuNs{0};
+
+  std::thread waiter([&]() {
+    const std::int64_t START = threadCpuNs();
+    waitEq(word, std::uint32_t{0});
+    waiterCpuNs.store(threadCpuNs() - START);
+  });
+
+  std::this_thread::sleep_for(HOLD);
+  word.store(1);
+  notifyOne(word);
+  waiter.join();
+
+  EXPECT_LT(waiterCpuNs.load(), std::chrono::nanoseconds(HOLD).count() / 2)
+      << "the waiting thread ran for " << waiterCpuNs.load() << " ns of the hold";
+}
+
+/**
+ * @test AtomicWait_NarrowAndWideWordsReturnOnlyOnAChange
+ * @brief Verifies waitEq on a one-byte word and on an eight-byte word stays in the wait while
+ *        the word is unchanged, returns once it changes, and leaves the bytes beside it alone.
+ *
+ * The one-byte word sits in front of three bytes that are not zero, and the eight-byte word
+ * changes in its upper half only: the 32 bits a futex would compare at either address are not
+ * the word.
+ */
+TEST(CompatConcurrency, AtomicWait_NarrowAndWideWordsReturnOnlyOnAChange) {
+  struct Narrow {
+    std::atomic<std::uint8_t> word{7};
+    std::array<std::uint8_t, 3> beside{0xA5, 0xA5, 0xA5};
+  };
+  Narrow narrow;
+  std::atomic<std::uint64_t> wide{1};
+  std::atomic<int> returned{0};
+
+  std::thread narrowWaiter([&]() {
+    waitEq(narrow.word, std::uint8_t{7});
+    returned.fetch_add(1);
+  });
+  std::thread wideWaiter([&]() {
+    waitEq(wide, std::uint64_t{1});
+    returned.fetch_add(1);
+  });
+
+  std::this_thread::sleep_for(HOLD);
+  EXPECT_EQ(returned.load(), 0);
+
+  narrow.word.store(8);
+  notifyOne(narrow.word);
+  wide.store((std::uint64_t{1} << 32) | 1U);
+  notifyAll(wide);
+  narrowWaiter.join();
+  wideWaiter.join();
+
+  EXPECT_EQ(returned.load(), 2);
+  EXPECT_EQ(narrow.beside, (std::array<std::uint8_t, 3>{0xA5, 0xA5, 0xA5}));
 }

@@ -103,6 +103,8 @@ endfunction ()
 #   LABELS          <labels...>      optional
 #   WORKING_DIR     <dir>            optional
 #   RESOURCE_LOCK   <n>              optional
+#   TEST_SUFFIX     <text>           optional (appended to each CTest name, for a second
+#                                    target built from sources another target also tests)
 #   NO_COVERAGE                      optional flag (skip coverage)
 #   NO_PCH                           optional flag (skip precompiled headers)
 #   TIMING_ALL                       optional flag
@@ -118,7 +120,7 @@ function (apex_add_gtest)
 
   cmake_parse_arguments(
     GT "TIMING_ALL;NO_COVERAGE;NO_PCH"
-    "TARGET;INC;WORKING_DIR;RESOURCE_LOCK;COVERAGE_FOR;REQUIRES_THREADS"
+    "TARGET;INC;WORKING_DIR;RESOURCE_LOCK;COVERAGE_FOR;REQUIRES_THREADS;TEST_SUFFIX"
     "SOURCES;CUDA;LINK;DEFS;LABELS;TIMING_TESTS;TIMING_PATTERNS" ${ARGN}
   )
   apex_require(GT_TARGET GT_SOURCES)
@@ -218,11 +220,15 @@ function (apex_add_gtest)
     list(APPEND _discover_sources ${GT_CUDA})
   endif ()
 
+  set(_suffix "")
+  if (NOT "${GT_TEST_SUFFIX}" STREQUAL "")
+    set(_suffix TEST_SUFFIX "${GT_TEST_SUFFIX}")
+  endif ()
   set(_all_tests "")
   gtest_add_tests(
     TARGET ${GT_TARGET}
     SOURCES ${_discover_sources}
-    WORKING_DIRECTORY "${_working_dir}"
+    WORKING_DIRECTORY "${_working_dir}" ${_suffix}
     TEST_LIST _all_tests
   )
 

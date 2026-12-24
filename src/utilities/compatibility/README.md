@@ -464,8 +464,14 @@ docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -
 | ----------- | ------------------------------ | ----- |
 | Endian      | `compat_endian_uTest.cpp`      | 5     |
 | Byteswap    | `compat_byteswap_uTest.cpp`    | 9     |
-| Span        | `compat_span_uTest.cpp`        | 13    |
-| Concurrency | `compat_concurrency_uTest.cpp` | 11    |
+| Span        | `compat_span_uTest.cpp`        | 21    |
+| Concurrency | `compat_concurrency_uTest.cpp` | 13    |
+
+The concurrency cases run three times: in `TestUtilitiesCompatibility` at the build's standard,
+and as C++17 in `TestUtilitiesCompatibilityCpp17` and `TestUtilitiesCompatibilityCpp17NoFutex`
+(`COMPAT_DISABLE_FUTEX`), where `waitEq()` and the notify calls are the shim's own futex calls or
+its spin. CTest names the C++17 runs with a `.Cpp17` or `.Cpp17NoFutex` suffix. The two cases that
+require a waiting thread to sleep are skipped in the build whose wait is a spin.
 
 **Note:** CUDA tests require CUDA-enabled builds. OpenSSL tests require OpenSSL availability.
 
