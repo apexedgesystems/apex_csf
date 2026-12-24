@@ -249,8 +249,8 @@ public:
   /**
    * @brief Solve for node voltages and branch currents.
    *
-   * Uses LAPACKE_dgesv (LU factorization) when available for 5-10x speedup,
-   * falling back to Gaussian elimination with partial pivoting otherwise.
+   * Uses LAPACKE_dgesv (LU factorization) when available, falling back to
+   * Gaussian elimination with partial pivoting otherwise.
    *
    * Reads the system's own conductance matrix, so a system constructed in
    * external-matrix or matvec mode is refused; an external-matrix system is

@@ -21,6 +21,24 @@ apex_add_gtest(
 )
 
 # ------------------------------------------------------------------------------
+# Allocation Tests (a binary of their own: they replace the global operator new)
+# ------------------------------------------------------------------------------
+
+apex_add_gtest(
+  TARGET
+  TestSimElectronicsAlgorithmsCompanionsAllocation
+  SOURCES
+  CompanionSetAllocation_uTest.cpp
+  LINK
+  sim_electronics_algorithms_companions
+  LABELS
+  sim
+  electronics
+  algorithms
+  companions
+)
+
+# ------------------------------------------------------------------------------
 # CUDA Tests (requires CUDA toolkit + sim_electronics_algorithms_companions_cuda)
 # ------------------------------------------------------------------------------
 

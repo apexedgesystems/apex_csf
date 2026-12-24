@@ -100,12 +100,12 @@ PERF_TEST(SeqOverhead, WaitForPhase_FastPath) {
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
-      static_cast<void>(waitForPhase(counter, PHASE));
+      (void)waitForPhase(counter, PHASE);
     }
   });
 
-  auto result = perf.throughputLoop([&] { static_cast<void>(waitForPhase(counter, PHASE)); },
-                                    "waitForPhase-fastpath");
+  auto result =
+      perf.throughputLoop([&] { (void)waitForPhase(counter, PHASE); }, "waitForPhase-fastpath");
 
   std::printf("\n[waitForPhase] Fast path (counter >= phase):\n");
   std::printf("  Median: %.3f ns\n", result.stats.median * 1000.0);
@@ -155,7 +155,7 @@ PERF_TEST(SeqOverhead, AdvancePhase_CostWhileAnotherGroupSleeps) {
   const int MAX_PHASE = 4;
 
   std::atomic<int> other{1};
-  std::thread sleeper([&other] { static_cast<void>(waitForPhase(other, 2)); });
+  std::thread sleeper([&other] { (void)waitForPhase(other, 2); });
   while (system_core::schedulable::detail::parkedWaiters.value.load(std::memory_order_acquire) ==
          0) {
     std::this_thread::yield();
@@ -209,7 +209,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_SpinPath) {
       });
 
       const auto T0 = std::chrono::steady_clock::now();
-      static_cast<void>(waitForPhase(counter, WAIT_PHASE));
+      (void)waitForPhase(counter, WAIT_PHASE);
       const auto T1 = std::chrono::steady_clock::now();
       (void)(T1 - T0);
 
@@ -226,7 +226,7 @@ PERF_TEST(SeqOverhead, WaitForPhase_SpinPath) {
           advancePhase(counter, MAX_PHASE);
         });
 
-        static_cast<void>(waitForPhase(counter, WAIT_PHASE));
+        (void)waitForPhase(counter, WAIT_PHASE);
         signaler.join();
       },
       "waitForPhase-spin");

@@ -4,9 +4,8 @@
  * @file MnaSystemSparse.hpp
  * @brief Sparse MNA solver using KLU (SuiteSparse).
  *
- * For circuit matrices with low fill ratio (< 5%), sparse LU gives 10-50x
- * speedup over dense LAPACK. The 150-net Apex4Grid has ~2% fill (450 non-zeros
- * in 22,500 entries).
+ * Sparse LU works on the stored matrix entries only, which suits circuit
+ * matrices: most of their entries are empty.
  *
  * KLU is the SPICE industry-standard sparse LU solver, optimized for circuit
  * matrices (near-diagonal, symmetric pattern, low fill-in).
@@ -30,8 +29,11 @@ extern "C" {
 #include <klu.h>
 }
 
+#include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sim::electronics::algorithms::mna {
@@ -65,8 +67,7 @@ struct CooEntry {
  * Maintains conductance matrix in COO (triplet) format during stamping,
  * converts to CSC (compressed sparse column) for factorization and solve.
  *
- * For circuits with predictable sparsity patterns (2-5% filled), this gives
- * 10-50x speedup over dense LAPACK by only processing non-zero entries.
+ * Factorization and solve work on the stored entries only.
  */
 class MnaSystemSparse {
 public:
@@ -94,7 +95,11 @@ public:
    * @param b Second net ID.
    * @param g Conductance value (1/R).
    *
-   * @note RT-safe: appends to triplet list (pre-allocated with reserve).
+   * @note RT-safe within the room of the triplet list: appends four triplets,
+   *       one where a == b. The constructor reserves four a net and the list
+   *       keeps the room it has grown to across clear(); an assembly that
+   *       appends more allocates. One full assembly outside the loop, every
+   *       caller's stamps counted, gives the list its room.
    */
   void addConductance(NetID a, NetID b, double g);
 
@@ -112,7 +117,11 @@ public:
    *
    * @note RT-safe: stamps into pre-allocated vector.
    */
-  void addCurrent(NetID a, NetID b, double i);
+  void addCurrent(NetID a, NetID b, double i) {
+    assert(a < netCount_ && b < netCount_);
+    I_[a] += i;
+    I_[b] -= i;
+  }
 
   /**
    * @brief Stamp a single matrix entry G[row][col] += value.
@@ -126,9 +135,62 @@ public:
    * @param col Column index (controlling net voltage).
    * @param value Conductance value to add.
    *
-   * @note RT-safe: appends to triplet list.
+   * @note RT-safe within the room of the triplet list, as addConductance():
+   *       appends one triplet.
    */
   void addMatrixEntry(NetID row, NetID col, double value);
+
+  /* ----------------------------- Declared Entries ----------------------------- */
+
+  /**
+   * @brief Handle of a matrix entry declared once and stamped on every pass.
+   *
+   * A device whose matrix positions do not change declares them when the
+   * circuit is built and stamps through the handles afterwards. A stamp is
+   * then one indexed add, and the entry is part of the pattern whether or
+   * not it was stamped in a pass. Entries declared for the same position
+   * share one handle.
+   */
+  using EntryId = std::uint32_t;
+
+  /** @brief The four entries of a conductance between two nets. */
+  struct ConductanceEntries {
+    EntryId aa;
+    EntryId bb;
+    EntryId ab;
+    EntryId ba;
+  };
+
+  /**
+   * @brief Declare the entry G[row][col].
+   * @return Its handle. An entry on the ground row or column has no effect
+   *         on the solution and gets a handle that stamps accept and discard.
+   * @note NOT RT-safe: may allocate. Changes the pattern.
+   */
+  EntryId declareEntry(NetID row, NetID col);
+
+  /**
+   * @brief Declare the entries of a conductance between nets a and b.
+   * @note NOT RT-safe: may allocate. Changes the pattern.
+   */
+  ConductanceEntries declareConductance(NetID a, NetID b);
+
+  /**
+   * @brief Stamp G[row][col] += value through a declared entry.
+   * @note RT-safe.
+   */
+  void addToEntry(EntryId entry, double value) noexcept { entryValue_[entry] += value; }
+
+  /**
+   * @brief Stamp a conductance through its declared entries.
+   * @note RT-safe.
+   */
+  void addConductance(const ConductanceEntries& entries, double g) noexcept {
+    entryValue_[entries.aa] += g;
+    entryValue_[entries.bb] += g;
+    entryValue_[entries.ab] -= g;
+    entryValue_[entries.ba] -= g;
+  }
 
   /**
    * @brief Add an ideal voltage source between two nets.
@@ -142,6 +204,12 @@ public:
   std::size_t addVoltageSource(NetID pos, NetID neg, double v);
 
   /* ----------------------------- Solve ----------------------------- */
+
+  /** @brief When factorize() measures the pivot growth of a kept pivot order. */
+  enum class GrowthCheck {
+    NOW,   ///< Before it returns: the factors it leaves are fit to rely on.
+    LATER, ///< At confirmFactors(), owed before a solution is relied on.
+  };
 
   /**
    * @brief Build sparse matrix from stamped triplets and factorize.
@@ -166,11 +234,30 @@ public:
    * solveInto() on the factors allocates nothing. solve() still allocates
    * the vectors it returns.
    *
+   * With GrowthCheck::LATER the growth of a kept pivot order is not measured
+   * here: the factors serve for solves whose results are not relied on, and
+   * confirmFactors() is owed before one is. A Newton iteration asks for this,
+   * where only the factors of the iterate that settles carry the solution.
+   *
+   * @param check When the growth of a kept pivot order is measured.
    * @return true on success, false if matrix is singular.
    *
    * @note NOT RT-safe: allocates and factorizes.
    */
-  bool factorize();
+  bool factorize(GrowthCheck check = GrowthCheck::NOW);
+
+  /**
+   * @brief Measure the pivot growth that factorize(GrowthCheck::LATER) left.
+   *
+   * @return true when the factors in hand are measured and pass, or need no
+   *         measurement (pivoted anew, measured already, or none in hand).
+   *         false when the growth cannot be measured or is below the floor:
+   *         the factors are given up, solves fail, and the next factorize()
+   *         pivots anew.
+   *
+   * @note NOT RT-safe when it gives the factors up: frees them.
+   */
+  [[nodiscard]] bool confirmFactors();
 
   /**
    * @brief Solve with pre-factorized matrix (fast, O(nnz)).
@@ -221,6 +308,32 @@ public:
    */
   void clearStamps();
 
+  /**
+   * @brief Keep the present stamps as the start of later passes.
+   *
+   * For stamps that stay the same over several assemblies while others
+   * change, such as the reactive elements' during the Newton iterations of
+   * one step: stamp them, hold them, and begin each assembly with
+   * clearToStart() in place of clear(). A later call replaces what is held.
+   *
+   * @note RT-safe once the copy has room, which it has after a call with as
+   *       many stamps: copies, no allocation.
+   */
+  void holdStampsAsStart();
+
+  /**
+   * @brief Clear the stamps to those last held by holdStampsAsStart().
+   *
+   * As clear(), with the held stamps in place of none: the matrix entries,
+   * currents and voltage sources stamped before the hold are there, in the
+   * order they were stamped, and what is stamped next adds to them. An
+   * entry declared since the hold starts from zero. With nothing held this
+   * is clear().
+   *
+   * @note RT-safe: copies without allocation.
+   */
+  void clearToStart();
+
   /* ----------------------------- Accessors ----------------------------- */
 
   /**
@@ -235,6 +348,52 @@ public:
    */
   [[nodiscard]] std::size_t voltageSourceCount() const noexcept { return vsources_.size(); }
 
+  /** @brief How KLU scales the rows of the matrix before it factors. */
+  enum class RowScaling {
+    NONE,    ///< No scaling.
+    ROW_SUM, ///< Each row divided by the sum of the magnitudes of its entries.
+    ROW_MAX, ///< Each row divided by its largest magnitude (KLU's default).
+  };
+
+  /**
+   * @brief Choose the row scaling of later factorizations.
+   *
+   * Scaling protects pivoting when rows differ by many orders of
+   * magnitude; it is a pass over the whole matrix on every factorization.
+   * The next factorize() starts from a fresh analysis.
+   *
+   * @note NOT RT-safe: the next factorization allocates.
+   */
+  void setRowScaling(RowScaling scaling) noexcept {
+    // KLU: below zero is no scaling and no pass over the matrix at all (at
+    // zero it still walks the matrix to check it); 1 is the row sum, 2 the row maximum.
+    kluCommon_.scale = scaling == RowScaling::NONE ? -1 : (scaling == RowScaling::ROW_SUM ? 1 : 2);
+    analysisCurrent_ = false;
+  }
+
+  /** @brief Size of the matrix KLU factored last and of its factors. */
+  struct FactorStatistics {
+    std::size_t dimension = 0;     ///< Rows of the assembled matrix.
+    std::size_t matrixEntries = 0; ///< Stored entries of the assembled matrix.
+    std::size_t factorEntries = 0; ///< Entries of L and U together, off-diagonal blocks included.
+    std::size_t blocks = 0;        ///< Diagonal blocks of the block triangular form.
+    std::size_t largestBlock = 0;  ///< Dimension of the largest block.
+  };
+
+  /** @brief Statistics of the last factorization; zeros before the first. */
+  [[nodiscard]] FactorStatistics factorStatistics() const noexcept {
+    FactorStatistics stats;
+    if (kluSymbolic_ != nullptr && kluNumeric_ != nullptr) {
+      stats.dimension = static_cast<std::size_t>(kluSymbolic_->n);
+      stats.matrixEntries = static_cast<std::size_t>(kluSymbolic_->nz);
+      stats.factorEntries =
+          static_cast<std::size_t>(kluNumeric_->lnz + kluNumeric_->unz + kluNumeric_->nzoff);
+      stats.blocks = static_cast<std::size_t>(kluSymbolic_->nblocks);
+      stats.largestBlock = static_cast<std::size_t>(kluSymbolic_->maxblock);
+    }
+    return stats;
+  }
+
   /**
    * @brief Get number of non-zero entries in conductance matrix.
    *
@@ -242,7 +401,19 @@ public:
    * a different pattern; an equal count does not mean the same one.
    * @note RT-safe.
    */
-  [[nodiscard]] std::size_t nnz() const noexcept { return triplets_.size(); }
+  [[nodiscard]] std::size_t nnz() const noexcept {
+    return triplets_.size() + entryValue_.size() - 1;
+  }
+
+  /**
+   * @brief Number of this system among those the process has constructed.
+   *
+   * No two systems have the same one, whatever their addresses: a system
+   * built where an earlier one was destroyed has another. Whoever keeps
+   * handles of declared entries tells by it which system they belong to.
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::uint64_t serial() const noexcept { return serial_; }
 
   /**
    * @brief Check if matrix has been factorized.
@@ -270,6 +441,12 @@ public:
    * values of voltage sources are free to differ, being right-hand side
    * only. The stamps of every successful factorize() are known: the list is
    * set aside when it is cleared, so nothing is copied to keep it.
+   * A system with declared entries also needs their values to be those
+   * of the factors. They are copied at a full numeric factorization only:
+   * after a factorization that kept its pivot order, such a system does
+   * not match. Nor does any system whose factors keep a pivot order of
+   * unmeasured growth (factorize(GrowthCheck::LATER) with no confirmFactors()
+   * since).
    *
    * @return true if the factors in hand belong to the current stamps.
    * @note RT-safe: compares, no allocation.
@@ -343,6 +520,7 @@ public:
 
 private:
   std::size_t netCount_;
+  std::uint64_t serial_;           ///< Constructed systems counted from 1; see serial().
   std::vector<CooEntry> triplets_; ///< COO format for stamping (POD for hot-loop performance).
   std::vector<double> I_;          ///< Current injection RHS vector.
   std::vector<StampContext::VoltageSource> vsources_;
@@ -354,6 +532,14 @@ private:
   std::vector<CooEntry> factoredTriplets_; ///< That list, set aside when the stamps were cleared.
   bool factoredTripletsHeld_ = false; ///< factoredTriplets_ are the stamps of the current factors.
   bool analysisCurrent_ = false;      ///< The symbolic analysis describes the current CSC pattern.
+  bool growthUnmeasured_ = false; ///< The factors keep a pivot order whose growth is unmeasured.
+
+  // The stamps held by holdStampsAsStart(), for clearToStart() to return to.
+  bool startHeld_ = false;
+  std::vector<CooEntry> startTriplets_;
+  std::vector<double> startEntryValue_;
+  std::vector<double> startI_;
+  std::vector<StampContext::VoltageSource> startVsources_;
 
   klu_symbolic* kluSymbolic_ = nullptr; ///< KLU symbolic analysis (elimination tree).
   klu_numeric* kluNumeric_ = nullptr;   ///< KLU numeric factorization (LU factors).
@@ -376,12 +562,23 @@ private:
   std::vector<std::int64_t> cachedRowCol_; ///< Packed (row<<32 | col) per triplet for SIMD match.
   std::vector<std::int64_t> cachedVsourceRc_; ///< Packed (pos<<32 | neg) per vsource for match.
 
+  // Declared entries. Index 0 absorbs stamps on the ground row or column,
+  // so a stamp needs no test.
+  std::vector<double> entryValue_{0.0};    ///< Value stamped into each declared entry.
+  std::vector<int> entryRow_{0};           ///< Row of each declared entry.
+  std::vector<int> entryCol_{0};           ///< Column of each declared entry.
+  std::vector<int> entryToCscIdx_;         ///< Slot in cscAx_ of each declared entry.
+  std::vector<double> factoredEntryValue_; ///< Entry values at the last full numeric factorization.
+  bool factoredEntriesHeld_ = false;       ///< They are the entry values of the current factors.
+  std::unordered_map<std::int64_t, EntryId> entryIndex_; ///< Position to handle, for declaration.
+
   void freeKluFactors();
-  bool analyze();        ///< Drop analysis and factors, then analyse the current pattern.
-  bool factorNumeric();  ///< Full numeric factorization under the current analysis.
-  bool keptOrderSuits(); ///< Whether the refactorization just made grew its pivots acceptably.
-  void markFactorized(); ///< The current stamps are the factors'.
-  void setStampsAside(); ///< Clear the stamps, keeping the factors' list for comparison.
+  bool analyze();         ///< Drop analysis and factors, then analyse the current pattern.
+  bool factorNumeric();   ///< Full numeric factorization under the current analysis.
+  bool keptOrderSuits();  ///< Whether the refactorization just made grew its pivots acceptably.
+  void markFactorized();  ///< The current stamps are the factors'.
+  void keepFactorsList(); ///< Set the factors' stamp list aside for tripletsMatch() to compare.
+  void clearToNothing();  ///< Empty the stamps, keeping the factors' list.
   bool kluSolve(double* rhsSolution, std::size_t dim);
   void buildCsc();
   bool patternMatchesCached() const noexcept;

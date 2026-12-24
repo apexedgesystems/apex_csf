@@ -82,6 +82,91 @@ TEST(MnaAllocationTest, SparseRightHandSidePathAllocatesNothingFromTheFirstSolve
   }
 }
 
+/**
+ * @test Clearing a sparse system and stamping it through declared entries
+ *       allocate nothing, the first pass after the declarations as the
+ *       second, and the stamps are the matrix that is then solved.
+ */
+TEST(MnaAllocationTest, StampsThroughDeclaredEntriesAllocateNothing) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  MnaSystemSparse mna(NETS);
+  std::vector<MnaSystemSparse::ConductanceEntries> chain;
+  for (unsigned net = 1; net + 1 < NETS; ++net) {
+    chain.push_back(mna.declareConductance(net, net + 1));
+  }
+  const MnaSystemSparse::EntryId LOAD = mna.declareEntry(1, 1);
+
+  for (const double SIEMENS : {1e-3, 2e-3}) {
+    AllocationCount count;
+    mna.clear();
+    for (const auto& entries : chain) {
+      mna.addConductance(entries, SIEMENS);
+    }
+    mna.addToEntry(LOAD, 0.5e-3);
+    const std::size_t COUNT = AllocationCount::stop();
+
+    EXPECT_EQ(COUNT, 0U) << "chain of " << SIEMENS << " S";
+  }
+
+  // 10 V over 38 resistors of 500 ohm in series with the 2 kohm load on net 1.
+  mna.addVoltageSource(NETS - 1, 0, 10.0);
+  ASSERT_TRUE(mna.factorize());
+  std::vector<double> voltages(NETS);
+  std::vector<double> currents(1);
+  ASSERT_TRUE(mna.solveInto(voltages.data(), currents.data()));
+  EXPECT_NEAR(voltages[1], 10.0 * 2000.0 / (2000.0 + 38.0 * 500.0), 1e-9);
+}
+
+/**
+ * @test With a chain and its source held as the start, clearing to them and
+ *       stamping the loads allocate nothing: on the first pass, and on those
+ *       that follow a factorization. Holding again with as many stamps
+ *       allocates nothing either.
+ */
+TEST(MnaAllocationTest, ClearingToHeldStampsAllocatesNothing) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  MnaSystemSparse mna(NETS);
+  // The whole circuit stamped once in setup, so that the stamp list has its
+  // storage; then the part that is held.
+  for (int pass = 0; pass < 2; ++pass) {
+    mna.clear();
+    for (unsigned net = 1; net + 1 < NETS; ++net) {
+      mna.addConductance(net, net + 1, 1e-3);
+    }
+    mna.addVoltageSource(1, 0, 10.0);
+    for (unsigned net = 2; pass == 0 && net < NETS; ++net) {
+      mna.addConductance(net, 0, 1e-3);
+    }
+  }
+  mna.holdStampsAsStart();
+  std::vector<double> voltages(NETS);
+  std::vector<double> currents(1);
+
+  for (const double LOAD : {0.5e-3, 1e-3, 2e-3}) {
+    AllocationCount count;
+    mna.clearToStart();
+    for (unsigned net = 2; net < NETS; ++net) {
+      mna.addConductance(net, 0, LOAD);
+    }
+    const std::size_t COUNT = AllocationCount::stop();
+
+    EXPECT_EQ(COUNT, 0U) << "loads of " << LOAD << " S";
+    ASSERT_TRUE(mna.factorize());
+    ASSERT_TRUE(mna.solveInto(voltages.data(), currents.data()));
+    EXPECT_NEAR(voltages[1], 10.0, 1e-9);
+    EXPECT_LT(voltages[NETS - 1], voltages[2]);
+  }
+
+  mna.clearToStart();
+  AllocationCount count;
+  mna.holdStampsAsStart();
+  EXPECT_EQ(AllocationCount::stop(), 0U);
+}
+
 #if COMPAT_HAVE_LAPACKE
 /**
  * @test With LAPACKE, clearing, stamping and solving a dense system into a
