@@ -179,8 +179,12 @@ void* operator new(std::size_t size) {
   throw std::bad_alloc();
 }
 
-void operator delete(void* block) noexcept { std::free(block); }
-void operator delete(void* block, std::size_t /*size*/) noexcept { std::free(block); }
+// Out of line: inlined beside the operator new call it pairs with, the body reads to the
+// compiler as std::free() of a block from operator new (-Wmismatched-new-delete).
+[[gnu::noinline]] void operator delete(void* block) noexcept { std::free(block); }
+[[gnu::noinline]] void operator delete(void* block, std::size_t /*size*/) noexcept {
+  std::free(block);
+}
 
 // The aligned array forms, counted out and back in.
 void* operator new[](std::size_t size, std::align_val_t alignment) {

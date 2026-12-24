@@ -28,11 +28,11 @@
 #include <chrono>
 #include <cstdint>
 
-// The hosted library parks on std::atomic::wait (Semaphore.cpp), a C++20
-// facility the probe's headers do not reach, so a manifest declaring an older
-// dialect fails on this line rather than silently compiling the headers. The
-// library's own sources are built at the project dialect; this line states
-// the floor, it does not compile them at it.
+// C++20 is the hosted library's declared floor (lib.manifest). Without this
+// line a manifest that declared an older dialect would be judged by whether
+// the headers included here happen to compile at it. The library's own
+// sources are built at the project dialect; this line states the floor, it
+// does not compile them at it.
 static_assert(__cplusplus >= 202002L, "utilities_concurrency needs C++20");
 
 using namespace apex::concurrency;

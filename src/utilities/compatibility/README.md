@@ -21,7 +21,7 @@ Header-only compatibility shims providing portability across C++ standards, Open
 
 ## 1. Quick Reference
 
-### Core Language (10 headers)
+### Core Language (11 headers)
 
 | Header                   | Purpose               | Key Features                                                                                             |
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |

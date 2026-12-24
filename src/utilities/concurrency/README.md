@@ -1213,9 +1213,10 @@ These rows move more from run to run than within one, so the table gives
 the runs' range.
 
 The hand-off's waiting thread looks at the count a bounded number of times
-before it sleeps. On both hosts the permit nearly always arrives within
-the looks, so the row is time on the CPU (about 4,350 instructions a
-hand-off on the Thor) and not a sleep and a wake.
+before it sleeps. The row is elapsed time per hand-off (about 4,350
+instructions on the Thor); the benchmark does not count sleeps. A separate
+probe of the same hand-off, pinned, saw no futex wait in six passes on the
+Pi and seven on the Thor.
 
 ### Task dispatch
 
