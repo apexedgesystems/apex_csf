@@ -49,9 +49,11 @@ public:
    * The library loaded is the file at soPath when the call is made, also
    * when a library opened earlier from that path, or from another spelling
    * of it, is still loaded: the file is opened under a spelling of the path
-   * that no other load of the process has used (empty and "." components
-   * added between directory and file name, 193 characters at most), and
-   * that spelling is what the linker's messages and a debugger show. The
+   * that no other load through PluginLoader in the process has used (empty
+   * and "." components added between directory and file name, 193
+   * characters at most, after "./" for a file name alone), and that
+   * spelling is what the linker's messages and a debugger show. A library
+   * the process opens by another route is outside that count. The
    * directory is resolved by the file system as the caller wrote it. Two
    * paths to one unchanged file still share one mapped library, and a
    * library the plugin depends on that is already loaded is not loaded
