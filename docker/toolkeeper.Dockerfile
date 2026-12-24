@@ -3,7 +3,7 @@
 # pass --build-arg TOOLKEEPER=<an image holding /toolkeeper>.
 ARG TOOLKEEPER=toolkeeper-source
 FROM rust:1.89-slim-bullseye AS toolkeeper-source
-RUN cargo install --locked --root /opt/build --git 'https://github.com/apexedgesystems/toolkeeper' --rev 'd256c2cc66bf54653967ae9661075d279e727d77' toolkeeper \
+RUN cargo install --locked --root /opt/build --git 'https://github.com/apexedgesystems/toolkeeper' --rev 'ecde814815446209683e8abe40493b0073ce81b8' toolkeeper \
  && mv /opt/build/bin/toolkeeper /toolkeeper
 FROM ${TOOLKEEPER} AS toolkeeper
 FROM node:26.13.0-bookworm-slim AS node
@@ -20,6 +20,8 @@ RUN apt-get update \
       ca-certificates \
       curl \
       git \
+      libatomic1 \
+      make \
       python3-venv \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory '*'

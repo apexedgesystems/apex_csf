@@ -382,9 +382,10 @@ All toolchains are pre-configured in Docker images. See
 - SuiteSparse (KLU sparse solver, circuit simulation)
 - Rust toolchain (CLI tools)
 - Python 3.11+ with uv (CLI tools)
-- toolkeeper and the tools `toolkeeper.toml` names when the format targets or
-  the commit hook run outside the container (`toolkeeper doctor` lists what
-  is missing; the dev image ships them all)
+- toolkeeper and the tools `toolkeeper.toml` names when the format targets run
+  outside the container (`toolkeeper doctor` lists what is missing; the dev
+  image ships them all). The commit hook can run them in the lint image, so
+  commits on the host need docker alone.
 
 All dependencies are available in the provided Docker images.
 

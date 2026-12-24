@@ -23,12 +23,16 @@ format = "formatters and linters that read files: what `make format-check` runs"
 [hooks]
 pre-commit = "commit"
 
-# toolkeeper is built into the image from this commit of its repository.
+# The lint image: docker/toolkeeper.Dockerfile, which the `lint` compose
+# service builds and the dev image copies its format tools from. make is what
+# the checks are started through inside it. toolkeeper is built into the
+# image from this commit of its repository.
 [image]
-name = "apex.tools"
-dir  = "docker"
+name           = "apex.lint"
+dir            = "docker"
 node           = "26.13.0-bookworm-slim"
-toolkeeper_rev = "d256c2cc66bf54653967ae9661075d279e727d77"
+packages       = ["make"]
+toolkeeper_rev = "ecde814815446209683e8abe40493b0073ce81b8"
 
 # --- Formatters and linters (catalogue tools, run on files) --------------
 

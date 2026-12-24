@@ -45,8 +45,8 @@ What an image is built from is read from its Dockerfile, not listed here: the
 Dockerfile itself and every file a COPY or ADD takes from the repository. In
 docker/base.Dockerfile those copies are all in the `bakes` stage, which is
 what separates a bake from `images`. A Dockerfile is also built from the
-image of another when its stages start there (BUILT_ON): the base file from
-the tools image. One kind of copied file is not an
+image of another when a stage copies from it (BUILT_ON): the base file from
+the lint image. One kind of copied file is not an
 input: a Cargo.toml. cargo needs every member manifest to read the workspace,
 but what it fetches is what Cargo.lock lists; a manifest edit that changed
 that would change the lock.
@@ -175,8 +175,11 @@ ROLE_SUITES = (
     ("tools/analysis/*", frozenset({"rust_analysis", "py"})),
 )
 
-# The images the gate jobs run in: the base file's tiers (build-base, lint,
-# and dev-base under the CUDA shell) and the CUDA layer on two of them.
+# The images the gate jobs run in, as far as they copy files of the
+# repository: the base file's tiers (build-base, and dev-base under the CUDA
+# shell) and the CUDA layer on both. The lint job's image is built from the
+# Dockerfile toolkeeper writes, which copies none; BUILT_ON carries a change
+# to it.
 GATE_DOCKERFILES = (
     "docker/base.Dockerfile",
     "docker/dev/cuda.Dockerfile",
@@ -190,10 +193,11 @@ IMAGE_BUILD_FILES = (
     "docker-compose.ci-cache.yml",
     ".github/actions/dev-setup/action.yml",
 )
-# A Dockerfile with stages that start from the image another one builds: a
-# change to the second rebuilds the images of the first. The base file's lint
-# and dev-base stages start from the tools image, which docker-compose.yml
-# gives them as a build context, so no COPY names it.
+# A Dockerfile with a stage that copies from the image another one builds: a
+# change to the second rebuilds the images of the first. The base file's
+# dev-base stage copies its format tools from the lint image, which
+# docker-compose.yml gives it as a build context, so no COPY names a file of
+# the repository.
 BUILT_ON = {
     "docker/base.Dockerfile": ("docker/toolkeeper.Dockerfile",),
 }

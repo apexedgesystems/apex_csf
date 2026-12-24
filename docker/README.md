@@ -61,15 +61,17 @@ FlameGraph, google-perftools, bpftrace.
 
 ### CI Tiers
 
-Two more targets of `docker/base.Dockerfile`, each carrying only what its
-jobs run:
+Two more images, each carrying only what its jobs run. `apex.build-base` is
+a target of `docker/base.Dockerfile`; `apex.lint` is built from
+`docker/toolkeeper.Dockerfile`, which toolkeeper writes from
+`toolkeeper.toml`:
 
 | Image             | Base         | Description                                                                                                                        |
 | ----------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `apex.build-base` | Ubuntu 24.04 | Compile, link and test: the toolchain and the baked dependencies, offline. The builders inherit it.                                |
 | `apex.lint`       | Ubuntu 24.04 | `make format-check` and `make gitleaks`: toolkeeper and the tools `toolkeeper.toml` names. No C++ or CUDA compiler stack, no bake. |
 
-`apex.base` copies its format tools from the lint target, so a dev shell and
+`apex.base` copies its format tools from the lint image, so a dev shell and
 the CI lint job format with the same files. Build one with
 `docker compose build build-base` or `docker compose build lint`.
 

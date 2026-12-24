@@ -1,7 +1,7 @@
 # ==============================================================================
 # base.Dockerfile - Tiered base images
 #
-# Three published tiers and the two stages two of them are assembled from:
+# Two published tiers and the stages they are assembled from:
 #
 # toolchain  : compilers, build tools, Rust, uv, system libraries, the user.
 #              Reads no lock and no dependency pin. Not published.
@@ -10,13 +10,13 @@
 #              on the toolchain. Not published.
 # build-base : toolchain + bakes. Compile + link + test the release artifacts.
 #              The 10 release builders and the build-test gate inherit only this.
-# lint       : the format check and the secret scan: toolkeeper and the tools
-#              toolkeeper.toml names, with make. No C++ or CUDA compiler stack,
-#              no bakes; built on the tools image docker/toolkeeper.Dockerfile
-#              defines. The CI lint job runs in it.
 # dev-base   : toolchain + tooling (scanners, formatters, profilers, docs) +
 #              bakes. The dev shells (`apex.base` consumers) inherit this. Its
-#              format tools are the lint tier's, copied from it.
+#              format tools are the lint image's, copied from it.
+#
+# The lint image (`apex.lint`: the format check and the secret scan) is not a
+# stage of this file. toolkeeper writes its Dockerfile,
+# docker/toolkeeper.Dockerfile, from toolkeeper.toml.
 #
 # The bakes are the last layers of each tier. They are what changes most often
 # (a lock bump, a dependency pin), and a layer rebuilds whenever one beneath it
@@ -30,12 +30,11 @@
 # Usage:
 #   docker compose build base                       # -> apex.base (dev-base)
 #   docker build --target build-base -f this .      # -> the lean compile/test tier
-#   docker compose build lint                       # -> apex.lint
 #
-# lint and dev-base start from the `tools` build context, which
-# docker-compose.yml points at the image of docker/toolkeeper.Dockerfile. With
-# plain docker, build that file first and pass
-# --build-context tools=docker-image://<its tag>.
+# dev-base copies from the `tools:lint` build context, which
+# docker-compose.yml points at the lint image. With plain docker, build
+# docker/toolkeeper.Dockerfile first and pass
+# --build-context tools:lint=docker-image://<its tag>.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -453,55 +452,12 @@ USER ${USER}
 WORKDIR /home/${USER}
 
 # ==============================================================================
-# Stage: lint - the format check and the secret scan, and nothing else
+# Stage: format-tools - the lint image, under a name dev-base copies from
 # ==============================================================================
-# What `make format-check` and `make gitleaks` run. toolkeeper, the tools it
-# runs and their versions come with the `tools` build context: the image of
-# docker/toolkeeper.Dockerfile, which toolkeeper writes from toolkeeper.toml.
-# Nothing here installs a tool or names a version. This stage adds make, which
-# both checks are started through, libatomic, which the node binary loads,
-# and the workspace's user. Neither check
-# compiles or resolves a dependency, so there is no C++ or CUDA compiler
-# stack and no bake, and a rebuild re-runs no layer of the other tiers.
-# dev-base copies its format tools from here.
-# hadolint ignore=DL3006
-FROM tools AS lint
-
-ARG USER
-ARG HOST_UID
-ARG HOST_GID
-
-LABEL org.opencontainers.image.title="apex.lint" \
-      org.opencontainers.image.description="Format-check and secret-scan tier for Apex CSF" \
-      org.opencontainers.image.vendor="Apex"
-
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-# Container detection flag for scripts that behave differently in containers
-ENV CONTAINER=yes
-
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
-      libatomic1 \
-      make
-
-# The same user as the other tiers, so files a format run rewrites in the
-# mounted workspace keep their owner.
-RUN userdel -r ubuntu 2>/dev/null || true && \
-    groupdel ubuntu 2>/dev/null || true && \
-    groupadd -g ${HOST_GID} ${USER} 2>/dev/null || true && \
-    useradd -l -m -u ${HOST_UID} -g ${HOST_GID} -s /bin/bash -p "*" ${USER} 2>/dev/null || true && \
-    chown -R ${HOST_UID}:${HOST_GID} /home/${USER}
-
-RUN echo "Validating lint image..." && \
-    toolkeeper --version && \
-    make --version && \
-    echo "lint image validation: OK"
-
-USER ${USER}
-WORKDIR /home/${USER}
+# `tools:lint` is a build context, not a registry image: docker-compose.yml
+# points it at the lint image, which is built from the Dockerfile toolkeeper
+# writes. Nothing is added here.
+FROM tools:lint AS format-tools
 
 # ==============================================================================
 # Stage: dev-base - toolchain + tooling (scanners, formatters, profilers, docs)
@@ -587,19 +543,19 @@ RUN git init -q /tmp/bloaty && \
     rm -rf /tmp/bloaty
 
 # ------------------------------------------------------------------------------
-# Format tools and the secret scanner (the lint stage's)
+# Format tools and the secret scanner (the lint image's)
 # ------------------------------------------------------------------------------
 # toolkeeper and what docker/toolkeeper.Dockerfile installed for it: the
 # executables it copied, node with the node tools' packages, and the Python
-# environment that holds the Python tools. Copied from the lint stage, so the
+# environment that holds the Python tools. Copied from the lint image, so the
 # dev shell and the CI lint job run the same files at the versions
 # toolkeeper.toml names. clang-format, cargo fmt and cppcheck are this
 # image's own: the compilers' release line, the toolchain's Rust and the
 # distro package.
-COPY --from=lint /usr/local/bin/toolkeeper /usr/local/bin/hadolint /usr/local/bin/shfmt \
+COPY --from=format-tools /usr/local/bin/toolkeeper /usr/local/bin/hadolint /usr/local/bin/shfmt \
      /usr/local/bin/shellcheck /usr/local/bin/gitleaks /usr/local/bin/node /usr/local/bin/
-COPY --from=lint /opt/node /opt/node
-COPY --from=lint /opt/toolkeeper /opt/toolkeeper
+COPY --from=format-tools /opt/node /opt/node
+COPY --from=format-tools /opt/toolkeeper /opt/toolkeeper
 ENV PATH="${PATH}:/opt/toolkeeper/bin:/opt/node/bin"
 RUN toolkeeper --version && node --version && black --version && cmake-format --version
 
@@ -621,7 +577,7 @@ RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error
 #   cppcheck    : independent static analyzer (+ bundled MISRA C++ addon)
 #   cbmc        : bounded model checker -- proves absence of overflow/OOB/assert
 #   trivy       : vulnerability + secret + SBOM (CycloneDX/SPDX) scanner
-#   gitleaks    : secret scanner (copied from the lint stage above)
+#   gitleaks    : secret scanner (copied from the lint image above)
 #   osv-scanner : dependency vulnerability scanner (OSV database)
 #   semgrep     : pattern-based SAST
 # (mull mutation testing is deferred: no LLVM-21 release build yet.)
