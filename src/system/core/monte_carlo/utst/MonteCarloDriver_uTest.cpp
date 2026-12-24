@@ -436,9 +436,11 @@ struct ReportedCall : apex::concurrency::test::CrewState {
   explicit ReportedCall(std::uint32_t runs, bool holdsEveryRun, std::uint32_t throwCount)
       : runCount(runs), holdEveryRun(holdsEveryRun), throwsLeft(throwCount) {}
 
+  static constexpr std::uint32_t WORKERS = 2;
+
   DriverConfig reportingEveryRun() {
     DriverConfig config;
-    config.threadCount = 2;
+    config.threadCount = WORKERS;
     config.progressInterval = 1;
     config.pollIntervalMs = 1;
     config.onProgress = [this](std::uint32_t started, std::uint32_t total, double) {
@@ -446,10 +448,19 @@ struct ReportedCall : apex::concurrency::test::CrewState {
       while (started > most && !mostStarted.compare_exchange_weak(most, started)) {
       }
       totalReported.store(total, std::memory_order_release);
+      // A throw waits for both workers to be inside a run: a report can arrive with one run
+      // handed out, or with the second handed out and not yet entered, and a throw then would
+      // leave the other worker no run to be held in.
       std::uint32_t left = throwsLeft.load(std::memory_order_acquire);
-      if (left > 0 && throwsLeft.compare_exchange_strong(left, left - 1)) {
-        threw.store(true, std::memory_order_release);
-        throw std::runtime_error("progress callback");
+      if (left > 0 && started >= WORKERS) {
+        while (inside.load(std::memory_order_acquire) < WORKERS &&
+               !abandoned.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        if (throwsLeft.compare_exchange_strong(left, left - 1)) {
+          threw.store(true, std::memory_order_release);
+          throw std::runtime_error("progress callback");
+        }
       }
     };
     return config;
