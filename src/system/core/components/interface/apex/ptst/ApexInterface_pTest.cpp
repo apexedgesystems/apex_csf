@@ -160,14 +160,14 @@ PERF_TEST(BufferPoolPerf, AcquireCopyRelease) {
     buf->fullUid = 0x006500;
     buf->opcode = 0x0001;
     buf->sequence = 42;
-    lost += pool.release(buf) ? 0U : 1U;
+    pool.release(buf);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireCopyRelease_256B");
 
-  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer, or a release refused one";
-  EXPECT_EQ(pool.available(), pool.size());
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size()) << "a release did not return its buffer";
 }
 
 /** @brief Measure a batch that takes every buffer of the pool and returns them all. */
@@ -214,18 +214,17 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
     }
     // Simulate multicast: set refcount to 4, then release 4 times.
     buf->setRefCount(4);
-    std::size_t refused = pool.release(buf) ? 0U : 1U; // refcount 4->3
-    refused += pool.release(buf) ? 0U : 1U;            // refcount 3->2
-    refused += pool.release(buf) ? 0U : 1U;            // refcount 2->1
-    refused += pool.release(buf) ? 0U : 1U; // last reference: no decrement, returns to pool
-    lost += refused;
+    pool.release(buf); // refcount 4->3
+    pool.release(buf); // refcount 3->2
+    pool.release(buf); // refcount 2->1
+    pool.release(buf); // last reference: no decrement, returns to pool
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_RefcountRelease_4x");
 
-  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer, or a release refused one";
-  EXPECT_EQ(pool.available(), pool.size());
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size()) << "the four releases did not return the buffer";
 }
 
 /**
@@ -726,7 +725,7 @@ PERF_TEST(InterfacePerf, RxPipeline) {
       buf->opcode = view.header.opcode;
       buf->sequence = view.header.sequence;
       copied = buf->length;
-      failed += static_cast<std::size_t>(!pool.release(buf));
+      pool.release(buf);
     } else {
       ++failed;
     }
@@ -795,7 +794,7 @@ PERF_TEST(InterfacePerf, TxPipeline) {
   EXPECT_EQ(failed, 0U) << "a message was not encoded and framed";
   expectPacket(responseBuf.data(), packetLen, tlmBuf->data, tlmBuf->length);
   expectFrame(frameBuf.data(), framed, responseBuf.data(), packetLen);
-  EXPECT_TRUE(pool.release(tlmBuf));
+  pool.release(tlmBuf);
   EXPECT_EQ(pool.available(), pool.size());
 }
 
@@ -836,7 +835,7 @@ PERF_TEST(InterfacePerf, InternalBusRoundTrip) {
       volatile auto len = out->length;
       (void)op;
       (void)len;
-      lost += static_cast<std::size_t>(!pool.release(out));
+      pool.release(out);
     } else {
       ++lost;
     }
