@@ -167,7 +167,10 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 // The plain operator new, with the calling thread's seam in front of malloc.
 // The array form and the nothrow forms reach it through the library's
 // defaults; of the aligned forms only the array ones below are replaced.
-void* operator new(std::size_t size) {
+// It and the plain operator delete forms are out of line: with one of the pair inlined beside
+// a call of the other, the compiler reads std::malloc() handed to operator delete, or operator
+// new handed to std::free() (-Wmismatched-new-delete).
+[[gnu::noinline]] void* operator new(std::size_t size) {
   apex::concurrency::test::detail::AllocationFault& fault =
       apex::concurrency::test::detail::allocationFault();
   if (fault.counting && ++fault.made == fault.failAt) {
@@ -179,8 +182,6 @@ void* operator new(std::size_t size) {
   throw std::bad_alloc();
 }
 
-// Out of line: inlined beside the operator new call it pairs with, the body reads to the
-// compiler as std::free() of a block from operator new (-Wmismatched-new-delete).
 [[gnu::noinline]] void operator delete(void* block) noexcept { std::free(block); }
 [[gnu::noinline]] void operator delete(void* block, std::size_t /*size*/) noexcept {
   std::free(block);
