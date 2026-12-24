@@ -124,7 +124,7 @@ if (APEX_TOOLKEEPER)
   fetchcontent_declare(
     toolkeeper
     GIT_REPOSITORY "${TOOLKEEPER_REPOSITORY}"
-    GIT_TAG v0.0.0
+    GIT_TAG v0.1.0
   )
   fetchcontent_makeavailable(toolkeeper)
   unset(_apex_toolkeeper_source)
