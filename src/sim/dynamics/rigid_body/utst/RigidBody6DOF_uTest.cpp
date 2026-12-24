@@ -295,8 +295,16 @@ TEST(InertiaTensorTest, SolveInvertsMultiply) {
   }
 }
 
-/** @test A tensor with no inverse solves to NaN in every component. */
+/** @test A tensor with no inverse solves to NaN in every component. A solve that succeeds runs
+ * first: a result that is whatever the call found in its storage would then be that solve's
+ * numbers, whatever else the process had run. */
 TEST(InertiaTensorTest, SolveOfSingularTensorIsNaN) {
+  const InertiaTensor REGULAR{2.0, 4.0, 8.0};
+  const Vec3 SOLVED = REGULAR.solve(Vec3{1.0, 2.0, 3.0});
+  EXPECT_DOUBLE_EQ(SOLVED.x, 0.5);
+  EXPECT_DOUBLE_EQ(SOLVED.y, 0.5);
+  EXPECT_DOUBLE_EQ(SOLVED.z, 0.375);
+
   const InertiaTensor I{0.0, 0.0, 0.0};
   const Vec3 W = I.solve(Vec3{1.0, 2.0, 3.0});
   EXPECT_TRUE(std::isnan(W.x));
