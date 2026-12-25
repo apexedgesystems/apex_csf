@@ -44,6 +44,9 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: dev-base
+      # The dev stage copies its format tools from the lint image.
+      additional_contexts:
+        "tools:lint": service:lint
       args:
         <<: *build-args
     profiles: ["build-only"]
@@ -64,18 +67,20 @@ services:
     privileged: true
     command: bash
 
-  # Lint tier: pre-commit, the tools its hooks call, and gitleaks, on the
-  # distro image alone (no C++ or CUDA compiler stack, no baked dependencies).
+  # Lint image: toolkeeper and the tools toolkeeper.toml names, with make and
+  # no C++ or CUDA compiler stack. toolkeeper writes its Dockerfile from that
+  # manifest. The image holds no user of its own, so the container runs as
+  # the host's ids and keeps what the tools cache under /tmp.
   # The CI lint job runs `make format-check` and `make gitleaks` here.
   lint:
     <<: *common
     image: apex.lint
     build:
-      context: .
-      dockerfile: docker/base.Dockerfile
-      target: lint
-      args:
-        <<: *build-args
+      context: docker
+      dockerfile: toolkeeper.Dockerfile
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      HOME: /tmp
     command: bash
 
   # ============================================================================

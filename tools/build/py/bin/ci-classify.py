@@ -44,7 +44,9 @@ none of them selects what stands on the build role.
 What an image is built from is read from its Dockerfile, not listed here: the
 Dockerfile itself and every file a COPY or ADD takes from the repository. In
 docker/base.Dockerfile those copies are all in the `bakes` stage, which is
-what separates a bake from `images`. One kind of copied file is not an
+what separates a bake from `images`. A Dockerfile is also built from the
+image of another when a stage copies from it (BUILT_ON): the base file from
+the lint image. One kind of copied file is not an
 input: a Cargo.toml. cargo needs every member manifest to read the workspace,
 but what it fetches is what Cargo.lock lists; a manifest edit that changed
 that would change the lock.
@@ -78,7 +80,8 @@ select: the role rules name directories, and this holds them to the crate
 graph cargo reports.
 
 --dockerfiles prints, for the changed paths on stdin, each Dockerfile under
-docker/ that is one of them or copies one of them: the images the publish
+docker/ that is one of them, copies one of them or is built on one of them:
+the images the publish
 workflow has to rebuild before it follows the graph down to their children.
 
 --check reads a table of cases, one per line as `<decisions> | <paths>` (the
@@ -172,8 +175,11 @@ ROLE_SUITES = (
     ("tools/analysis/*", frozenset({"rust_analysis", "py"})),
 )
 
-# The images the gate jobs run in: the base file's tiers (build-base, lint,
-# and dev-base under the CUDA shell) and the CUDA layer on two of them.
+# The images the gate jobs run in, as far as they copy files of the
+# repository: the base file's tiers (build-base, and dev-base under the CUDA
+# shell) and the CUDA layer on both. The lint job's image is built from the
+# Dockerfile toolkeeper writes, which copies none; BUILT_ON carries a change
+# to it.
 GATE_DOCKERFILES = (
     "docker/base.Dockerfile",
     "docker/dev/cuda.Dockerfile",
@@ -187,6 +193,14 @@ IMAGE_BUILD_FILES = (
     "docker-compose.ci-cache.yml",
     ".github/actions/dev-setup/action.yml",
 )
+# A Dockerfile with a stage that copies from the image another one builds: a
+# change to the second rebuilds the images of the first. The base file's
+# dev-base stage copies its format tools from the lint image, which
+# docker-compose.yml gives it as a build context, so no COPY names a file of
+# the repository.
+BUILT_ON = {
+    "docker/base.Dockerfile": ("docker/toolkeeper.Dockerfile",),
+}
 BAKES_STAGE = "bakes"
 
 # A parser directive: `# key=value`, spaces allowed around each part.
@@ -406,6 +420,7 @@ def image_decisions(paths, gates=GATE_DOCKERFILES):
     baked = set()
     for dockerfile in gates:
         images = images or dockerfile in paths
+        images = images or any(under in paths for under in BUILT_ON.get(dockerfile, ()))
         for stage, source in copied_sources(dockerfile):
             if not decides_image(source):
                 continue
@@ -432,9 +447,13 @@ def dockerfiles_to_rebuild(paths):
     """
     rebuilt = []
     for dockerfile in image_dockerfiles():
-        if dockerfile in paths or any(
-            source != "." and decides_image(source) and touches(paths, source)
-            for _, source in copied_sources(dockerfile)
+        if (
+            dockerfile in paths
+            or any(under in paths for under in BUILT_ON.get(dockerfile, ()))
+            or any(
+                source != "." and decides_image(source) and touches(paths, source)
+                for _, source in copied_sources(dockerfile)
+            )
         ):
             rebuilt.append(dockerfile)
     return rebuilt

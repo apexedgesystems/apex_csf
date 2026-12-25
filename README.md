@@ -382,8 +382,10 @@ All toolchains are pre-configured in Docker images. See
 - SuiteSparse (KLU sparse solver, circuit simulation)
 - Rust toolchain (CLI tools)
 - Python 3.11+ with uv (CLI tools)
-- Node.js 20+ on PATH when the pre-commit hooks run outside the container
-  (prettier and markdownlint run on the system node; the dev image ships one)
+- toolkeeper and the tools `toolkeeper.toml` names when the format targets run
+  outside the container (`toolkeeper doctor` lists what is missing; the dev
+  image ships them all). The commit hook can run them in the lint image, so
+  commits on the host need docker alone.
 
 All dependencies are available in the provided Docker images.
 

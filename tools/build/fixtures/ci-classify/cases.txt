@@ -70,6 +70,8 @@ sh                      | tools/build/sh/package-tools.sh
 # --- the gate images' own definition: every job rebuilds its image -------------
 cpp rust_build rust_ops rust_analysis py sh images | docker/base.Dockerfile
 cpp rust_build rust_ops rust_analysis py sh images | docker/dev/cuda.Dockerfile
+# The lint image's own definition, which the base file's dev stage copies from.
+cpp rust_build rust_ops rust_analysis py sh images | docker/toolkeeper.Dockerfile
 cpp rust_build rust_ops rust_analysis py sh images | docker-compose.yml
 # How CI rebuilds them: the registry-cache overlay and the image setup action.
 cpp rust_build rust_ops rust_analysis py sh images | docker-compose.ci-cache.yml
