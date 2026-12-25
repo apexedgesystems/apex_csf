@@ -42,7 +42,7 @@ tiers   = ["commit", "format"]
 
 # The Rust tools' workspace; the version is the toolchain's.
 [tool.cargo-fmt]
-version = "1.98"
+version = "1.98.0"
 args    = ["--manifest-path", "tools/Cargo.toml"]
 tiers   = ["commit", "format"]
 

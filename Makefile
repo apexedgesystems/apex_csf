@@ -278,7 +278,12 @@ prep:
 	@touch "$(BUILD_DIR)/.env"
 	@if [ "$(PRE_COMMIT_INSTALL)" = "yes" ]; then \
 	  printf '[prep] Installing pre-commit hooks\n'; \
-	  toolkeeper install-hooks; \
+	  if command -v toolkeeper >/dev/null 2>&1; then \
+	    toolkeeper install-hooks; \
+	  else \
+	    TOOLKEEPER_UID=$$(id -u) TOOLKEEPER_GID=$$(id -g) docker compose \
+	      -f docker/docker-compose.toolkeeper.yml run --rm toolkeeper install-hooks --image; \
+	  fi; \
 	fi
 
 # ==============================================================================

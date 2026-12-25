@@ -454,12 +454,7 @@ The tools, their versions and their arguments are `toolkeeper.toml`'s:
 make PRE_COMMIT_INSTALL=yes prep
 ```
 
-That hook calls the toolkeeper it was installed with, so it runs where it
-was installed: inside the dev container. For commits made on the host,
-install the hook that runs the tools in the lint image instead; the host
-needs docker and none of the tools:
-
-```bash
-TOOLKEEPER_UID=$(id -u) TOOLKEEPER_GID=$(id -g) \
-  docker compose -f docker/docker-compose.toolkeeper.yml run --rm toolkeeper install-hooks --image
-```
+The hook runs where it was installed. In the dev container it calls the
+container's toolkeeper. On a host without toolkeeper the same command installs
+a hook that runs the tools in the lint image, so commits on the host need
+docker and none of the tools.

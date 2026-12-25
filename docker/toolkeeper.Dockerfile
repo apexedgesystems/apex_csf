@@ -10,7 +10,7 @@ FROM node:26.13.0-bookworm-slim AS node
 RUN npm install --global --prefix /opt/node \
       markdownlint-cli@0.42.0 \
       prettier@3.1.0
-FROM rust:1.98-slim AS rust
+FROM rust:1.98.0-slim AS rust
 RUN rustup component add rustfmt \
  && mv "$(rustc --print sysroot)" /opt/rust
 FROM ubuntu:24.04

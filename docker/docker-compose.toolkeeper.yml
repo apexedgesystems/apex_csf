@@ -2,7 +2,7 @@
 # The tag is a hash of toolkeeper.Dockerfile: it changes when the image would.
 services:
   toolkeeper:
-    image: ${TOOLKEEPER_IMAGE:-apex.lint}:0b5b7a6585872157
+    image: ${TOOLKEEPER_IMAGE:-apex.lint}:472bb7aa83b5b1c5
     build:
       context: .
       dockerfile: toolkeeper.Dockerfile

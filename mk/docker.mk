@@ -24,7 +24,9 @@ export COMPOSE_DOCKER_CLI_BUILD := 1
 
 # Export host identity for docker compose.
 # UID/GID are bash readonly builtins, so we use HOST_UID/HOST_GID to avoid collision.
-export USER     := $(shell id -un)
+# The lint image has no account for the caller's user ID: id prints the
+# number there, and its message about the missing name is dropped.
+export USER     := $(shell id -un 2>/dev/null)
 export HOST_UID := $(shell id -u)
 export HOST_GID := $(shell id -g)
 # Host's running kernel -- the dev image installs the matching linux-tools so
