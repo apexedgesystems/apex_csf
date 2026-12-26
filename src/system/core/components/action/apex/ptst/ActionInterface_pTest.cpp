@@ -126,14 +126,15 @@ PERF_TEST(ActionInterfacePerf, WatchpointsSteadyState) {
 
   ActionInterface iface = makeEngine(ctx);
 
-  // Arm all 8 watchpoints with GT thresholds that won't fire
+  // Arm every watchpoint slot with a GT threshold that won't fire
   for (std::size_t i = 0; i < WATCHPOINT_TABLE_SIZE; ++i) {
     armWatchpoint(iface.watchpoints[i], static_cast<std::uint16_t>(i + 1),
                   static_cast<std::uint16_t>(i + 1), WatchPredicate::GT,
                   100.0F + static_cast<float>(i) * 10.0F);
   }
 
-  std::printf("\n=== ActionInterface Watchpoints (steady-state, 8 armed) ===\n");
+  std::printf("\n=== ActionInterface Watchpoints (steady-state, %zu armed) ===\n",
+              WATCHPOINT_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -144,7 +145,7 @@ PERF_TEST(ActionInterfacePerf, WatchpointsSteadyState) {
   auto result =
       perf.throughputLoop([&] { processCycle(iface, iface.stats.totalCycles); }, "wp_steady_8");
 
-  std::printf("8 watchpoints (no fire): %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
+  std::printf("Watchpoints (no fire): %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
               result.stats.median * 1000.0);
 }
 
@@ -190,7 +191,7 @@ PERF_TEST(ActionInterfacePerf, SequencesTicking) {
   ResolverCtx ctx;
   ActionInterface iface = makeEngine(ctx);
 
-  // Set up 4 sequences in WAITING state with long delays
+  // Set up every sequence slot in WAITING state with long delays
   for (std::size_t i = 0; i < SEQUENCE_TABLE_SIZE; ++i) {
     auto& seq = iface.sequences[i];
     seq.type = SequenceType::RTS;
@@ -206,7 +207,7 @@ PERF_TEST(ActionInterfacePerf, SequencesTicking) {
     startSequence(seq);
   }
 
-  std::printf("\n=== ActionInterface Sequences (4 waiting) ===\n");
+  std::printf("\n=== ActionInterface Sequences (%zu waiting) ===\n", SEQUENCE_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -217,7 +218,7 @@ PERF_TEST(ActionInterfacePerf, SequencesTicking) {
   auto result =
       perf.throughputLoop([&] { processCycle(iface, iface.stats.totalCycles); }, "seq_waiting_4");
 
-  std::printf("4 sequences (waiting): %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
+  std::printf("Sequences (waiting): %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
               result.stats.median * 1000.0);
 }
 
@@ -271,7 +272,7 @@ PERF_TEST(ActionInterfacePerf, FullPipeline) {
 
   ActionInterface iface = makeEngine(ctx);
 
-  // 8 armed watchpoints (not firing)
+  // Every watchpoint slot armed (not firing)
   for (std::size_t i = 0; i < WATCHPOINT_TABLE_SIZE; ++i) {
     armWatchpoint(iface.watchpoints[i], static_cast<std::uint16_t>(i + 1),
                   static_cast<std::uint16_t>(i + 1), WatchPredicate::GT, 100.0F);
@@ -288,7 +289,7 @@ PERF_TEST(ActionInterfacePerf, FullPipeline) {
     g.refs[1] = static_cast<std::uint16_t>(i * 2 + 2);
   }
 
-  // 4 sequences in WAITING state
+  // Every sequence slot in WAITING state
   for (std::size_t i = 0; i < SEQUENCE_TABLE_SIZE; ++i) {
     auto& seq = iface.sequences[i];
     seq.type = SequenceType::RTS;
@@ -319,7 +320,8 @@ PERF_TEST(ActionInterfacePerf, FullPipeline) {
   processCycle(iface, 0); // Prime
 
   std::printf("\n=== ActionInterface Full Pipeline ===\n");
-  std::printf("  8 watchpoints + 2 groups + 4 sequences + 4 actions\n");
+  std::printf("  %zu watchpoints + 2 groups + %zu sequences + 4 actions\n", WATCHPOINT_TABLE_SIZE,
+              SEQUENCE_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -362,7 +364,7 @@ PERF_TEST(ActionInterfacePerf, IsolatedEvaluateWatchpoints) {
   std::array<std::uint16_t, MAX_EV> events{};
   (void)evaluateWatchpoints(iface, events.data(), MAX_EV);
 
-  std::printf("\n=== Isolated: evaluateWatchpoints (8 armed) ===\n");
+  std::printf("\n=== Isolated: evaluateWatchpoints (%zu armed) ===\n", WATCHPOINT_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -397,7 +399,7 @@ PERF_TEST(ActionInterfacePerf, IsolatedTickSequences) {
     startSequence(seq);
   }
 
-  std::printf("\n=== Isolated: tickSequences (4 waiting) ===\n");
+  std::printf("\n=== Isolated: tickSequences (%zu waiting) ===\n", SEQUENCE_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -455,7 +457,7 @@ PERF_TEST(ActionInterfacePerf, IsolatedProcessActions) {
 
 /* ----------------------------- Scale Tests ----------------------------- */
 
-/** @brief Full pipeline at scale: 32 WPs + 16 groups + 16 sequences + 8 actions. */
+/** @brief Full pipeline at scale: every watchpoint, group and sequence slot, 8 actions. */
 PERF_TEST(ActionInterfacePerf, ScaleFullPipeline) {
   UB_PERF_GUARD(perf);
 
@@ -464,14 +466,14 @@ PERF_TEST(ActionInterfacePerf, ScaleFullPipeline) {
 
   ActionInterface iface = makeEngine(ctx);
 
-  // 32 armed watchpoints
+  // Every watchpoint slot armed
   for (std::size_t i = 0; i < WATCHPOINT_TABLE_SIZE; ++i) {
     armWatchpoint(iface.watchpoints[i], static_cast<std::uint16_t>(i + 1),
                   static_cast<std::uint16_t>(i + 1), WatchPredicate::GT,
                   100.0F + static_cast<float>(i));
   }
 
-  // 16 armed groups (2 refs each, by watchpoint ID)
+  // Every group slot armed (2 refs each, by watchpoint ID)
   for (std::size_t i = 0; i < WATCHPOINT_GROUP_TABLE_SIZE; ++i) {
     auto& g = iface.groups[i];
     g.groupId = static_cast<std::uint16_t>(i + 1);
@@ -482,7 +484,7 @@ PERF_TEST(ActionInterfacePerf, ScaleFullPipeline) {
     g.refs[1] = static_cast<std::uint16_t>((i * 2 + 1) % WATCHPOINT_TABLE_SIZE + 1);
   }
 
-  // 16 sequences in WAITING state (8 RTS + 8 ATS)
+  // Every sequence slot in WAITING state (the RTS slots, then the ATS slots)
   for (std::size_t i = 0; i < SEQUENCE_TABLE_SIZE; ++i) {
     auto& seq = iface.sequences[i];
     seq.type = (i < Config::RTS_SLOT_COUNT) ? SequenceType::RTS : SequenceType::ATS;
@@ -507,7 +509,8 @@ PERF_TEST(ActionInterfacePerf, ScaleFullPipeline) {
   rebuildEventIndex(iface);
   processCycle(iface, 0); // Prime
 
-  std::printf("\n=== Scale: 32 WPs + 16 groups + 16 sequences + 8 actions ===\n");
+  std::printf("\n=== Scale: %zu WPs + %zu groups + %zu sequences + 8 actions ===\n",
+              WATCHPOINT_TABLE_SIZE, WATCHPOINT_GROUP_TABLE_SIZE, SEQUENCE_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -635,9 +638,9 @@ PERF_TEST(ActionInterfacePerf, WatchpointActivateDeactivate) {
 
   DataWatchpoint table[WATCHPOINT_TABLE_SIZE]{};
 
-  std::printf("\n=== Watchpoint Activate/Deactivate (100 defs, 32 slots) ===\n");
+  std::printf("\n=== Watchpoint Activate/Deactivate (100 defs, 32 activated) ===\n");
 
-  // Benchmark activate (fill table to capacity)
+  // Benchmark activate (32 of the table's slots)
   auto activate = perf.throughputLoop(
       [&] {
         // Clear table
@@ -688,13 +691,13 @@ PERF_TEST(ActionInterfacePerf, RebuildWatchpointIndex) {
   ResolverCtx ctx;
   ActionInterface iface = makeEngine(ctx);
 
-  // Fill all 32 watchpoint slots
+  // Fill every watchpoint slot
   for (std::size_t i = 0; i < WATCHPOINT_TABLE_SIZE; ++i) {
     armWatchpoint(iface.watchpoints[i], static_cast<std::uint16_t>(i + 1),
                   static_cast<std::uint16_t>(i + 1), WatchPredicate::GT, 100.0F);
   }
 
-  std::printf("\n=== rebuildWatchpointIndex (32 active WPs) ===\n");
+  std::printf("\n=== rebuildWatchpointIndex (%zu active WPs) ===\n", WATCHPOINT_TABLE_SIZE);
 
   perf.warmup([&] {
     for (int i = 0; i < perf.cycles(); ++i) {
@@ -703,7 +706,7 @@ PERF_TEST(ActionInterfacePerf, RebuildWatchpointIndex) {
   });
 
   auto result = perf.throughputLoop([&] { rebuildWatchpointIndex(iface); }, "rebuild_index_32");
-  std::printf("Rebuild index (32 WPs): %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
+  std::printf("Rebuild index: %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
               result.stats.median * 1000.0);
 }
 
@@ -822,14 +825,14 @@ PERF_TEST(ActionInterfacePerf, CascadingFire) {
               iface.stats.notificationsInvoked);
 }
 
-/** @brief Scale cascade: 32 WPs fire + 16 groups + 16 sequences + notifications. */
+/** @brief Scale cascade: every watchpoint slot fires, every group and sequence slot follows. */
 PERF_TEST(ActionInterfacePerf, ScaleCascadingFire) {
   UB_PERF_GUARD(perf);
 
   ResolverCtx ctx;
   ActionInterface iface = makeEngine(ctx);
 
-  // 32 WPs monitoring consecutive bytes, all GT 100
+  // Every watchpoint slot monitoring consecutive bytes, all GT 100
   for (std::size_t i = 0; i < WATCHPOINT_TABLE_SIZE; ++i) {
     auto& wp = iface.watchpoints[i];
     wp.watchpointId = static_cast<std::uint16_t>(i + 1);
@@ -841,7 +844,7 @@ PERF_TEST(ActionInterfacePerf, ScaleCascadingFire) {
     wp.armed = true;
   }
 
-  // 16 groups, each AND of 2 consecutive WPs
+  // Every group slot, each AND of 2 consecutive WPs
   for (std::size_t i = 0; i < WATCHPOINT_GROUP_TABLE_SIZE; ++i) {
     auto& g = iface.groups[i];
     g.groupId = static_cast<std::uint16_t>(i + 1);
@@ -853,7 +856,7 @@ PERF_TEST(ActionInterfacePerf, ScaleCascadingFire) {
     g.armed = true;
   }
 
-  // 16 sequences bound to first 16 WP events, 2 COMMAND steps each
+  // Every sequence slot bound to one of the first WP events, 2 COMMAND steps each
   for (std::size_t i = 0; i < SEQUENCE_TABLE_SIZE; ++i) {
     auto& seq = iface.sequences[i];
     seq.sequenceId = static_cast<std::uint16_t>(i + 1);
@@ -877,7 +880,8 @@ PERF_TEST(ActionInterfacePerf, ScaleCascadingFire) {
 
   rebuildWatchpointIndex(iface);
 
-  std::printf("\n=== Scale Cascade: 32 WPs -> 16 groups -> 16 seqs -> COMMAND ===\n");
+  std::printf("\n=== Scale Cascade: %zu WPs -> %zu groups -> %zu seqs -> COMMAND ===\n",
+              WATCHPOINT_TABLE_SIZE, WATCHPOINT_GROUP_TABLE_SIZE, SEQUENCE_TABLE_SIZE);
 
   // All bytes above threshold
   for (std::size_t i = 0; i < 64; ++i) {
@@ -961,7 +965,7 @@ PERF_TEST(ActionInterfacePerf, RtsTriggerPath) {
   }
 
   // Fill all execution slots with running sequences so blocking/exclusion
-  // checks have real work (scan 16 entries per check)
+  // checks have real work (a scan of every slot per check)
   for (std::size_t s = 0; s < SEQUENCE_TABLE_SIZE; ++s) {
     auto& seq = iface.sequences[s];
     seq.sequenceId = static_cast<std::uint16_t>(s * 10 + 5); // Non-matching IDs
@@ -971,7 +975,8 @@ PERF_TEST(ActionInterfacePerf, RtsTriggerPath) {
     startSequence(seq);
   }
 
-  std::printf("\n=== RTS Trigger Path (200 catalog, 16 running, blocking + exclusion) ===\n");
+  std::printf("\n=== RTS Trigger Path (200 catalog, %zu running, blocking + exclusion) ===\n",
+              SEQUENCE_TABLE_SIZE);
 
   // Benchmark: catalog lookup + blocking check (scan 16 slots) + exclusion (scan 16 slots)
   const std::uint16_t TARGET_ID = 500; // Middle of 200-entry catalog

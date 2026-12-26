@@ -461,8 +461,8 @@ entry that begins with **Breaking:**.
   and `Latch::countDown()`, `Barrier::arriveAndDrop()`,
   `InterfaceBase::pollSockets()` and `SystemMonitor::telemetry()` are NOT
   RT-safe. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- The performance sections of the concurrency and interface READMEs give
-  figures for a Jetson AGX Thor and a Raspberry Pi 4.
+- The performance sections of the concurrency, interface and action READMEs
+  give figures for a Jetson AGX Thor and a Raspberry Pi 4.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Performance tests allocate with the C library's allocator, as the shipped
   executables do; `-DAPEX_PTEST_TCMALLOC=ON` links gperftools' tcmalloc.
