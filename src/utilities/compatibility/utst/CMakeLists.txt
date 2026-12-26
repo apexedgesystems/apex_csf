@@ -62,11 +62,8 @@ foreach (_variant IN ITEMS Cpp17 Cpp17NoFutex)
     compatibility
     TEST_SUFFIX
     .${_variant}
+    CXX_STANDARD
+    17
     NO_PCH
   )
-  if (TARGET TestUtilitiesCompatibility${_variant})
-    set_target_properties(
-      TestUtilitiesCompatibility${_variant} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
-    )
-  endif ()
 endforeach ()

@@ -29,7 +29,8 @@ option(APEX_PTEST_TCMALLOC "Link gperftools tcmalloc into performance tests" OFF
 # ------------------------------------------------------------------------------
 # _apex_test_executable(TARGET <t> OUTDIR <subdir> SOURCES <src...>
 #                       [INC <dir>] [CUDA <cu...>] [LINK <libs...>]
-#                       [EXTRA_LINK <libs...>] [DEFS <defs...>] [PCH])
+#                       [EXTRA_LINK <libs...>] [DEFS <defs...>]
+#                       [CXX_STANDARD <n>] [PCH])
 #
 # Shared core for every test type: create a GTest/GMock-linked executable,
 # attach CUDA sources, and route the binary to bin/<OUTDIR>/. What each test
@@ -37,7 +38,9 @@ option(APEX_PTEST_TCMALLOC "Link gperftools tcmalloc into performance tests" OFF
 # the public wrapper below -- that is what makes the types distinct.
 # ------------------------------------------------------------------------------
 function (_apex_test_executable)
-  cmake_parse_arguments(TE "PCH" "TARGET;INC;OUTDIR" "SOURCES;CUDA;LINK;EXTRA_LINK;DEFS" ${ARGN})
+  cmake_parse_arguments(
+    TE "PCH" "TARGET;INC;OUTDIR;CXX_STANDARD" "SOURCES;CUDA;LINK;EXTRA_LINK;DEFS" ${ARGN}
+  )
 
   add_executable(${TE_TARGET})
   target_sources(${TE_TARGET} PRIVATE ${TE_SOURCES})
@@ -54,6 +57,15 @@ function (_apex_test_executable)
   # tested for being empty, not for being true.
   if (NOT "${TE_DEFS}" STREQUAL "")
     target_compile_definitions(${TE_TARGET} PRIVATE ${TE_DEFS})
+  endif ()
+
+  # A test may be compiled as an older dialect than the build's, to reach code
+  # the build's own dialect leaves out. Without the argument the target keeps
+  # the build's.
+  if (NOT "${TE_CXX_STANDARD}" STREQUAL "")
+    set_target_properties(
+      ${TE_TARGET} PROPERTIES CXX_STANDARD "${TE_CXX_STANDARD}" CXX_STANDARD_REQUIRED ON
+    )
   endif ()
 
   if (TE_CUDA
@@ -105,6 +117,9 @@ endfunction ()
 #   RESOURCE_LOCK   <n>              optional
 #   TEST_SUFFIX     <text>           optional (appended to each CTest name, for a second
 #                                    target built from sources another target also tests)
+#   CXX_STANDARD    <n>              optional (C++ dialect of the test, required of the
+#                                    compiler; the build's when absent. Pass NO_PCH with
+#                                    it: the precompiled header is the build's dialect)
 #   NO_COVERAGE                      optional flag (skip coverage)
 #   NO_PCH                           optional flag (skip precompiled headers)
 #   TIMING_ALL                       optional flag
@@ -120,7 +135,7 @@ function (apex_add_gtest)
 
   cmake_parse_arguments(
     GT "TIMING_ALL;NO_COVERAGE;NO_PCH"
-    "TARGET;INC;WORKING_DIR;RESOURCE_LOCK;COVERAGE_FOR;REQUIRES_THREADS;TEST_SUFFIX"
+    "TARGET;INC;WORKING_DIR;RESOURCE_LOCK;COVERAGE_FOR;REQUIRES_THREADS;TEST_SUFFIX;CXX_STANDARD"
     "SOURCES;CUDA;LINK;DEFS;LABELS;TIMING_TESTS;TIMING_PATTERNS" ${ARGN}
   )
   apex_require(GT_TARGET GT_SOURCES)
@@ -133,6 +148,10 @@ function (apex_add_gtest)
   set(_defs "")
   if (NOT "${GT_DEFS}" STREQUAL "")
     set(_defs DEFS ${GT_DEFS})
+  endif ()
+  set(_std "")
+  if (NOT "${GT_CXX_STANDARD}" STREQUAL "")
+    set(_std CXX_STANDARD "${GT_CXX_STANDARD}")
   endif ()
   _apex_test_executable(
     TARGET
@@ -148,6 +167,7 @@ function (apex_add_gtest)
     INC
     "${GT_INC}"
     ${_defs}
+    ${_std}
     ${_pch}
   )
 

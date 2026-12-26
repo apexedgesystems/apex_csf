@@ -14,7 +14,8 @@ entry that begins with **Breaking:**.
 ### Added
 
 - `apex_add_gtest()` takes `TEST_SUFFIX`, which is appended to a target's test
-  names so that one test source can be built into several targets.
+  names so that one test source can be built into several targets, and
+  `CXX_STANDARD`, the C++ dialect that target is compiled as.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `LockFreeQueue` can close its producers' side (`close()`, `closed()`), tell
   when every accepted element has been taken (`drained()`), pop for a single
