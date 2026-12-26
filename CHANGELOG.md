@@ -628,11 +628,11 @@ entry that begins with **Breaking:**.
   `Semaphore::acquire()` sleep without `sched_yield` calls.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `TcpSocketServer::writeAll()` allocates only above 64 clients.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - A frame that a TCP client's socket has no room for is counted in
   `InterfaceBase::txDropCount()` and in the interface's statistics summary; it
   was lost without a count. `TcpSocketServer::writeAll()` returns how many
   clients did not take the whole buffer.
-  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `InertiaTensor::solve()` returns NaN in every component for a tensor its
   inverse refuses as singular, where it returned uninitialized values.

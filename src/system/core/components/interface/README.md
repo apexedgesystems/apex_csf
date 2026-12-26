@@ -171,27 +171,40 @@ not established.
 ### TX Wire and Chain
 
 The frame is a SLIP-framed telemetry packet of 128 bytes, sent over
-loopback TCP to a thread that counts the frames it receives.
+loopback TCP to a thread that counts the frames it receives. That client
+thread is bound to a core of its own and the sending thread is kept off
+it, so each frame carries a wake on another core, as it does for a
+client in another process.
 
 | Operation                                    | Thor    | Thor, lowest and highest run | Thor frames/s | Pi 4    | Pi 4, lowest and highest run |
 | -------------------------------------------- | ------- | ---------------------------- | ------------- | ------- | ---------------------------- |
-| Wire write, one frame a call                 | 3.54 us | 3.14 to 3.60 us              | 282K          | 11.3 us | 11.1 to 11.3 us              |
-| Wire write, 64 frames a call                 | 4.43 us | 4.24 to 4.60 us              | 14M           | 13.9 us | 13.7 to 14.0 us              |
-| Chain drain, 32 frames a tick                | 94.5 us | 70.9 to 124 us               | 339K          | 465 us  | 453 to 474 us                |
-| Burst, 8 ticks of 32 frames before one flush | 849 us  | 597 to 968 us                | n/a           | 3.68 ms | 3.56 to 3.72 ms              |
+| Wire write, one frame a call                 | 3.54 us | 3.46 to 3.66 us              | 283K          | 11.0 us | 10.8 to 11.2 us              |
+| Wire write, 64 frames a call                 | 4.43 us | 4.33 to 4.53 us              | 14M           | 13.7 us | 13.4 to 13.9 us              |
+| Chain drain, 32 frames a tick                | 125 us  | 123 to 128 us                | 256K          | 476 us  | 474 to 477 us                |
+| Burst, 8 ticks of 32 frames before one flush | 982 us  | 973 to 992 us                | n/a           | 3.76 ms | 3.74 to 3.79 ms              |
+
+These four rows were measured 2026-12-26, eight runs on the Thor and five
+on the Pi. After its runs each chain case checks that every frame it
+posted reached the client whole and that the interface counted no
+dropped frame.
 
 The chain path (post, outbox drain, pipe, flush, SLIP, wire) is bound by
-the system call: one `send()` per frame is 11.3 us of the chain's 14.5 us
-per frame on the Pi, and 64 frames a call brings the write to 0.22 us per
-frame there and 0.07 us on the Thor, headroom held in reserve and not
-used. On the Thor the chain and burst rows have two levels: the chain
-drain read 113 to 124 us in three runs, 3.5 to 3.9 us per frame against
-the 3.5 us of one `send()`, and 71 to 76 us in the other three. The
-table's median lies between the two levels, where no run read. The burst
-case asserts that no frame is dropped.
+the system call: one `send()` per frame is 11.0 us of the chain's 14.9 us
+per frame on the Pi and 3.5 us of 3.9 us on the Thor, and 64 frames a
+call brings the write to 0.21 us per frame on the Pi and 0.07 us on the
+Thor, headroom held in reserve and not used.
+
+A client that shares the sender's core gives other figures, and they are
+not in the table: the Thor then read the chain drain near 70 us and the
+burst near 550 us, the client preempting the sender at each frame in
+place of the wake across cores, and a sender that was not preempted
+filled the socket and lost frames.
+
 Wire throughput scales as external-I/O poll cadence x TX pipe depth (1 ms
-x 256 messages by default); frames dropped at the TX boundary are counted
-per server and reported in the stats summary.
+x 256 messages by default). A frame is dropped when no buffer is free,
+when the TX pipe is full, or when a client's socket takes none or part
+of it; each is counted per server, summed by `txDropCount()` and
+reported in the statistics summary.
 
 A live run recorded on 2026-09-11 (Raspberry Pi 4, aarch64, SCHED_FIFO)
 sustained 32,000 telemetry frames/s at 0.999 delivery (32 channels x
