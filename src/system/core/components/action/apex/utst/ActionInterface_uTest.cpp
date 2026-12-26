@@ -592,6 +592,62 @@ TEST(ActionInterface, MagnitudeOverMissingFieldsDispatchesNothing) {
   EXPECT_EQ(wp.fireCount, 1U);
 }
 
+/// A stale-for-one-tick watchpoint on the whole block, fed a full sample of 5 and then one byte
+/// holding 6, which is no sample. The block is left at its full length for the caller's last one.
+system_core::data::DataWatchpoint&
+staleWatchpointAfterAShortDatum(ActionInterface& iface, TestBlock& block, ResolverCtx& rctx) {
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, WatchPredicate::GE);
+  wp.function = WatchFunction::STALE;
+  const double THRESHOLD = 1.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  block.bytes[0] = 5;
+  EXPECT_EQ(evaluateOnce(iface), 0U); // Differs from the empty baseline: not stale.
+  EXPECT_EQ(wp.staleTicks, 0U);
+
+  rctx.blockSize = 1;
+  block.bytes[0] = 6;
+  EXPECT_EQ(evaluateOnce(iface), 0U); // No value: nothing counted, nothing kept.
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.lastValue[0], 5U);
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+
+  rctx.blockSize = 8;
+  return wp;
+}
+
+/** @test A short datum is not the sample a stale count compares the next one against: a changed
+ * value after it is still a change. */
+TEST(ActionInterface, ShortDatumIsNotTheStaleBaselineForAChangedValue) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = staleWatchpointAfterAShortDatum(iface, block, rctx);
+
+  // A full sample of 6 after the full 5: the value moved, so nothing is stale.
+  block.bytes[0] = 6;
+  EXPECT_EQ(evaluateOnce(iface), 0U);
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+}
+
+/** @test Nor does a short datum hide a value that has not moved: the same value after it is
+ * stale. */
+TEST(ActionInterface, ShortDatumIsNotTheStaleBaselineForAnUnchangedValue) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = staleWatchpointAfterAShortDatum(iface, block, rctx);
+
+  // A full sample of 5 after the full 5: one tick without a change, which is the threshold.
+  block.bytes[0] = 5;
+  EXPECT_EQ(evaluateOnce(iface), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+  EXPECT_EQ(wp.fireCount, 1U);
+}
+
 /* ----------------------------- Watchpoint Cadence ----------------------------- */
 
 /** @test Watchpoint with cadenceTicks only evaluates on matching ticks. */

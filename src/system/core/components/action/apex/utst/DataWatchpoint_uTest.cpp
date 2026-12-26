@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstring>
+#include <vector>
 
 using system_core::data::applyWatchFunction;
 using system_core::data::DataCategory;
@@ -1154,6 +1155,73 @@ TEST(DataWatchpoint, WatchFunctionStopsAtTheDatumsLength) {
   EXPECT_EQ(applyWatchFunction(wp, BYTES.data(), 1), 0.0);
   EXPECT_EQ(wp.previousValue, 0.0);
   EXPECT_GT(applyWatchFunction(wp, BYTES.data(), 8), 0.0);
+}
+
+/// A watchpoint whose target names eight bytes, for a datum that holds fewer.
+DataWatchpoint eightByteTargetWatchpoint(WatchPredicate predicate, WatchDataType type) {
+  DataWatchpoint wp{};
+  wp.predicate = predicate;
+  wp.dataType = type;
+  wp.target.byteLen = 8;
+  wp.armed = true;
+  return wp;
+}
+
+/** @test A byte predicate does not read a target's length out of a datum that holds less: the
+ * evaluation is false and the kept last value stays. */
+TEST(DataWatchpoint, BytePredicateRefusesATargetLongerThanTheDatum) {
+  // One byte of datum. The seven after it are what a read of the target's length would take.
+  const std::array<std::uint8_t, 8> BYTES{0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01};
+
+  // CHANGED: the bytes past the datum differ from the empty last value.
+  {
+    DataWatchpoint wp = eightByteTargetWatchpoint(WatchPredicate::CHANGED, WatchDataType::RAW);
+    wp.lastValue[0] = 0x01;
+    EXPECT_FALSE(evaluatePredicate(wp, BYTES.data(), 1));
+    EXPECT_FALSE(evaluateEdge(wp, BYTES.data(), 1));
+    EXPECT_EQ(wp.lastValue[1], 0U);
+    EXPECT_TRUE(evaluateEdge(wp, BYTES.data(), 8));
+    EXPECT_EQ(wp.lastValue[1], 0x01U);
+  }
+
+  // BIT_SET and RAW EQ: the mask and the pattern match all eight bytes.
+  for (const WatchPredicate PRED : {WatchPredicate::BIT_SET, WatchPredicate::EQ}) {
+    DataWatchpoint wp = eightByteTargetWatchpoint(PRED, WatchDataType::RAW);
+    wp.threshold = BYTES;
+    EXPECT_FALSE(evaluatePredicate(wp, BYTES.data(), 1)) << toString(PRED);
+    EXPECT_TRUE(evaluatePredicate(wp, BYTES.data(), 8)) << toString(PRED);
+  }
+
+  // BIT_CLEAR and RAW NE: no mask bit is set in the datum, and the pattern differs from it.
+  for (const WatchPredicate PRED : {WatchPredicate::BIT_CLEAR, WatchPredicate::NE}) {
+    DataWatchpoint wp = eightByteTargetWatchpoint(PRED, WatchDataType::RAW);
+    wp.threshold.fill(0x02);
+    EXPECT_FALSE(evaluatePredicate(wp, BYTES.data(), 1)) << toString(PRED);
+    EXPECT_TRUE(evaluatePredicate(wp, BYTES.data(), 8)) << toString(PRED);
+  }
+}
+
+/** @test A stale count does not read a target's length out of a datum that holds less either:
+ * nothing is counted and nothing is kept. */
+TEST(DataWatchpoint, StaleRefusesATargetLongerThanTheDatum) {
+  DataWatchpoint wp = eightByteTargetWatchpoint(WatchPredicate::GE, WatchDataType::UINT8);
+  wp.function = WatchFunction::STALE;
+  const double THRESHOLD = 1.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  // One byte of datum, in an allocation of one byte: a read of eight leaves it.
+  const std::vector<std::uint8_t> DATUM(1, 0x01);
+  EXPECT_FALSE(watchFunctionInputFits(wp, DATUM.data(), DATUM.size()));
+  EXPECT_FALSE(evaluateEdge(wp, DATUM.data(), DATUM.size()));
+  EXPECT_FALSE(evaluateEdge(wp, DATUM.data(), DATUM.size()));
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.lastValue[0], 0U);
+
+  // All eight bytes: the first sample differs from the empty last value, the second repeats it.
+  const std::array<std::uint8_t, 8> BYTES{0x01, 0, 0, 0, 0, 0, 0, 0};
+  EXPECT_FALSE(evaluateEdge(wp, BYTES.data(), 8));
+  EXPECT_TRUE(evaluateEdge(wp, BYTES.data(), 8));
+  EXPECT_EQ(wp.staleTicks, 1U);
 }
 
 /** @test The typed read stops at the datum's length by itself, at every width. */

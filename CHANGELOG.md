@@ -627,6 +627,10 @@ entry that begins with **Breaking:**.
 - A watchpoint or step wait condition whose data type is wider than its target
   reads nothing past it and fires nothing, through a watch function as well as
   directly. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A datum a watchpoint cannot read is no longer kept as the value its next
+  `STALE` or `CHANGED` evaluation compares against, and a byte predicate or
+  `STALE` on a target longer than its datum reads nothing and is false.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The on-board parameter constraint check refuses a constraint entry whose size
   its kind cannot have, where it read or wrote past the field.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))

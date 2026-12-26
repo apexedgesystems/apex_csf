@@ -295,7 +295,7 @@ struct DataWatchpoint {
   std::uint16_t eventId{0};                               ///< Event ID fired on trigger.
   std::array<std::uint8_t, WATCH_VALUE_SIZE> threshold{}; ///< Comparison value.
   std::array<std::uint8_t, WATCH_VALUE_SIZE>
-      lastValue{};                      ///< Previous value (for CHANGED/DELTA/RATE).
+      lastValue{};                      ///< Last readable datum (for CHANGED and STALE).
   WatchAssessDelegate customAssess{};   ///< Custom predicate (CUSTOM mode).
   WatchComputeDelegate customCompute{}; ///< Custom compute (WatchFunction::CUSTOM).
   bool armed{false};                    ///< Active flag.
@@ -371,6 +371,27 @@ template <typename T>
   return 0.0;
 }
 
+/**
+ * @brief Bytes a byte-wise read takes from a datum.
+ * @param target Target whose byte length sets the read; 0 reads the datum as it is.
+ * @param dataLen Byte count available.
+ * @return The read's length, at most WATCH_VALUE_SIZE; 0 for a target that names
+ *         more bytes than the datum holds.
+ * @note RT-safe: O(1).
+ *
+ * The byte predicates (BIT_SET, BIT_CLEAR, CHANGED, RAW EQ and NE), the STALE
+ * function and the kept last value all read this many bytes. A zero is a
+ * refusal: the datum is not read, so no read leaves it.
+ */
+[[nodiscard]] inline std::size_t byteReadLen(const DataTarget& target,
+                                             std::size_t dataLen) noexcept {
+  const std::size_t LEN = (target.byteLen == 0) ? dataLen : target.byteLen;
+  if (LEN > dataLen) {
+    return 0;
+  }
+  return (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
+}
+
 } // namespace detail
 
 /**
@@ -382,13 +403,17 @@ template <typename T>
  * @note RT-safe: O(1).
  *
  * The read is one value of the data type, or magnitudeFields of them for
- * MAGNITUDE, and at least one byte. A shorter datum has no value.
+ * MAGNITUDE, and at least one byte. STALE also reads the target's bytes. A
+ * shorter datum has no value.
  */
 [[nodiscard]] inline bool watchFunctionInputFits(const DataWatchpoint& wp, const std::uint8_t* data,
                                                  std::size_t dataLen) noexcept {
   const std::size_t WIDTH = dataTypeSize(wp.dataType);
   if (data == nullptr || dataLen == 0 || dataLen < WIDTH) {
     return false;
+  }
+  if (wp.function == WatchFunction::STALE) {
+    return detail::byteReadLen(wp.target, dataLen) != 0;
   }
   return wp.function != WatchFunction::MAGNITUDE || dataLen >= WIDTH * wp.magnitudeFields;
 }
@@ -470,9 +495,7 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
 
   case WatchFunction::STALE: {
     // Compare current bytes against lastValue
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t CMP_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    if (std::memcmp(data, wp.lastValue.data(), CMP_LEN) == 0) {
+    if (std::memcmp(data, wp.lastValue.data(), detail::byteReadLen(wp.target, dataLen)) == 0) {
       ++wp.staleTicks;
     } else {
       wp.staleTicks = 0;
@@ -588,10 +611,18 @@ template <typename T>
     return wp.customAssess ? wp.customAssess(data, dataLen) : false;
   }
 
+  // The byte predicates read the target's bytes. A target that names more
+  // than the datum holds is not read.
+  const std::size_t BYTES = detail::byteReadLen(wp.target, dataLen);
+  const bool BYTEWISE = PRED == WatchPredicate::BIT_SET || PRED == WatchPredicate::BIT_CLEAR ||
+                        PRED == WatchPredicate::CHANGED || wp.dataType == WatchDataType::RAW;
+  if (BYTEWISE && BYTES == 0) {
+    return false;
+  }
+
   // BIT_SET: (value & threshold) == threshold
   if (PRED == WatchPredicate::BIT_SET) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    for (std::size_t i = 0; i < LEN && i < WATCH_VALUE_SIZE; ++i) {
+    for (std::size_t i = 0; i < BYTES; ++i) {
       if ((data[i] & wp.threshold[i]) != wp.threshold[i]) {
         return false;
       }
@@ -601,8 +632,7 @@ template <typename T>
 
   // BIT_CLEAR: (value & threshold) == 0
   if (PRED == WatchPredicate::BIT_CLEAR) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    for (std::size_t i = 0; i < LEN && i < WATCH_VALUE_SIZE; ++i) {
+    for (std::size_t i = 0; i < BYTES; ++i) {
       if ((data[i] & wp.threshold[i]) != 0) {
         return false;
       }
@@ -612,9 +642,7 @@ template <typename T>
 
   // CHANGED: value differs from lastValue
   if (PRED == WatchPredicate::CHANGED) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t CMP_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    return std::memcmp(data, wp.lastValue.data(), CMP_LEN) != 0;
+    return std::memcmp(data, wp.lastValue.data(), BYTES) != 0;
   }
 
   // Typed comparison (GT, LT, GE, LE, EQ, NE). It reads the type's width:
@@ -645,9 +673,7 @@ template <typename T>
     return detail::compareTyped<double>(data, wp.threshold.data(), PRED);
   case WatchDataType::RAW: {
     // RAW: byte-level memcmp (only EQ/NE meaningful)
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t CMP_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    const int CMP = std::memcmp(data, wp.threshold.data(), CMP_LEN);
+    const int CMP = std::memcmp(data, wp.threshold.data(), BYTES);
     if (PRED == WatchPredicate::EQ) {
       return CMP == 0;
     }
@@ -681,10 +707,11 @@ template <typename T>
  *
  * A datum shorter than the read is an evaluation that is false, on the
  * direct path and through a watch function alike. The read is the data
- * type's width (for MAGNITUDE, that width for each of magnitudeFields).
- * Nothing dispatches, a debounced run starts over as it does on any false
- * evaluation, and the watch function's state (previous value, running sum,
- * stale count) stays as the last readable datum left it.
+ * type's width (for MAGNITUDE, that width for each of magnitudeFields), and
+ * for the byte predicates and STALE the target's bytes. Nothing dispatches,
+ * a debounced run starts over as it does on any false evaluation, and what
+ * the next evaluation compares against (previous value, running sum, stale
+ * count, kept last value) stays as the last readable datum left it.
  */
 inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
                          std::size_t dataLen) noexcept {
@@ -694,12 +721,15 @@ inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
 
   bool result = false;
 
+  // A datum the watch function cannot read has no value to compare and is
+  // not the sample the next one is compared against.
+  const bool READABLE =
+      wp.function == WatchFunction::NONE || watchFunctionInputFits(wp, data, dataLen);
+
   if (wp.function != WatchFunction::NONE) {
     // Compute pipeline: raw -> function -> computed double -> predicate.
-    // A datum the function cannot read has no value to compare.
-    result = watchFunctionInputFits(wp, data, dataLen) &&
-             detail::compareComputed(applyWatchFunction(wp, data, dataLen), wp.threshold.data(),
-                                     wp.predicate);
+    result = READABLE && detail::compareComputed(applyWatchFunction(wp, data, dataLen),
+                                                 wp.threshold.data(), wp.predicate);
   } else {
     // Direct pipeline: raw bytes -> predicate
     result = evaluatePredicate(wp, data, dataLen);
@@ -717,11 +747,11 @@ inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
     ++wp.heldCount;
   }
 
-  // Update lastValue for CHANGED predicate and STALE function
-  if (wp.predicate == WatchPredicate::CHANGED || wp.function == WatchFunction::STALE) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t COPY_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    std::memcpy(wp.lastValue.data(), data, COPY_LEN);
+  // Keep the datum as the last value for the CHANGED predicate and the STALE
+  // function, when it was one they could read.
+  if (READABLE &&
+      (wp.predicate == WatchPredicate::CHANGED || wp.function == WatchFunction::STALE)) {
+    std::memcpy(wp.lastValue.data(), data, detail::byteReadLen(wp.target, dataLen));
   }
 
   // Without a debounce the edge is the dispatch; with one, the first
