@@ -28,22 +28,22 @@ current UTC by interpolating against the most recent TNT.
 
 ## 1. Quick Reference
 
-| Module                    | Purpose                                                 | RT-Safe |
-| ------------------------- | ------------------------------------------------------- | ------- |
-| `TimeServer`              | Core component owning correlation, drift, state machine | Yes     |
-| `TimeAtNextTone`          | 40-byte broadcast message (1 Hz on PPS edge)            | N/A     |
-| `SetReferenceTime`        | GPS / ground / sim -> TimeServer command (16 bytes)     | N/A     |
-| `SetTimeManual`           | No-PPS UTC fallback command (8 bytes)                   | N/A     |
-| `TimeServerTunableParams` | TPRM configuration block (16 bytes)                     | N/A     |
-| `TimeServerOutput`        | Registry OUTPUT block (56 bytes)                        | N/A     |
-| `IPps` (HAL)              | Abstract PPS edge capture interface                     | Yes     |
-| `LinuxPps`                | `/dev/pps[N]` PPS_FETCH ioctl                           | Yes     |
-| `Stm32Pps`                | EXTI + DWT cycle counter                                | Yes     |
-| `PicoPps`                 | RP2040 GPIO IRQ + `time_us_64()`                        | Yes     |
-| `Esp32Pps`                | ESP32-S3 GPIO ISR + `esp_timer_get_time()`              | Yes     |
-| `AvrPps`                  | ATmega328P Timer1 ICP1 input capture                    | Yes     |
-| `C2000Pps`                | TI F28004x eCAP module                                  | Yes     |
-| `MockPps`                 | Software-injected edges for tests                       | Yes     |
+| Module                    | Purpose                                                 | RT-Safe                            |
+| ------------------------- | ------------------------------------------------------- | ---------------------------------- |
+| `TimeServer`              | Core component owning correlation, drift, state machine | Yes; a publish adds the bus's time |
+| `TimeAtNextTone`          | 40-byte broadcast message (1 Hz on PPS edge)            | N/A                                |
+| `SetReferenceTime`        | GPS / ground / sim -> TimeServer command (16 bytes)     | N/A                                |
+| `SetTimeManual`           | No-PPS UTC fallback command (8 bytes)                   | N/A                                |
+| `TimeServerTunableParams` | TPRM configuration block (16 bytes)                     | N/A                                |
+| `TimeServerOutput`        | Registry OUTPUT block (56 bytes)                        | N/A                                |
+| `IPps` (HAL)              | Abstract PPS edge capture interface                     | Yes                                |
+| `LinuxPps`                | `/dev/pps[N]` PPS_FETCH ioctl                           | Yes                                |
+| `Stm32Pps`                | EXTI + DWT cycle counter                                | Yes                                |
+| `PicoPps`                 | RP2040 GPIO IRQ + `time_us_64()`                        | Yes                                |
+| `Esp32Pps`                | ESP32-S3 GPIO ISR + `esp_timer_get_time()`              | Yes                                |
+| `AvrPps`                  | ATmega328P Timer1 ICP1 input capture                    | Yes                                |
+| `C2000Pps`                | TI F28004x eCAP module                                  | Yes                                |
+| `MockPps`                 | Software-injected edges for tests                       | Yes                                |
 
 ### Question-to-Answer
 

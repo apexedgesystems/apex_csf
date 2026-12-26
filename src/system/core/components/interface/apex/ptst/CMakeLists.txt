@@ -25,6 +25,7 @@ apex_add_ptest(
   LINK
   system_core_interface
   system_core_registry
+  system_core_system_component
   system_core_logs
   system_core_protocols_aproto
   utilities_concurrency

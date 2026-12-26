@@ -32,6 +32,11 @@ static_assert(nextPowerOfTwo(17) == 32);
 static_assert(nextPowerOfTwo((std::size_t{1} << 40) + 1) == std::size_t{1} << 41);
 static_assert(nextPowerOfTwo(std::size_t{1} << 63) == std::size_t{1} << 63);
 
+// No power of two holds a count above 2^63, and zero is no count: both give zero.
+static_assert(nextPowerOfTwo((std::size_t{1} << 63) + 1) == 0);
+static_assert(nextPowerOfTwo(~std::size_t{0}) == 0);
+static_assert(nextPowerOfTwo(0) == 0);
+
 // A ring never has fewer than two slots.
 static_assert(ringSlots(0) == 2);
 static_assert(ringSlots(1) == 2);
@@ -65,6 +70,7 @@ TEST(RingOccupancyTest, GivesTheCursorDistanceOnBothSidesOfAnIndexWrap) {
   EXPECT_EQ(ringOccupancy(0, INDEX_MAX, CAPACITY), 1U);
   EXPECT_EQ(ringOccupancy(1, INDEX_MAX, CAPACITY), 2U);
 
+  // Usable in a constant expression.
   static_assert(ringOccupancy(1, INDEX_MAX, 2) == 2);
 }
 
@@ -78,6 +84,4 @@ TEST(RingOccupancyTest, SplitSnapshotGivesZeroNeverAboveCapacity) {
   EXPECT_EQ(ringOccupancy(INDEX_MAX, 0, CAPACITY), 0U);
   EXPECT_EQ(ringOccupancy(INDEX_MAX, 1, CAPACITY), 0U);
   EXPECT_EQ(ringOccupancy(INDEX_MAX - 1, 0, CAPACITY), 0U);
-
-  static_assert(ringOccupancy(INDEX_MAX, 0, 2) <= 2);
 }

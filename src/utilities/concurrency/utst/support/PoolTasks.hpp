@@ -185,7 +185,7 @@ template <class Pool, class... PoolArgs> NullTaskOutcome runAroundNullDelegate(P
   out.accepted = crew->accepted.load();
   out.ran = crew->ran.load();
   out.hasErrors = crew->pool.hasErrors();
-  out.errors = crew->pool.collectErrors().size();
+  out.errors = crew->pool.collectErrors().count;
   return out;
 }
 

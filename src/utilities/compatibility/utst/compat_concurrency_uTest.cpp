@@ -3,9 +3,14 @@
  * @brief Unit tests for compat_concurrency.hpp (concurrency shims).
  */
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -14,6 +19,9 @@
 using apex::compat::SrcLoc;
 using apex::compat::atom::notifyAll;
 using apex::compat::atom::notifyOne;
+using apex::compat::atom::parkIfEq;
+using apex::compat::atom::unparkAll;
+using apex::compat::atom::unparkOne;
 using apex::compat::atom::waitEq;
 
 // =============================================================================
@@ -65,8 +73,8 @@ TEST(CompatConcurrency, SrcLoc_Current) {
  */
 TEST(CompatConcurrency, SrcLoc_Constexpr) {
   // Should compile - current() is constexpr
-  constexpr SrcLoc loc = SrcLoc::current();
-  (void)loc;
+  constexpr SrcLoc LOC = SrcLoc::current();
+  (void)LOC;
   SUCCEED();
 }
 
@@ -129,11 +137,11 @@ TEST(CompatConcurrency, AtomicWait_NotifyAll) {
   std::atomic<int> waitersReady{0};
   std::atomic<int> waitersFinished{0};
 
-  constexpr int numWaiters = 3;
+  constexpr int NUM_WAITERS = 3;
 
   std::vector<std::thread> waiters;
-  waiters.reserve(numWaiters);
-  for (int i = 0; i < numWaiters; ++i) {
+  waiters.reserve(NUM_WAITERS);
+  for (int i = 0; i < NUM_WAITERS; ++i) {
     waiters.emplace_back([&]() {
       waitersReady.fetch_add(1);
       waitEq(flag, 0); // Wait while flag == 0
@@ -142,7 +150,7 @@ TEST(CompatConcurrency, AtomicWait_NotifyAll) {
   }
 
   // Wait for all waiters to be ready
-  while (waitersReady.load() < numWaiters) {
+  while (waitersReady.load() < NUM_WAITERS) {
     std::this_thread::yield();
   }
 
@@ -157,7 +165,7 @@ TEST(CompatConcurrency, AtomicWait_NotifyAll) {
     t.join();
   }
 
-  EXPECT_EQ(waitersFinished.load(), numWaiters);
+  EXPECT_EQ(waitersFinished.load(), NUM_WAITERS);
 }
 
 /**
@@ -199,4 +207,173 @@ TEST(CompatConcurrency, AtomicNotify_NoWaiters) {
   notifyAll(flag);
 
   EXPECT_EQ(flag.load(), 42);
+}
+
+// =============================================================================
+// Park/Unpark Tests
+// =============================================================================
+
+namespace {
+
+/// CPU time the calling thread has used, in nanoseconds.
+std::int64_t threadCpuNs() {
+  timespec used{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
+  return static_cast<std::int64_t>(used.tv_sec) * 1'000'000'000 + used.tv_nsec;
+}
+
+/// How long the parked threads are held before the word changes.
+constexpr std::chrono::milliseconds HOLD{100};
+
+/// Whether a wait on a 32-bit word that finds it unchanged sleeps. Below C++20 and without the
+/// futex the shim has only its spin.
+constexpr bool WAIT_SLEEPS = (__cpp_lib_atomic_wait >= 201907L) || (COMPAT_USE_FUTEX != 0);
+
+} // namespace
+
+/**
+ * @test Park_ReturnsAtOnceWhenTheWordDiffers
+ * @brief Verifies parkIfEq does not block on a word that differs from expected.
+ */
+TEST(CompatConcurrency, Park_ReturnsAtOnceWhenTheWordDiffers) {
+  std::atomic<std::uint32_t> word{0xDEADBEEF};
+
+  parkIfEq(word, std::uint32_t{0});
+
+  EXPECT_EQ(word.load(), 0xDEADBEEF);
+}
+
+/**
+ * @test Park_SleepsUntilUnparkOne
+ * @brief Verifies a thread in parkIfEq sleeps while the word is unchanged and returns for
+ *        unparkOne after the change.
+ *
+ * The waiter parks in a loop on the word, so a park that returned early would show as CPU
+ * time: a sleeping thread uses next to none of the hold, a polling one uses all of it.
+ */
+TEST(CompatConcurrency, Park_SleepsUntilUnparkOne) {
+  if (!WAIT_SLEEPS) {
+    GTEST_SKIP() << "no futex and no std::atomic::wait in this build: the park is a spin";
+  }
+  std::atomic<std::uint32_t> word{0};
+  std::atomic<std::int64_t> waiterCpuNs{0};
+
+  std::thread waiter([&]() {
+    const std::int64_t START = threadCpuNs();
+    while (word.load() == 0) {
+      parkIfEq(word, std::uint32_t{0});
+    }
+    waiterCpuNs.store(threadCpuNs() - START);
+  });
+
+  std::this_thread::sleep_for(HOLD);
+  word.store(1);
+  unparkOne(word);
+  waiter.join();
+
+  EXPECT_LT(waiterCpuNs.load(), std::chrono::nanoseconds(HOLD).count() / 2)
+      << "the parked thread ran for " << waiterCpuNs.load() << " ns of the hold";
+}
+
+/**
+ * @test Park_UnparkAllWakesEveryThread
+ * @brief Verifies unparkAll reaches every thread parked on the word.
+ */
+TEST(CompatConcurrency, Park_UnparkAllWakesEveryThread) {
+  constexpr int WAITERS = 3;
+  std::atomic<std::uint32_t> word{0};
+  std::atomic<int> returned{0};
+
+  std::vector<std::thread> waiters;
+  waiters.reserve(WAITERS);
+  for (int i = 0; i < WAITERS; ++i) {
+    waiters.emplace_back([&]() {
+      while (word.load() == 0) {
+        parkIfEq(word, std::uint32_t{0});
+      }
+      returned.fetch_add(1);
+    });
+  }
+
+  std::this_thread::sleep_for(HOLD);
+  EXPECT_EQ(returned.load(), 0);
+  word.store(1);
+  unparkAll(word);
+  for (auto& t : waiters) {
+    t.join();
+  }
+
+  EXPECT_EQ(returned.load(), WAITERS);
+}
+
+// =============================================================================
+// Waits by Word Width
+// =============================================================================
+
+/**
+ * @test AtomicWait_SleepsOnA32BitWord
+ * @brief Verifies a thread in waitEq on a 32-bit word sleeps while the word is unchanged and
+ *        returns for notifyOne after the change.
+ */
+TEST(CompatConcurrency, AtomicWait_SleepsOnA32BitWord) {
+  if (!WAIT_SLEEPS) {
+    GTEST_SKIP() << "no futex and no std::atomic::wait in this build: the wait is a spin";
+  }
+  std::atomic<std::uint32_t> word{0};
+  std::atomic<std::int64_t> waiterCpuNs{0};
+
+  std::thread waiter([&]() {
+    const std::int64_t START = threadCpuNs();
+    waitEq(word, std::uint32_t{0});
+    waiterCpuNs.store(threadCpuNs() - START);
+  });
+
+  std::this_thread::sleep_for(HOLD);
+  word.store(1);
+  notifyOne(word);
+  waiter.join();
+
+  EXPECT_LT(waiterCpuNs.load(), std::chrono::nanoseconds(HOLD).count() / 2)
+      << "the waiting thread ran for " << waiterCpuNs.load() << " ns of the hold";
+}
+
+/**
+ * @test AtomicWait_NarrowAndWideWordsReturnOnlyOnAChange
+ * @brief Verifies waitEq on a one-byte word and on an eight-byte word stays in the wait while
+ *        the word is unchanged, returns once it changes, and leaves the bytes beside it alone.
+ *
+ * The one-byte word sits in front of three bytes that are not zero, and the eight-byte word
+ * changes in its upper half only: the 32 bits a futex would compare at either address are not
+ * the word.
+ */
+TEST(CompatConcurrency, AtomicWait_NarrowAndWideWordsReturnOnlyOnAChange) {
+  struct Narrow {
+    std::atomic<std::uint8_t> word{7};
+    std::array<std::uint8_t, 3> beside{0xA5, 0xA5, 0xA5};
+  };
+  Narrow narrow;
+  std::atomic<std::uint64_t> wide{1};
+  std::atomic<int> returned{0};
+
+  std::thread narrowWaiter([&]() {
+    waitEq(narrow.word, std::uint8_t{7});
+    returned.fetch_add(1);
+  });
+  std::thread wideWaiter([&]() {
+    waitEq(wide, std::uint64_t{1});
+    returned.fetch_add(1);
+  });
+
+  std::this_thread::sleep_for(HOLD);
+  EXPECT_EQ(returned.load(), 0);
+
+  narrow.word.store(8);
+  notifyOne(narrow.word);
+  wide.store((std::uint64_t{1} << 32) | 1U);
+  notifyAll(wide);
+  narrowWaiter.join();
+  wideWaiter.join();
+
+  EXPECT_EQ(returned.load(), 2);
+  EXPECT_EQ(narrow.beside, (std::array<std::uint8_t, 3>{0xA5, 0xA5, 0xA5}));
 }

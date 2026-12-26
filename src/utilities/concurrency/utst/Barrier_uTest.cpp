@@ -49,13 +49,6 @@ TEST_F(BarrierTest, SingleThreadReleasesImmediately) {
   EXPECT_EQ(crew->barrier.generation(), 1U);
 }
 
-/** @test arriveAndDrop decreases expected */
-TEST_F(BarrierTest, ArriveAndDropDecreasesExpected) {
-  Barrier barrier(3);
-  barrier.arriveAndDrop();
-  EXPECT_EQ(barrier.expected(), 2U);
-}
-
 /** @test With no participants left, a drop completes a phase by itself and the participant
  * count stays at zero: the barrier's only participant drops, then drops again, and an arrival
  * after that completes its phase alone. That arrival waits with a limit, so a count that went
@@ -83,19 +76,31 @@ TEST_F(BarrierTest, ArriveAndWaitForSucceeds) {
   EXPECT_EQ(barrier.generation(), 1U);
 }
 
-/** @test arriveAndWaitFor times out when waiting for others */
-TEST_F(BarrierTest, ArriveAndWaitForTimesOut) {
-  Barrier barrier(2);
-
-  std::thread waiter([&]() {
-    const bool RESULT = barrier.arriveAndWaitFor(std::chrono::milliseconds(50));
-    EXPECT_FALSE(RESULT);
-  });
-
-  waiter.join();
-  // The timed-out arrival is withdrawn: the barrier is back to needing two.
-  EXPECT_EQ(barrier.generation(), 0U);
-  EXPECT_FALSE(barrier.arriveAndWaitFor(std::chrono::milliseconds(10)));
+/** @test A timeout too long to add to the clock waits for the last arrival instead of giving up
+ * at once: the largest nanosecond and hour counts, and three centuries. */
+TEST_F(BarrierTest, ArriveAndWaitForWithATimeoutBeyondTheClockWaitsForTheLastArrival) {
+  struct Shared : CrewState {
+    Barrier barrier{4};
+    std::atomic<int> passed{0};
+    std::atomic<int> returned{0};
+  };
+  const auto ARRIVE = [](auto timeout) {
+    return [timeout](Shared& shared) {
+      shared.passed.fetch_add(shared.barrier.arriveAndWaitFor(timeout) ? 1 : 0);
+      shared.returned.fetch_add(1);
+    };
+  };
+  Crew<Shared> crew;
+  crew.start(ARRIVE(std::chrono::nanoseconds::max()));
+  crew.start(ARRIVE(std::chrono::hours::max()));
+  crew.start(ARRIVE(std::chrono::hours(24 * 365 * 300)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(crew->returned.load(), 0) << "a timed arrival gave up with its timeout far off";
+  // The fourth arrival: with the three still counted it completes the phase.
+  EXPECT_TRUE(crew->barrier.arriveAndWaitFor(apex::concurrency::test::BOUND));
+  ASSERT_TRUE(crew.finish());
+  EXPECT_EQ(crew->passed.load(), 3);
+  EXPECT_EQ(crew->barrier.generation(), 1U);
 }
 
 /* ----------------------------- Concurrent Tests ----------------------------- */
@@ -205,8 +210,8 @@ TEST_F(BarrierTest, DropCountsOnceInCurrentPhase) {
 }
 
 /** @test Drop-then-arrive and arrive-then-drop are the same phase: both end at generation 1 with
- * one participant left for the next phase. Each arrival runs on a thread of its own, so an
- * arrival that never returns fails the case. */
+ * one participant left, who then completes the next phase alone. Each arrival runs on a thread
+ * of its own, so an arrival that never returns fails the case. */
 TEST_F(BarrierTest, DropFirstAndArriveFirstGiveSameGeneration) {
   struct Pair : CrewState {
     Barrier barrier{2};
@@ -225,6 +230,9 @@ TEST_F(BarrierTest, DropFirstAndArriveFirstGiveSameGeneration) {
   ASSERT_TRUE(dropFirst.finish()) << "the arrival after a drop did not pass";
   EXPECT_EQ(dropFirst->barrier.generation(), 1U);
   EXPECT_EQ(dropFirst->barrier.expected(), 1U);
+  EXPECT_TRUE(dropFirst->barrier.arriveAndWaitFor(apex::concurrency::test::BOUND))
+      << "the one participant left did not complete the next phase alone";
+  EXPECT_EQ(dropFirst->barrier.generation(), 2U);
 
   Crew<Pair> arriveFirst;
   arriveFirst.start(ARRIVER);
@@ -236,6 +244,43 @@ TEST_F(BarrierTest, DropFirstAndArriveFirstGiveSameGeneration) {
   ASSERT_TRUE(arriveFirst.finish()) << "the drop did not release the waiting arrival";
   EXPECT_EQ(arriveFirst->barrier.generation(), 1U);
   EXPECT_EQ(arriveFirst->barrier.expected(), 1U);
+  EXPECT_TRUE(arriveFirst->barrier.arriveAndWaitFor(apex::concurrency::test::BOUND))
+      << "the one participant left did not complete the next phase alone";
+  EXPECT_EQ(arriveFirst->barrier.generation(), 2U);
+}
+
+/** @test A timed arrival that waits and is released returns true and stays counted: the phase
+ * after it takes two arrivals again, not three. The waiter's timeout is a minute and the case's
+ * bound is seconds. */
+TEST_F(BarrierTest, TimedArrivalReleasedByTheLastLeavesTheNextPhaseWhole) {
+  struct Pair : CrewState {
+    Barrier barrier{2};
+    std::atomic<bool> arriving{false};
+    std::atomic<int> passed{0};
+    std::atomic<int> returned{0};
+  };
+  Crew<Pair> crew;
+  crew.start([](Pair& state) {
+    state.arriving.store(true, std::memory_order_release);
+    state.passed.fetch_add(state.barrier.arriveAndWaitFor(std::chrono::minutes(1)) ? 1 : 0);
+    state.returned.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(settles([&]() { return crew->arriving.load(); }));
+  EXPECT_FALSE(escapesWithin([&]() { return crew->returned.load() > 0; }))
+      << "one timed arrival of two returned";
+  crew->barrier.arriveAndWait();
+  ASSERT_TRUE(crew.finish()) << "the last arrival did not release the timed one";
+  EXPECT_EQ(crew->passed.load(), 1);
+  EXPECT_EQ(crew->barrier.generation(), 1U);
+
+  crew.start([](Pair& state) {
+    state.passed.fetch_add(state.barrier.arriveAndWaitFor(apex::concurrency::test::BOUND) ? 1 : 0);
+  });
+  EXPECT_TRUE(crew->barrier.arriveAndWaitFor(apex::concurrency::test::BOUND))
+      << "two arrivals did not complete the phase after a released timed arrival";
+  ASSERT_TRUE(crew.finish(2 * apex::concurrency::test::BOUND));
+  EXPECT_EQ(crew->passed.load(), 2);
+  EXPECT_EQ(crew->barrier.generation(), 2U);
 }
 
 /** @test A timed-out arrival is withdrawn: one thread timing out twice on a two-party barrier

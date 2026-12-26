@@ -4,21 +4,22 @@
  * @file ComponentQueues.hpp
  * @brief Per-component queue pairs for async command/telemetry routing.
  *
- * Each component gets a dedicated pair of queues:
- * - cmdInbox: MPMC queue (multiple producers: EXTERNAL_IO + TASK_EXEC threads)
- * - tlmOutbox: SPSC queue (single producer: TASK_EXEC, single consumer: TASK_EXEC)
+ * Each component gets a dedicated pair of queues, each with several producers and one consumer:
+ * - cmdInbox: producers are the EXTERNAL_IO and TASK_EXEC threads; the consumer is the
+ *   interface's command drain
+ * - tlmOutbox: producers are any TASK_EXEC task posting for the component, which under the
+ *   multi-thread scheduler is more than one thread (the telemetry manager posts with a
+ *   subscribed component's UID from its own task); the consumer is the interface's
+ *   telemetry drain
  *
  * This decouples network I/O timing from scheduler-driven component execution.
  *
- * Zero-Copy Architecture:
- * - Queues now store MessageBuffer* (8-byte pointers) instead of AprotoMessage (4KB structs)
- * - Memory reduction: 384KB -> 768 bytes per component (99.8%)
- * - Queue operations: ~50-100x faster (cache-friendly pointer passing)
+ * Zero copy: the queues hold MessageBuffer pointers, not messages. A slot is one queue cell
+ * whatever the message's size, and a push or a pop moves a pointer.
  */
 
 #include "src/system/core/components/interface/apex/inc/MessageBuffer.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
-#include "src/utilities/concurrency/inc/SPSCQueue.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +41,7 @@ inline constexpr std::size_t DEFAULT_TLM_QUEUE_CAPACITY = 64;
 
 /**
  * @struct ComponentQueues
- * @brief RT-safe queue pair for a single component.
+ * @brief Queue pair for a single component.
  *
  * Message Flow:
  * 1. Interface receives APROTO command, allocates MessageBuffer, pushes pointer to cmdInbox
@@ -58,11 +59,21 @@ inline constexpr std::size_t DEFAULT_TLM_QUEUE_CAPACITY = 64;
  * Ownership:
  * - cmdInbox: Interface allocates -> pushes -> pops -> releases
  * - tlmOutbox: Interface allocates -> pushes -> pops -> releases
+ *
+ * Consumers: each queue is popped by one ApexInterface drain, on the one thread that runs it:
+ * cmdInbox by drainCommandsToComponents(), tlmOutbox by drainTelemetryOutboxes(). The drains
+ * pop with LockFreeQueue::tryPopSoleConsumer(), which is correct only while nothing else
+ * pops the queue. No other thread may pop either queue while its drain can run, and that
+ * covers a holder of the pointer ApexInterface::getQueues() returns.
+ *
+ * @note RT-DEPENDS: a push is LockFreeQueue::tryPush(), which repeats its claim while other
+ *       producers push to the same queue. The drains' pop is RT-safe (LockFreeQueue.hpp).
  */
 struct ComponentQueues {
   apex::concurrency::LockFreeQueue<MessageBuffer*>
-      cmdInbox; ///< MPMC: EXTERNAL_IO + TASK_EXEC producers.
-  apex::concurrency::SPSCQueue<MessageBuffer*> tlmOutbox; ///< SPSC: TASK_EXEC -> TASK_EXEC.
+      cmdInbox; ///< EXTERNAL_IO and TASK_EXEC producers; the command drain consumes.
+  apex::concurrency::LockFreeQueue<MessageBuffer*>
+      tlmOutbox; ///< TASK_EXEC producers; the telemetry drain consumes.
 
   /**
    * @brief Construct queue pair with specified capacities.
@@ -74,7 +85,7 @@ struct ComponentQueues {
                   std::size_t tlmCapacity = DEFAULT_TLM_QUEUE_CAPACITY)
       : cmdInbox(cmdCapacity), tlmOutbox(tlmCapacity) {}
 
-  // Non-copyable / non-movable (SPSCQueue is non-copyable).
+  // Non-copyable / non-movable (the queues are).
   ComponentQueues(const ComponentQueues&) = delete;
   ComponentQueues& operator=(const ComponentQueues&) = delete;
   ComponentQueues(ComponentQueues&&) = delete;
@@ -91,7 +102,8 @@ struct ComponentQueues {
  * component registration (before freeze). After freeze, queue allocation
  * is disabled and only queue operations are allowed.
  *
- * @note Thread safety: Allocation is NOT RT-safe, queue operations ARE RT-safe.
+ * @note Allocation is NOT RT-safe. The queues' own operations carry the labels
+ *       ComponentQueues gives them.
  */
 class QueueManager {
 public:

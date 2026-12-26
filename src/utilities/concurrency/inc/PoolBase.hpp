@@ -11,12 +11,13 @@
 
 #include "src/utilities/concurrency/inc/Cache.hpp"
 #include "src/utilities/concurrency/inc/Delegate.hpp"
+#include "src/utilities/concurrency/inc/ThreadConfig.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <queue>
 #include <thread>
 #include <vector>
 
@@ -27,11 +28,10 @@ namespace concurrency {
 
 /**
  * @enum PoolStatus
- * @brief Status codes for thread pool operations and task errors.
+ * @brief Status codes for thread pool operations.
  */
 enum class PoolStatus : std::uint8_t {
   SUCCESS = 0,      ///< Operation completed successfully.
-  TASK_FAILED = 1,  ///< Task returned non-zero error code.
   POOL_STOPPED = 2, ///< Pool is shutting down, task rejected.
   QUEUE_FULL = 3    ///< Queue is full, task rejected (lock-free pool only).
 };
@@ -44,24 +44,32 @@ enum class PoolStatus : std::uint8_t {
  */
 struct TaskError {
   const char* label;      ///< Non-owning pointer to task label (stable storage).
-  std::uint8_t errorCode; ///< Task return code (0 = success, see PoolStatus).
-  PoolStatus status;      ///< Categorized error status.
+  std::uint8_t errorCode; ///< The task's non-zero return code.
+};
+
+/* ----------------------------- TaskErrors ----------------------------- */
+
+/**
+ * @struct TaskErrors
+ * @brief The failures a pool recorded between two collections: the first
+ *        CAPACITY with their label and code, and a count of the rest.
+ *
+ * The record is a fixed part of the pool, so a task that fails allocates
+ * nothing and a pool whose errors nobody collects does not grow.
+ */
+struct TaskErrors {
+  static constexpr std::size_t CAPACITY = 16; ///< Failures kept with their label and code.
+
+  std::array<TaskError, CAPACITY> errors{}; ///< The first `count` failures, in the order recorded.
+  std::size_t count{0};                     ///< Entries of `errors` that hold a failure.
+  std::size_t dropped{0};                   ///< Failures after those: counted, not kept.
 };
 
 /* ----------------------------- PoolConfig ----------------------------- */
 
-/**
- * @struct PoolConfig
- * @brief Configuration applied to all workers at pool construction.
- *
- * Workers are configured once at startup (not per-task), eliminating
- * 10-30us syscall overhead per task dispatch.
- */
-struct PoolConfig {
-  std::int8_t policy{0};                ///< POSIX policy (SCHED_OTHER=0, SCHED_FIFO=1, SCHED_RR=2).
-  std::int8_t priority{0};              ///< POSIX priority (0 for SCHED_OTHER, 1-99 for RT).
-  std::vector<std::uint8_t> affinity{}; ///< CPU affinity (empty = all CPUs).
-};
+/// What every worker of a pool applies to itself once, at start-up: a thread's
+/// configuration, so that no task pays for those system calls.
+using PoolConfig = ThreadConfig;
 
 /* ----------------------------- WorkerTally ----------------------------- */
 
@@ -134,18 +142,22 @@ public:
   PoolBase& operator=(PoolBase&&) = delete;
 
   /**
-   * @brief Check if pool was constructed successfully.
-   * @return True if at least one worker thread is running.
-   * @note RT-safe: Checks worker count.
+   * @brief Check if the pool has its workers.
+   * @return True from a construction that started every worker until
+   *         shutdown() has joined them.
+   * @note RT-safe: one atomic load. Safe beside shutdown() on another thread.
    */
-  [[nodiscard]] bool isValid() const noexcept { return !workers_.empty(); }
+  [[nodiscard]] bool isValid() const noexcept { return workerCount() != 0; }
 
   /**
    * @brief Get the number of worker threads.
-   * @return Number of workers (0 if construction failed).
-   * @note RT-safe: Returns stored size.
+   * @return The constructor's count while the pool is valid; 0 when
+   *         construction failed and once shutdown() has joined the workers.
+   * @note RT-safe: one atomic load. Safe beside shutdown() on another thread.
    */
-  [[nodiscard]] std::size_t workerCount() const noexcept { return workers_.size(); }
+  [[nodiscard]] std::size_t workerCount() const noexcept {
+    return running_.load(std::memory_order_acquire);
+  }
 
   /**
    * @brief Check if any worker is currently executing a task.
@@ -185,11 +197,12 @@ public:
   }
 
   /**
-   * @brief Drain and return any task errors captured by workers.
-   * @return Queue of errors (moved out, internal queue cleared).
-   * @note NOT RT-safe: Acquires mutex, moves queue.
+   * @brief Take the task failures recorded since the last collection.
+   * @return The record, which the pool starts again empty.
+   * @note NOT RT-safe: takes the error mutex, which a worker holds while it
+   *       records a failure. Allocates nothing.
    */
-  [[nodiscard]] std::queue<TaskError> collectErrors();
+  [[nodiscard]] TaskErrors collectErrors();
 
 protected:
   /// @param numThreads Workers spawnWorkers() will start; each gets a tally.
@@ -198,18 +211,19 @@ protected:
 
   /// A worker's body: called once on each worker thread with the pool it
   /// belongs to and the tally that worker passes to runTask().
-  using WorkerEntry = void (*)(void* pool, WorkerTally& tally);
+  using WorkerEntry = void (*)(PoolBase& pool, WorkerTally& tally);
 
   /**
    * @brief Start the workers, as many as the constructor was given.
    * @param config Settings each worker applies to itself before its loop.
    * @param namePrefix Worker i is named `<namePrefix><i>` (15 characters at most on Linux).
-   * @param entry The worker's body.
-   * @param pool Passed to `entry` with the worker's tally.
-   * @return True when every worker started. False when a thread could not
-   *         start (the process or thread limit): the workers that did start
-   *         are running `entry`, and the caller stops them and calls
-   *         joinWorkers(), which leaves the pool invalid.
+   * @param entry The worker's body, called with this pool and the worker's tally.
+   * @return True when every worker started and there is at least one. False
+   *         when the pool was given no workers, or when a thread could not
+   *         start (the process or thread limit, or a failed allocation; no
+   *         exception leaves the call once a worker runs): the workers that
+   *         did start are running `entry`, and the caller stops them and
+   *         calls joinWorkers(), which leaves the pool invalid.
    *
    * Returns only once every started worker has applied its configuration, so
    * workerConfigFailures() is final for the owner's start-up log. The workers
@@ -218,7 +232,7 @@ protected:
    * @note NOT RT-safe: Spawns threads, allocates worker storage.
    */
   [[nodiscard]] bool spawnWorkers(const PoolConfig& config, const char* namePrefix,
-                                  WorkerEntry entry, void* pool);
+                                  WorkerEntry entry);
 
   /**
    * @brief Join every worker and forget them. The pool is not valid afterwards.
@@ -228,12 +242,12 @@ protected:
 
   /**
    * @brief Run one task on the calling worker: count it in flight, call it,
-   *        record a non-zero return code as a TASK_FAILED error. An empty
+   *        record a non-zero return code as a TaskError. An empty
    *        delegate returns zero from its call, so it runs as a task that
    *        succeeds.
    * @param tally The calling worker's own tally.
-   * @note RT-safe unless the task fails: two plain stores around the call.
-   *       Recording a failure takes the error mutex and may allocate.
+   * @note RT-safe when the task is and returns zero: two loads and two
+   *       stores around the call. Recording a failure takes the error mutex.
    */
   void runTask(WorkerTally& tally, const char* label, TaskFn task) {
     tally.started.store(tally.started.load(std::memory_order_relaxed) + 1,
@@ -249,14 +263,15 @@ protected:
 private:
   void recordFailure(const char* label, std::uint8_t code);
 
-  std::vector<std::thread> workers_;           ///< Worker threads.
+  std::vector<std::thread> workers_;    ///< Worker threads; the owner's, in start-up and join.
+  std::atomic<std::size_t> running_{0}; ///< Workers of a valid pool; zero otherwise.
   std::atomic<std::size_t> configFailures_{0}; ///< Workers with a setting that did not apply.
 
   std::vector<WorkerTally> tallies_; ///< One per worker, sized once at construction.
 
   // Error path (rare, mutex-protected)
-  std::queue<TaskError> errorQueue_;                   ///< Collected errors.
-  std::mutex errorMutex_;                              ///< Protects errorQueue_.
+  TaskErrors errors_;                                  ///< Failures since the last collection.
+  std::mutex errorMutex_;                              ///< Protects errors_.
   cache::AlignCl<std::atomic<bool>> hasErrors_{false}; ///< Lock-free error flag.
 };
 

@@ -29,6 +29,7 @@
 #include "src/utilities/helpers/inc/Fd.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -118,20 +119,27 @@ public:
 
   /**
    * @brief Nonblocking write from a caller-provided buffer.
-   * Writes as much as the kernel will accept now; any remainder is queued internally
-   * and flushed when EPOLLOUT is signaled by the event loop.
-   * @return bytes written immediately (>=0), or -1 on error.
+   * Writes as much as the kernel will accept now and keeps none of the rest: the bytes not
+   * taken are the caller's to send again. The client's next writable event reaches the
+   * callback of setOnClientWritable().
+   * @return bytes the kernel took (>=0; 0 when the socket would block), or -1 on error.
    * @note RT-safe: Nonblocking send syscall, no allocation.
    */
   ssize_t write(int clientfd, apex::compat::bytes_span bytes,
                 std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 
+  /// How many clients writeAll() lists on its own stack. Above this a call allocates the list.
+  static constexpr std::size_t WRITE_ALL_STACK_CLIENTS = 64;
+
   /**
-   * @brief Enqueue a buffer to all connected clients (nonblocking).
-   * Each connection will flush on its next EPOLLOUT opportunity.
-   * @note NOT RT-safe: Iterates client set under lock.
+   * @brief Send a buffer to every connected client (nonblocking).
+   * A client whose socket takes less than the whole buffer is sent no more of it: the call
+   * keeps nothing to send later.
+   * @return How many clients did not take the whole buffer (0 with no client connected).
+   * @note NOT RT-safe: takes the client mutex to list the clients, then sends without it.
+   *       No allocation for up to WRITE_ALL_STACK_CLIENTS clients; one per call above that.
    */
-  void writeAll(apex::compat::bytes_span bytes);
+  std::size_t writeAll(apex::compat::bytes_span bytes);
 
   /**
    * @brief Closes the connection to a client.

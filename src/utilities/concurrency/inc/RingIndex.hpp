@@ -4,11 +4,12 @@
  * @file RingIndex.hpp
  * @brief Slot-count and index arithmetic the ring queues share.
  *
- * The queues size their rings to a power of two so an index is reduced with
- * a mask. They keep a head and a tail index that only ever increase and wrap
- * at the width of std::size_t; their difference is meaningful only in that
- * modular arithmetic, and comparing the two values numerically is wrong on
- * either side of a wrap.
+ * The ring queues size their rings to a power of two so an index is reduced
+ * with a mask. SPSCQueue and LockFreeQueue keep a head and a tail index that
+ * only ever increase and wrap at the width of std::size_t; their difference
+ * is meaningful only in that modular arithmetic, and comparing the two values
+ * numerically is wrong on either side of a wrap. RingBuffer keeps its two
+ * indices masked.
  */
 
 #include <cstddef>
@@ -20,7 +21,8 @@ namespace concurrency {
 
 /**
  * @brief Smallest power of two that is not below `value`.
- * @param value A count from 1 to 2^63.
+ * @param value A count from 1 to 2^63. Above 2^63 no such power fits, and zero is no count:
+ *        for both the result is zero, which RingStorage refuses as a slot count.
  * @note RT-safe: bit operations.
  */
 [[nodiscard]] constexpr std::size_t nextPowerOfTwo(std::size_t value) noexcept {

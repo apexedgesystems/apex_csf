@@ -19,8 +19,9 @@ namespace concurrency {
 // One slot is the sentinel that tells full from empty, so the ring has one more slot than the
 // elements it must hold.
 template <class T>
-RingBuffer<T>::RingBuffer(std::size_t capacity) noexcept
+RingBuffer<T>::RingBuffer(std::size_t capacity)
     : mask_(nextPowerOfTwo((capacity < 2 ? 2 : capacity) + 1) - 1), buffer_(mask_ + 1) {
+  static_assert(std::is_default_constructible_v<T>, "T must be default-constructible");
   static_assert(offsetof(RingBuffer, head_) == 0 &&
                     offsetof(RingBuffer, tail_) + sizeof(tail_) <= alignof(RingBuffer),
                 "the two cursors share the object's first aligned unit");

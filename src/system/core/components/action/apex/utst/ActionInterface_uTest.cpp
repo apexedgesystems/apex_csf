@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdint>
 #include <cstring>
 
 using system_core::data::ActionInterface;
@@ -21,6 +23,7 @@ using system_core::data::DataCategory;
 using system_core::data::DataResolveDelegate;
 using system_core::data::DataTarget;
 using system_core::data::EngineStats;
+using system_core::data::evaluateWatchpoints;
 using system_core::data::initArmControlAction;
 using system_core::data::initCommandAction;
 using system_core::data::processActions;
@@ -32,6 +35,7 @@ using system_core::data::ResolvedData;
 using system_core::data::resolveTarget;
 using system_core::data::shouldActivate;
 using system_core::data::WatchDataType;
+using system_core::data::WatchFunction;
 using system_core::data::WatchPredicate;
 
 /* ----------------------------- Test Helpers ----------------------------- */
@@ -422,6 +426,226 @@ TEST(ActionInterface, WatchpointFiresNotification) {
   processCycle(iface, 2);
   EXPECT_EQ(noteCounter, 1U);
   EXPECT_EQ(iface.stats.watchpointsFired, 1U);
+}
+
+/* ----------------------------- Watchpoint On A Short Datum ----------------------------- */
+
+/// Event the short-datum watchpoints dispatch.
+constexpr std::uint16_t SHORT_DATUM_EVENT = 77;
+
+/// Arms watchpoint 0 on the whole resolved block, so the block's size is the datum's length.
+system_core::data::DataWatchpoint&
+armWholeBlockWatchpoint(ActionInterface& iface, WatchDataType type, WatchPredicate predicate) {
+  auto& wp = iface.watchpoints[0];
+  wp.target = {0x007800, DataCategory::OUTPUT, 0, 0};
+  wp.dataType = type;
+  wp.predicate = predicate;
+  wp.eventId = SHORT_DATUM_EVENT;
+  wp.armed = true;
+  return wp;
+}
+
+/// One evaluation pass at the action entry; returns the number of events it collected.
+std::uint8_t evaluateOnce(ActionInterface& iface) {
+  std::array<std::uint16_t, 4> fired{};
+  const std::uint8_t COUNT = evaluateWatchpoints(iface, fired.data(), fired.size());
+  if (COUNT > 0) {
+    EXPECT_EQ(fired[0], SHORT_DATUM_EVENT);
+  }
+  return COUNT;
+}
+
+/** @test A typed comparison on a datum narrower than its type dispatches nothing; a real zero does.
+ */
+TEST(ActionInterface, ShortDatumDispatchesNothingOnTheDirectPath) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 1, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, WatchPredicate::LT);
+  const std::uint64_t THRESHOLD = 1;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  // One byte resolves: nothing to compare, nothing dispatched, and the target did resolve.
+  EXPECT_EQ(evaluateOnce(iface), 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+  EXPECT_EQ(iface.stats.watchpointsFired, 0U);
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+
+  // All eight bytes resolve and read zero: zero is below one, so the event goes out.
+  rctx.blockSize = 8;
+  EXPECT_EQ(evaluateOnce(iface), 1U);
+  EXPECT_EQ(wp.fireCount, 1U);
+}
+
+/** @test A watch function on a datum narrower than its type dispatches nothing, whatever the
+ * predicate. */
+TEST(ActionInterface, ShortDatumDispatchesNothingThroughAWatchFunction) {
+  struct Case {
+    WatchPredicate predicate;
+    double threshold;
+  };
+  // Each of these is true of the value 0.0, which is what an unread datum must not stand for.
+  const std::array<Case, 5> CASES{{{WatchPredicate::LT, 1.0},
+                                   {WatchPredicate::LE, 0.0},
+                                   {WatchPredicate::EQ, 0.0},
+                                   {WatchPredicate::GE, 0.0},
+                                   {WatchPredicate::NE, 5.0}}};
+
+  for (const Case& c : CASES) {
+    TestBlock block{};
+    ResolverCtx rctx{&block, 1, 0x007800};
+    CommandCtx cctx{};
+    ActionInterface iface = makeTestInterface(rctx, cctx);
+
+    auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, c.predicate);
+    wp.function = WatchFunction::DELTA;
+    std::memcpy(wp.threshold.data(), &c.threshold, sizeof(c.threshold));
+
+    EXPECT_EQ(evaluateOnce(iface), 0U) << toString(c.predicate);
+    EXPECT_EQ(wp.fireCount, 0U) << toString(c.predicate);
+    EXPECT_FALSE(wp.lastResult) << toString(c.predicate);
+    EXPECT_EQ(iface.stats.watchpointsFired, 0U) << toString(c.predicate);
+  }
+}
+
+/** @test A short datum leaves a watch function's state alone, and a real zero after it dispatches.
+ */
+TEST(ActionInterface, ShortDatumKeepsTheWatchFunctionsLastSample) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+
+  // DELTA below one: the watched value has stopped moving.
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, WatchPredicate::LT);
+  wp.function = WatchFunction::DELTA;
+  const double THRESHOLD = 1.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  // A full sample of 5 after the initial 0: a delta of 5, not below one.
+  block.bytes[0] = 5;
+  EXPECT_EQ(evaluateOnce(iface), 0U);
+  EXPECT_EQ(wp.previousValue, 5.0);
+
+  // One byte resolves: no value, so no delta, no dispatch, and the last sample stays.
+  rctx.blockSize = 1;
+  EXPECT_EQ(evaluateOnce(iface), 0U);
+  EXPECT_EQ(wp.previousValue, 5.0);
+  EXPECT_EQ(wp.fireCount, 0U);
+
+  // A full sample of 5 again: the delta against the kept sample is a real zero.
+  rctx.blockSize = 8;
+  EXPECT_EQ(evaluateOnce(iface), 1U);
+  EXPECT_EQ(wp.fireCount, 1U);
+}
+
+/** @test A short datum is a false evaluation to the debounce: the run of true ones starts over. */
+TEST(ActionInterface, ShortDatumRestartsADebouncedRun) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+
+  // A delta is never negative, so every readable sample holds the predicate.
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, WatchPredicate::GE);
+  wp.function = WatchFunction::DELTA;
+  wp.minFireCount = 2;
+  const double THRESHOLD = 0.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  EXPECT_EQ(evaluateOnce(iface), 0U); // Held once.
+  rctx.blockSize = 1;
+  EXPECT_EQ(evaluateOnce(iface), 0U); // No value: the run ends here.
+  EXPECT_EQ(wp.heldCount, 0U);
+  rctx.blockSize = 8;
+  EXPECT_EQ(evaluateOnce(iface), 0U); // Held once again.
+  EXPECT_EQ(evaluateOnce(iface), 1U); // Held twice: the one dispatch.
+  EXPECT_EQ(wp.fireCount, 1U);
+}
+
+/** @test A magnitude over fewer fields than it is configured for dispatches nothing. */
+TEST(ActionInterface, MagnitudeOverMissingFieldsDispatchesNothing) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+
+  // |(3, 4, 0)| is 5, below the threshold of 10 once all three fields are there to read.
+  const std::array<float, 3> VECTOR{3.0F, 4.0F, 0.0F};
+  std::memcpy(block.bytes.data(), VECTOR.data(), sizeof(VECTOR));
+
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::FLOAT32, WatchPredicate::LT);
+  wp.function = WatchFunction::MAGNITUDE;
+  wp.magnitudeFields = 3;
+  const double THRESHOLD = 10.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  // Two of the three fields resolve: no magnitude, whatever lies behind them.
+  EXPECT_EQ(evaluateOnce(iface), 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+
+  // All three resolve.
+  rctx.blockSize = 12;
+  EXPECT_EQ(evaluateOnce(iface), 1U);
+  EXPECT_EQ(wp.fireCount, 1U);
+}
+
+/// A stale-for-one-tick watchpoint on the whole block, fed a full sample of 5 and then one byte
+/// holding 6, which is no sample. The block is left at its full length for the caller's last one.
+system_core::data::DataWatchpoint&
+staleWatchpointAfterAShortDatum(ActionInterface& iface, TestBlock& block, ResolverCtx& rctx) {
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, WatchPredicate::GE);
+  wp.function = WatchFunction::STALE;
+  const double THRESHOLD = 1.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+
+  block.bytes[0] = 5;
+  EXPECT_EQ(evaluateOnce(iface), 0U); // Differs from the empty baseline: not stale.
+  EXPECT_EQ(wp.staleTicks, 0U);
+
+  rctx.blockSize = 1;
+  block.bytes[0] = 6;
+  EXPECT_EQ(evaluateOnce(iface), 0U); // No value: nothing counted, nothing kept.
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.lastValue[0], 5U);
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+
+  rctx.blockSize = 8;
+  return wp;
+}
+
+/** @test A short datum is not the sample a stale count compares the next one against: a changed
+ * value after it is still a change. */
+TEST(ActionInterface, ShortDatumIsNotTheStaleBaselineForAChangedValue) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = staleWatchpointAfterAShortDatum(iface, block, rctx);
+
+  // A full sample of 6 after the full 5: the value moved, so nothing is stale.
+  block.bytes[0] = 6;
+  EXPECT_EQ(evaluateOnce(iface), 0U);
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+}
+
+/** @test Nor does a short datum hide a value that has not moved: the same value after it is
+ * stale. */
+TEST(ActionInterface, ShortDatumIsNotTheStaleBaselineForAnUnchangedValue) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = staleWatchpointAfterAShortDatum(iface, block, rctx);
+
+  // A full sample of 5 after the full 5: one tick without a change, which is the threshold.
+  block.bytes[0] = 5;
+  EXPECT_EQ(evaluateOnce(iface), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+  EXPECT_EQ(wp.fireCount, 1U);
 }
 
 /* ----------------------------- Watchpoint Cadence ----------------------------- */

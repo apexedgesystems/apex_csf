@@ -10,6 +10,7 @@
 
 #include "src/utilities/concurrency/inc/Barrier.hpp"
 #include "src/utilities/concurrency/inc/Cache.hpp"
+#include "src/utilities/concurrency/inc/Deadline.hpp"
 #include "src/utilities/concurrency/inc/Delegate.hpp"
 #include "src/utilities/concurrency/inc/Latch.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
@@ -27,11 +28,11 @@
 #include <chrono>
 #include <cstdint>
 
-// The hosted library parks on std::atomic::wait (Semaphore.cpp), a C++20
-// facility the probe's headers do not reach, so a manifest declaring an older
-// dialect fails on this line rather than silently compiling the headers. The
-// library's own sources are built at the project dialect; this line states
-// the floor, it does not compile them at it.
+// C++20 is the hosted library's declared floor (lib.manifest). Without this
+// line a manifest that declared an older dialect would be judged by whether
+// the headers included here happen to compile at it. The library's own
+// sources are built at the project dialect; this line states the floor, it
+// does not compile them at it.
 static_assert(__cplusplus >= 202002L, "utilities_concurrency needs C++20");
 
 using namespace apex::concurrency;
@@ -57,9 +58,14 @@ std::size_t probe() {
   ThreadPoolLockFree lockFree(1, 4);
   const PoolStatus STATUS = lockFree.tryEnqueue("probe", DelegateU8{&noop, nullptr});
   WorkerSignalScope signals;
+  Semaphore permits(1);
+  const bool PERMIT = permits.tryAcquireFor(std::chrono::microseconds(0));
+  permits.release();
   return barrier.expected() + latch.count() + static_cast<std::size_t>(MOVED) +
          static_cast<std::size_t>(HELD) + pool.workerCount() + lockFree.workerConfigFailures() +
          static_cast<std::size_t>(STATUS == PoolStatus::SUCCESS) +
          static_cast<std::size_t>(latch.waitFor(std::chrono::microseconds(0))) +
+         static_cast<std::size_t>(barrier.arriveAndWaitFor(std::chrono::microseconds(0))) +
+         static_cast<std::size_t>(PERMIT) + permits.count() +
          static_cast<std::size_t>(lock.isLocked());
 }

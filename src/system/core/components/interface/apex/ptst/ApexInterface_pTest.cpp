@@ -24,21 +24,28 @@
 #include "src/system/core/infrastructure/protocols/aproto/inc/AprotoCodec.hpp"
 #include "src/system/core/infrastructure/protocols/aproto/inc/AprotoTypes.hpp"
 #include "src/system/core/infrastructure/protocols/framing/slip/inc/SLIPFraming.hpp"
+#include "src/system/core/infrastructure/system_component/posix/inc/IComponentResolver.hpp"
+#include "src/system/core/infrastructure/system_component/posix/inc/SystemComponentBase.hpp"
+#include "src/utilities/compatibility/inc/compat_span.hpp"
 #include "src/utilities/concurrency/inc/LockFreeQueue.hpp"
 #include "src/utilities/concurrency/inc/SPSCQueue.hpp"
+#include "src/utilities/concurrency/ptst/support/Contended.hpp"
 
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <thread>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -53,17 +60,24 @@ using system_core::interface::ComponentQueues;
 using system_core::interface::MessageBuffer;
 using system_core::interface::QueueManager;
 
+using apex::concurrency::perf::ContendedResult;
+using apex::concurrency::perf::measureContended;
+
 /* ----------------------------- Helpers ----------------------------- */
 
 namespace {
+
+/// The component the codec and pipeline cases address their packets to.
+constexpr std::uint32_t PACKET_UID = 0x006500;
 
 /// Build a valid APROTO packet with payload into buf. Returns bytes written.
 inline std::size_t buildTestPacket(std::uint8_t* buf, std::size_t bufSize,
                                    const std::uint8_t* payload, std::size_t payloadLen) {
   aproto::AprotoHeader hdr =
-      aproto::buildHeader(0x006500, 0x0001, 0, static_cast<std::uint16_t>(payloadLen));
+      aproto::buildHeader(PACKET_UID, 0x0001, 0, static_cast<std::uint16_t>(payloadLen));
   std::size_t written = 0;
-  (void)aproto::encodePacket(hdr, {payload, payloadLen}, {buf, bufSize}, written);
+  EXPECT_EQ(aproto::encodePacket(hdr, {payload, payloadLen}, {buf, bufSize}, written),
+            aproto::Status::SUCCESS);
   return written;
 }
 
@@ -73,7 +87,35 @@ inline std::size_t buildFramedPacket(std::uint8_t* frameBuf, std::size_t frameBu
   std::array<std::uint8_t, 4096> packet{};
   const std::size_t PACKET_LEN = buildTestPacket(packet.data(), packet.size(), payload, payloadLen);
   auto r = apex::protocols::slip::encode({packet.data(), PACKET_LEN}, frameBuf, frameBufSize);
+  EXPECT_EQ(r.status, apex::protocols::slip::Status::OK);
   return static_cast<std::size_t>(r.bytesProduced);
+}
+
+/// Fails the case unless the bytes parse as an APROTO packet to PACKET_UID carrying `payload`.
+/// A case calls it after its runs, on what its last timed call wrote.
+inline void expectPacket(const std::uint8_t* packet, std::size_t packetLen,
+                         const std::uint8_t* payload, std::size_t payloadLen) {
+  aproto::PacketView view{};
+  ASSERT_EQ(aproto::createPacketView({packet, packetLen}, view), aproto::Status::SUCCESS);
+  EXPECT_EQ(view.header.fullUid, PACKET_UID);
+  ASSERT_EQ(view.payload.size(), payloadLen);
+  if (payloadLen > 0) {
+    EXPECT_EQ(std::memcmp(view.payload.data(), payload, payloadLen), 0);
+  }
+}
+
+/// Fails the case unless the bytes are one SLIP frame that decodes to `packet`.
+inline void expectFrame(const std::uint8_t* frame, std::size_t frameLen, const std::uint8_t* packet,
+                        std::size_t packetLen) {
+  std::array<std::uint8_t, 4096> decoded{};
+  apex::protocols::slip::DecodeState st;
+  apex::protocols::slip::DecodeConfig cfg;
+  const auto R = apex::protocols::slip::decodeChunk(st, cfg, {frame, frameLen}, decoded.data(),
+                                                    decoded.size());
+  EXPECT_EQ(R.status, apex::protocols::slip::Status::OK);
+  EXPECT_TRUE(R.frameCompleted);
+  ASSERT_EQ(static_cast<std::size_t>(R.bytesProduced), packetLen);
+  EXPECT_EQ(std::memcmp(decoded.data(), packet, packetLen), 0);
 }
 
 } // namespace
@@ -86,13 +128,17 @@ PERF_TEST(BufferPoolPerf, AcquireReleaseCycle) {
 
   BufferPool pool(128, 4096);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(64);
-    pool.release(buf);
+    lost += pool.release(buf) ? 0U : 1U;
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireRelease");
+
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure acquire + memcpy + release (simulates real payload fill). */
@@ -105,8 +151,13 @@ PERF_TEST(BufferPoolPerf, AcquireCopyRelease) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(payload.size());
+    if (buf == nullptr) {
+      ++lost;
+      return;
+    }
     std::memcpy(buf->data, payload.data(), payload.size());
     buf->length = payload.size();
     buf->fullUid = 0x006500;
@@ -117,9 +168,12 @@ PERF_TEST(BufferPoolPerf, AcquireCopyRelease) {
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_AcquireCopyRelease_256B");
+
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size()) << "a release did not return its buffer";
 }
 
-/** @brief Measure acquire/release under contention (exhaust and refill cycle). */
+/** @brief Measure a batch that takes every buffer of the pool and returns them all. */
 PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   UB_PERF_GUARD(perf);
 
@@ -127,19 +181,25 @@ PERF_TEST(BufferPoolPerf, BatchAcquireRelease) {
   BufferPool pool(BATCH_SIZE, 512);
   std::array<MessageBuffer*, BATCH_SIZE> acquired{};
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     // Acquire all buffers.
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
       acquired[i] = pool.acquire(64);
     }
     // Release all buffers.
+    std::size_t batch = 0;
     for (std::size_t i = 0; i < BATCH_SIZE; ++i) {
-      pool.release(acquired[i]);
+      batch += pool.release(acquired[i]) ? 0U : 1U;
     }
+    lost += batch;
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_Batch32_AcquireRelease");
+
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure refcount decrement path (multicast release). */
@@ -148,8 +208,13 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
 
   BufferPool pool(128, 512);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(64);
+    if (buf == nullptr) {
+      ++lost;
+      return;
+    }
     // Simulate multicast: set refcount to 4, then release 4 times.
     buf->setRefCount(4);
     pool.release(buf); // refcount 4->3
@@ -160,37 +225,43 @@ PERF_TEST(BufferPoolPerf, RefcountRelease) {
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "BufferPool_RefcountRelease_4x");
+
+  EXPECT_EQ(lost, 0U) << "an acquire gave no buffer";
+  EXPECT_EQ(pool.available(), pool.size()) << "the four releases did not return the buffer";
 }
 
 /**
- * @brief Measure acquire/release with `--threads N` threads working one pool.
+ * @brief Measure acquire/release with `--threads N` threads working one pool, four when the
+ *        flag is not given.
  *
- * The pool is larger than the thread count, so an acquire finds a buffer unless buffers have
- * been lost; the case fails when the pool does not end full.
+ * The threads start before the measurement, so the figure is one thread's time for an acquire
+ * and a release while the others do the same. Each thread holds one buffer at the most, so
+ * with 64 threads or fewer the pool's first map word always has one free and an acquire finds
+ * it unless buffers have been lost; the case fails when one did not, or when the pool does not
+ * end full. With more threads a single pass over the map may come back empty with buffers free
+ * (BufferPool.hpp), and the case refuses to run.
  */
 PERF_TEST(BufferPoolPerf, ContendedAcquireRelease) {
   UB_PERF_GUARD(perf);
 
   BufferPool pool(128, 512);
-  std::atomic<std::size_t> exhausted{0};
+  ASSERT_LE(perf.threads(), 64) << "more threads than one map word holds buffers";
 
-  auto result = perf.contentionRun(
+  const ContendedResult RESULT = measureContended(
+      perf,
       [&] {
         MessageBuffer* buf = pool.acquire(64);
-        if (buf == nullptr) {
-          exhausted.fetch_add(1U, std::memory_order_relaxed);
-          return;
-        }
-        pool.release(buf);
+        return pool.release(buf);
       },
       "contended");
 
-  std::printf("\nBufferPool contended (%d threads): %.0f calls/s, %zu found the pool empty, "
-              "%zu of %zu buffers in the pool afterwards\n",
-              perf.threads(), result.callsPerSecond, exhausted.load(), pool.available(),
-              pool.size());
+  const double NS = (RESULT.perf.callsPerSecond > 0.0) ? 1e9 / RESULT.perf.callsPerSecond : 0.0;
+  std::printf("\nBufferPool contended (%d threads): %.1f ns per acquire+release of one thread, "
+              "%llu of %llu calls got a buffer, %zu of %zu buffers in the pool afterwards\n",
+              perf.threads(), NS, static_cast<unsigned long long>(RESULT.succeeded),
+              static_cast<unsigned long long>(RESULT.attempted), pool.available(), pool.size());
   EXPECT_EQ(pool.available(), pool.size());
-  EXPECT_EQ(exhausted.load(), 0U);
+  EXPECT_EQ(RESULT.succeeded, RESULT.attempted) << "an acquire found the pool empty";
 }
 
 /* ----------------------------- Queue Benchmarks ----------------------------- */
@@ -202,16 +273,20 @@ PERF_TEST(QueuePerf, SPSCPushPop) {
   apex::concurrency::SPSCQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
-    (void)queue.tryPush(buf);
+    const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
-    (void)queue.tryPop(out);
-    pool.release(out);
+    const bool POPPED = queue.tryPop(out);
+    lost += static_cast<std::size_t>(!(PUSHED & POPPED & pool.release(out)));
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "SPSCQueue_PushPop_Pointer");
+
+  EXPECT_EQ(lost, 0U) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure LockFreeQueue (MPMC) push/pop with MessageBuffer pointers. */
@@ -221,16 +296,20 @@ PERF_TEST(QueuePerf, MPMCPushPop) {
   apex::concurrency::LockFreeQueue<MessageBuffer*> queue(128);
   BufferPool pool(128, 512);
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     MessageBuffer* buf = pool.acquire(32);
-    (void)queue.tryPush(buf);
+    const bool PUSHED = queue.tryPush(buf);
     MessageBuffer* out = nullptr;
-    (void)queue.tryPop(out);
-    pool.release(out);
+    const bool POPPED = queue.tryPop(out);
+    lost += static_cast<std::size_t>(!(PUSHED & POPPED & pool.release(out)));
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "MPMCQueue_PushPop_Pointer");
+
+  EXPECT_EQ(lost, 0U) << "a buffer did not make the trip through the queue";
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Measure QueueManager lookup by fullUid (hash map access). */
@@ -243,6 +322,10 @@ PERF_TEST(QueuePerf, QueueManagerLookup) {
     (void)mgr.allocate(uid);
   }
   mgr.freeze();
+  // The timed lookups are these twelve, over and over; each finds its queues.
+  for (std::uint32_t uid = 0; uid < 12; ++uid) {
+    ASSERT_NE(mgr.get(uid), nullptr);
+  }
 
   std::uint32_t idx = 0;
   auto fn = [&]() {
@@ -258,12 +341,59 @@ PERF_TEST(QueuePerf, QueueManagerLookup) {
 
 /* ----------------------------- Internal Bus Benchmarks ----------------------------- */
 
-/** @brief Measure postInternalCommand throughput (acquire + copy + push). */
-PERF_TEST(InternalBusPerf, PostInternalCommand) {
+namespace {
+
+/// Component double that accepts every command: the consumer the bus cases deliver to.
+class BusSink final : public system_core::system_component::SystemComponentBase {
+public:
+  [[nodiscard]] std::uint16_t componentId() const noexcept override { return 200; }
+  [[nodiscard]] const char* componentName() const noexcept override { return "BusSink"; }
+
+  [[nodiscard]] std::uint8_t
+  handleCommand(std::uint16_t /*opcode*/, apex::compat::rospan<std::uint8_t> /*payload*/,
+                std::vector<std::uint8_t>& /*response*/) noexcept override {
+    ++handled;
+    return 0;
+  }
+
+  std::uint64_t handled{0}; ///< Commands delivered; read by the case after its runs.
+
+protected:
+  [[nodiscard]] std::uint8_t doInit() noexcept override { return 0; }
+};
+
+/// Resolver double that gives every UID the same sink.
+class SinkResolver final : public system_core::system_component::IComponentResolver {
+public:
+  explicit SinkResolver(BusSink* sink) noexcept : sink_(sink) {}
+  [[nodiscard]] system_core::system_component::SystemComponentBase*
+  getComponent(std::uint32_t /*fullUid*/) noexcept override {
+    return sink_;
+  }
+  [[nodiscard]] const system_core::system_component::SystemComponentBase*
+  getComponent(std::uint32_t /*fullUid*/) const noexcept override {
+    return sink_;
+  }
+
+private:
+  BusSink* sink_;
+};
+
+} // namespace
+
+// Each bus case posts and then runs the interface's own drain, which delivers the message and
+// returns its buffer to the pool. The post and the drain are timed together: a post alone cannot
+// repeat, because the pool holds 128 buffers and only the drain gives one back. Every case counts
+// what its posts reported and fails when a post was refused or a message was not delivered.
+
+/** @brief One internal command of 64 bytes: post, deliver to the component, release. */
+PERF_TEST(InternalBusPerf, PostAndDeliverCommand) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
-  // Allocate queues for target component (no socket config needed for internal bus).
+  BusSink sink;
+  SinkResolver resolver(&sink);
+  iface.setComponentResolver(&resolver);
   constexpr std::uint32_t DST_UID = 0x006500;
   (void)iface.allocateQueues(DST_UID);
 
@@ -272,29 +402,26 @@ PERF_TEST(InternalBusPerf, PostInternalCommand) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::uint64_t posted = 0;
+  std::uint64_t refused = 0;
   auto fn = [&]() {
-    (void)iface.postInternalCommand(0x000100, DST_UID, 0x0001, {payload.data(), payload.size()});
-    // Drain to prevent queue full.
-    MessageBuffer* out = nullptr;
-    auto* q = iface.getQueues(DST_UID);
-    if (q != nullptr && q->cmdInbox.tryPop(out)) {
-      // Simulate consuming the buffer: read metadata + release.
-      volatile auto uid = out->fullUid;
-      volatile auto op = out->opcode;
-      (void)uid;
-      (void)op;
-      // Release via pool (need to use release path).
-      // Since we popped from queue, decRef will return to pool.
-      (void)out->decRef(); // refcount 1->0
+    if (iface.postInternalCommand(0x000100, DST_UID, 0x0001, {payload.data(), payload.size()})) {
+      ++posted;
+    } else {
+      ++refused;
     }
+    (void)iface.drainCommandsToComponents();
   };
 
   perf.warmup(fn);
-  perf.throughputLoop(fn, "InternalBus_PostCommand_64B");
+  perf.throughputLoop(fn, "InternalBus_PostAndDeliverCommand_64B");
+
+  EXPECT_EQ(refused, 0U);
+  EXPECT_EQ(sink.handled, posted);
 }
 
-/** @brief Measure postInternalTelemetry throughput. */
-PERF_TEST(InternalBusPerf, PostInternalTelemetry) {
+/** @brief One telemetry message of 128 bytes: post, encode at the boundary, release. */
+PERF_TEST(InternalBusPerf, PostAndDrainTelemetry) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
@@ -306,27 +433,31 @@ PERF_TEST(InternalBusPerf, PostInternalTelemetry) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::uint64_t refused = 0;
   auto fn = [&]() {
-    (void)iface.postInternalTelemetry(SRC_UID, 0x0001, {payload.data(), payload.size()});
-    // Drain to prevent queue full.
-    MessageBuffer* out = nullptr;
-    auto* q = iface.getQueues(SRC_UID);
-    if (q != nullptr && q->tlmOutbox.tryPop(out)) {
-      volatile auto uid = out->fullUid;
-      (void)uid;
-      (void)out->decRef();
+    if (!iface.postInternalTelemetry(SRC_UID, 0x0001, {payload.data(), payload.size()})) {
+      ++refused;
     }
+    iface.drainTelemetryOutboxes();
   };
 
   perf.warmup(fn);
-  perf.throughputLoop(fn, "InternalBus_PostTelemetry_128B");
+  perf.throughputLoop(fn, "InternalBus_PostAndDrainTelemetry_128B");
+
+  EXPECT_EQ(refused, 0U);
+  // The drain counts a frame only when its encode succeeded.
+  EXPECT_EQ(iface.stats().telemetryFrames.load(), iface.stats().internalTelemetrySent.load())
+      << "a posted message was not framed";
 }
 
-/** @brief Measure multicast command to 4 recipients. */
+/** @brief One 32-byte command shared by four recipients: post, deliver four times, release. */
 PERF_TEST(InternalBusPerf, MulticastCommand4) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
+  BusSink sink;
+  SinkResolver resolver(&sink);
+  iface.setComponentResolver(&resolver);
   std::array<std::uint32_t, 4> targets = {0x006500, 0x006600, 0x006700, 0x006800};
   for (auto uid : targets) {
     (void)iface.allocateQueues(uid);
@@ -337,28 +468,30 @@ PERF_TEST(InternalBusPerf, MulticastCommand4) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::uint64_t queued = 0;
+  std::uint64_t calls = 0;
   auto fn = [&]() {
-    (void)iface.postMulticastCommand(0x000100, {targets.data(), targets.size()}, 0x0001,
-                                     {payload.data(), payload.size()});
-    // Drain all queues to prevent full.
-    for (auto uid : targets) {
-      auto* q = iface.getQueues(uid);
-      MessageBuffer* out = nullptr;
-      if (q != nullptr && q->cmdInbox.tryPop(out)) {
-        (void)out->decRef();
-      }
-    }
+    queued += iface.postMulticastCommand(0x000100, {targets.data(), targets.size()}, 0x0001,
+                                         {payload.data(), payload.size()});
+    ++calls;
+    (void)iface.drainCommandsToComponents();
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "InternalBus_Multicast_4Targets_32B");
+
+  EXPECT_EQ(queued, calls * targets.size());
+  EXPECT_EQ(sink.handled, queued);
 }
 
-/** @brief Measure broadcast command to 8 recipients. */
+/** @brief One 16-byte command broadcast to eight recipients: post, deliver eight times, release. */
 PERF_TEST(InternalBusPerf, BroadcastCommand8) {
   UB_PERF_GUARD(perf);
 
   ApexInterface iface;
+  BusSink sink;
+  SinkResolver resolver(&sink);
+  iface.setComponentResolver(&resolver);
   std::array<std::uint32_t, 9> uids = {0x000100, 0x006500, 0x006600, 0x006601, 0x006700,
                                        0x006800, 0x006900, 0x006A00, 0x006B00};
   for (auto uid : uids) {
@@ -367,21 +500,20 @@ PERF_TEST(InternalBusPerf, BroadcastCommand8) {
 
   std::array<std::uint8_t, 16> payload{};
 
+  std::uint64_t queued = 0;
+  std::uint64_t calls = 0;
   auto fn = [&]() {
-    // Broadcast from uid[0], should reach 8 others.
-    (void)iface.postBroadcastCommand(uids[0], 0x0001, {payload.data(), payload.size()});
-    // Drain all queues.
-    for (std::size_t i = 1; i < uids.size(); ++i) {
-      auto* q = iface.getQueues(uids[i]);
-      MessageBuffer* out = nullptr;
-      if (q != nullptr && q->cmdInbox.tryPop(out)) {
-        (void)out->decRef();
-      }
-    }
+    // Broadcast from uids[0]: it reaches the other eight.
+    queued += iface.postBroadcastCommand(uids[0], 0x0001, {payload.data(), payload.size()});
+    ++calls;
+    (void)iface.drainCommandsToComponents();
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "InternalBus_Broadcast_8Targets_16B");
+
+  EXPECT_EQ(queued, calls * (uids.size() - 1U));
+  EXPECT_EQ(sink.handled, queued);
 }
 
 /* ----------------------------- APROTO Codec Benchmarks ----------------------------- */
@@ -391,15 +523,20 @@ PERF_TEST(AprotoCodecPerf, EncodeHeaderOnly) {
   UB_PERF_GUARD(perf);
 
   std::array<std::uint8_t, 64> buf{};
-  aproto::AprotoHeader hdr = aproto::buildHeader(0x006500, 0x0001, 0, 0);
+  aproto::AprotoHeader hdr = aproto::buildHeader(PACKET_UID, 0x0001, 0, 0);
 
+  std::size_t failed = 0;
+  std::size_t written = 0;
   auto fn = [&]() {
-    std::size_t written = 0;
-    (void)aproto::encodePacket(hdr, {}, {buf.data(), buf.size()}, written);
+    failed += static_cast<std::size_t>(aproto::encodePacket(hdr, {}, {buf.data(), buf.size()},
+                                                            written) != aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_EncodeHeaderOnly");
+
+  EXPECT_EQ(failed, 0U) << "an encode was refused";
+  expectPacket(buf.data(), written, nullptr, 0);
 }
 
 /** @brief Benchmark APROTO header-only decoding. */
@@ -408,17 +545,26 @@ PERF_TEST(AprotoCodecPerf, DecodeHeaderOnly) {
 
   std::array<std::uint8_t, 64> buf{};
   std::size_t written = 0;
-  (void)aproto::encodePacket(aproto::buildHeader(0x006500, 0x0001, 42, 0), {},
-                             {buf.data(), buf.size()}, written);
+  ASSERT_EQ(aproto::encodePacket(aproto::buildHeader(PACKET_UID, 0x0001, 42, 0), {},
+                                 {buf.data(), buf.size()}, written),
+            aproto::Status::SUCCESS);
   apex::compat::rospan<std::uint8_t> inSpan{buf.data(), written};
 
+  std::size_t failed = 0;
+  aproto::PacketView view{};
   auto fn = [&]() {
-    aproto::PacketView view{};
-    (void)aproto::createPacketView(inSpan, view);
+    view = aproto::PacketView{};
+    failed +=
+        static_cast<std::size_t>(aproto::createPacketView(inSpan, view) != aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_DecodeHeaderOnly");
+
+  EXPECT_EQ(failed, 0U) << "a decode was refused";
+  EXPECT_EQ(view.header.fullUid, PACKET_UID);
+  EXPECT_EQ(view.header.sequence, 42U);
+  EXPECT_TRUE(view.payload.empty());
 }
 
 /** @brief Benchmark APROTO encode + decode round-trip with 64B payload. */
@@ -431,17 +577,26 @@ PERF_TEST(AprotoCodecPerf, RoundTrip64B) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::size_t failed = 0;
+  aproto::PacketView view{};
   auto fn = [&]() {
-    aproto::AprotoHeader hdr = aproto::buildHeader(0x006500, 0x0001, 0, 64);
+    aproto::AprotoHeader hdr = aproto::buildHeader(PACKET_UID, 0x0001, 0, 64);
     std::size_t written = 0;
-    (void)aproto::encodePacket(hdr, {payload.data(), payload.size()}, {buf.data(), buf.size()},
-                               written);
-    aproto::PacketView view{};
-    (void)aproto::createPacketView({buf.data(), written}, view);
+    failed += static_cast<std::size_t>(aproto::encodePacket(hdr, {payload.data(), payload.size()},
+                                                            {buf.data(), buf.size()},
+                                                            written) != aproto::Status::SUCCESS);
+    view = aproto::PacketView{};
+    failed += static_cast<std::size_t>(aproto::createPacketView({buf.data(), written}, view) !=
+                                       aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_RoundTrip_64B");
+
+  EXPECT_EQ(failed, 0U) << "an encode or a decode was refused";
+  EXPECT_EQ(view.header.fullUid, PACKET_UID);
+  ASSERT_EQ(view.payload.size(), payload.size());
+  EXPECT_EQ(std::memcmp(view.payload.data(), payload.data(), payload.size()), 0);
 }
 
 /** @brief Benchmark APROTO encode with 1KB payload (data copy dominated). */
@@ -454,16 +609,21 @@ PERF_TEST(AprotoCodecPerf, Encode1KB) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
-  aproto::AprotoHeader hdr = aproto::buildHeader(0x006500, 0x0001, 0, 1024);
+  aproto::AprotoHeader hdr = aproto::buildHeader(PACKET_UID, 0x0001, 0, 1024);
 
+  std::size_t failed = 0;
+  std::size_t written = 0;
   auto fn = [&]() {
-    std::size_t written = 0;
-    (void)aproto::encodePacket(hdr, {payload.data(), payload.size()}, {buf.data(), buf.size()},
-                               written);
+    failed += static_cast<std::size_t>(aproto::encodePacket(hdr, {payload.data(), payload.size()},
+                                                            {buf.data(), buf.size()},
+                                                            written) != aproto::Status::SUCCESS);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "APROTO_Encode_1KB");
+
+  EXPECT_EQ(failed, 0U) << "an encode was refused";
+  expectPacket(buf.data(), written, payload.data(), payload.size());
 }
 
 /* ----------------------------- SLIP Framing Benchmarks ----------------------------- */
@@ -478,13 +638,20 @@ PERF_TEST(SlipFramingPerf, EncodeSmallPacket) {
       buildTestPacket(packet.data(), packet.size(), payload.data(), payload.size());
   std::array<std::uint8_t, 256> frameBuf{};
 
+  std::size_t failed = 0;
+  std::size_t framed = 0;
   auto fn = [&]() {
-    (void)apex::protocols::slip::encode({packet.data(), PACKET_LEN}, frameBuf.data(),
-                                        frameBuf.size());
+    const auto R = apex::protocols::slip::encode({packet.data(), PACKET_LEN}, frameBuf.data(),
+                                                 frameBuf.size());
+    failed += static_cast<std::size_t>(R.status != apex::protocols::slip::Status::OK);
+    framed = static_cast<std::size_t>(R.bytesProduced);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "SLIP_Encode_22B_Packet");
+
+  EXPECT_EQ(failed, 0U) << "a frame was not encoded";
+  expectFrame(frameBuf.data(), framed, packet.data(), PACKET_LEN);
 }
 
 /** @brief Benchmark SLIP decode of framed APROTO packet. */
@@ -497,15 +664,22 @@ PERF_TEST(SlipFramingPerf, DecodeSmallPacket) {
       buildFramedPacket(frameBuf.data(), frameBuf.size(), payload.data(), payload.size());
   std::array<std::uint8_t, 128> decodeBuf{};
 
+  std::size_t failed = 0;
+  std::size_t decoded = 0;
   auto fn = [&]() {
     apex::protocols::slip::DecodeState st;
     apex::protocols::slip::DecodeConfig cfg;
-    (void)apex::protocols::slip::decodeChunk(st, cfg, {frameBuf.data(), FRAME_LEN},
-                                             decodeBuf.data(), decodeBuf.size());
+    const auto R = apex::protocols::slip::decodeChunk(st, cfg, {frameBuf.data(), FRAME_LEN},
+                                                      decodeBuf.data(), decodeBuf.size());
+    failed += static_cast<std::size_t>(!R.frameCompleted);
+    decoded = static_cast<std::size_t>(R.bytesProduced);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "SLIP_Decode_22B_Packet");
+
+  EXPECT_EQ(failed, 0U) << "a frame was not decoded to its end";
+  expectPacket(decodeBuf.data(), decoded, payload.data(), payload.size());
 }
 
 /* ----------------------------- End-to-End Benchmarks ----------------------------- */
@@ -527,6 +701,8 @@ PERF_TEST(InterfacePerf, RxPipeline) {
 
   std::array<std::uint8_t, 256> decodeBuf{};
 
+  std::size_t failed = 0;
+  std::size_t copied = 0;
   auto fn = [&]() {
     // 1. SLIP decode
     apex::protocols::slip::DecodeState st;
@@ -537,7 +713,9 @@ PERF_TEST(InterfacePerf, RxPipeline) {
     // 2. APROTO parse
     aproto::PacketView view{};
     const std::size_t DECODED_LEN = static_cast<std::size_t>(slipR.bytesProduced);
-    (void)aproto::createPacketView({decodeBuf.data(), DECODED_LEN}, view);
+    failed += static_cast<std::size_t>(
+        !slipR.frameCompleted ||
+        aproto::createPacketView({decodeBuf.data(), DECODED_LEN}, view) != aproto::Status::SUCCESS);
 
     // 3. Buffer acquire + payload copy (what routeToComponent does)
     MessageBuffer* buf = pool.acquire(view.payload.size());
@@ -549,12 +727,26 @@ PERF_TEST(InterfacePerf, RxPipeline) {
       buf->fullUid = view.header.fullUid;
       buf->opcode = view.header.opcode;
       buf->sequence = view.header.sequence;
+      copied = buf->length;
       pool.release(buf);
+    } else {
+      ++failed;
     }
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "Interface_RxPipeline_64B");
+
+  EXPECT_EQ(failed, 0U) << "a frame was not decoded, parsed and copied into a buffer";
+  EXPECT_EQ(copied, payload.size());
+  EXPECT_EQ(pool.available(), pool.size());
+  // What the last run decoded is the packet that was framed.
+  apex::protocols::slip::DecodeState st;
+  apex::protocols::slip::DecodeConfig cfg;
+  const auto LAST = apex::protocols::slip::decodeChunk(st, cfg, {frameBuf.data(), FRAME_LEN},
+                                                       decodeBuf.data(), decodeBuf.size());
+  expectPacket(decodeBuf.data(), static_cast<std::size_t>(LAST.bytesProduced), payload.data(),
+               payload.size());
 }
 
 /** @brief Full TX pipeline: buffer read -> APROTO encode -> SLIP frame. */
@@ -577,24 +769,36 @@ PERF_TEST(InterfacePerf, TxPipeline) {
   std::array<std::uint8_t, 4096> responseBuf{};
   std::array<std::uint8_t, 4096> frameBuf{};
 
+  std::size_t failed = 0;
+  std::size_t packetLen = 0;
+  std::size_t framed = 0;
   auto fn = [&]() {
     // 1. APROTO encode (what drainTelemetryOutboxes does)
     const aproto::AprotoHeader HDR =
         aproto::buildHeader(tlmBuf->fullUid, tlmBuf->opcode, tlmBuf->sequence,
                             static_cast<std::uint16_t>(tlmBuf->length), true, false, false);
     std::size_t bytesWritten = 0;
-    (void)aproto::encodePacket(HDR, {tlmBuf->data, tlmBuf->length},
-                               {responseBuf.data(), responseBuf.size()}, bytesWritten);
+    failed +=
+        static_cast<std::size_t>(aproto::encodePacket(HDR, {tlmBuf->data, tlmBuf->length},
+                                                      {responseBuf.data(), responseBuf.size()},
+                                                      bytesWritten) != aproto::Status::SUCCESS);
 
     // 2. SLIP frame
-    (void)apex::protocols::slip::encode({responseBuf.data(), bytesWritten}, frameBuf.data(),
-                                        frameBuf.size());
+    const auto R = apex::protocols::slip::encode({responseBuf.data(), bytesWritten},
+                                                 frameBuf.data(), frameBuf.size());
+    failed += static_cast<std::size_t>(R.status != apex::protocols::slip::Status::OK);
+    packetLen = bytesWritten;
+    framed = static_cast<std::size_t>(R.bytesProduced);
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "Interface_TxPipeline_128B");
 
+  EXPECT_EQ(failed, 0U) << "a message was not encoded and framed";
+  expectPacket(responseBuf.data(), packetLen, tlmBuf->data, tlmBuf->length);
+  expectFrame(frameBuf.data(), framed, responseBuf.data(), packetLen);
   pool.release(tlmBuf);
+  EXPECT_EQ(pool.available(), pool.size());
 }
 
 /** @brief Full internal bus round-trip: post command -> queue -> drain -> dispatch. */
@@ -610,16 +814,21 @@ PERF_TEST(InterfacePerf, InternalBusRoundTrip) {
     payload[i] = static_cast<std::uint8_t>(i);
   }
 
+  std::size_t lost = 0;
   auto fn = [&]() {
     // 1. Post: acquire + copy + push (what postInternalCommand does)
     MessageBuffer* buf = pool.acquire(payload.size());
+    if (buf == nullptr) {
+      ++lost;
+      return;
+    }
     std::memcpy(buf->data, payload.data(), payload.size());
     buf->length = payload.size();
     buf->fullUid = 0x006500;
     buf->opcode = 0x0001;
     buf->sequence = 0;
     buf->internalOrigin = true;
-    (void)cmdInbox.tryPush(buf);
+    lost += static_cast<std::size_t>(!cmdInbox.tryPush(buf));
 
     // 2. Drain: pop + read metadata + release (what drainCommandsToComponents does)
     MessageBuffer* out = nullptr;
@@ -630,21 +839,102 @@ PERF_TEST(InterfacePerf, InternalBusRoundTrip) {
       (void)op;
       (void)len;
       pool.release(out);
+    } else {
+      ++lost;
     }
   };
 
   perf.warmup(fn);
   perf.throughputLoop(fn, "InternalBus_FullRoundTrip_64B");
+
+  EXPECT_EQ(lost, 0U) << "a command did not make the trip through the inbox";
+  EXPECT_EQ(pool.available(), pool.size());
+  EXPECT_EQ(cmdInbox.sizeApprox(), 0U);
 }
 
 /* ----------------------------- TX Wire Boundary ----------------------------- */
 
 namespace {
 
+/// A core of its own for the client thread of a loopback fixture.
+///
+/// A client left on the sending thread's core is run by the scheduler in one of two ways:
+/// it preempts the sender at every wake, which is cheaper than a wake on another core, or it
+/// waits while the sender goes on writing, until the socket is full and a nonblocking write is
+/// refused. Which of the two a run gets is the scheduler's choice, so a row read at two levels
+/// from run to run and a chain case now and then lost frames. A deployed client is another
+/// process, and the wake across cores is the cost the rows are meant to carry.
+///
+/// The constructing thread gives up the highest core it may run on and the client binds itself
+/// to that core; the destructor gives the core back. With one core allowed nothing changes and
+/// apart() is false.
+class ClientCore {
+public:
+  ClientCore() noexcept {
+    CPU_ZERO(&callerSet_);
+    if (::sched_getaffinity(0, sizeof(callerSet_), &callerSet_) != 0 ||
+        CPU_COUNT(&callerSet_) < 2) {
+      return;
+    }
+    int highest = -1;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (CPU_ISSET(cpu, &callerSet_)) {
+        highest = cpu;
+      }
+    }
+    cpu_set_t rest = callerSet_;
+    CPU_CLR(highest, &rest);
+    if (::sched_setaffinity(0, sizeof(rest), &rest) == 0) {
+      core_ = highest;
+    }
+  }
+
+  ~ClientCore() {
+    if (core_ >= 0) {
+      (void)::sched_setaffinity(0, sizeof(callerSet_), &callerSet_);
+    }
+  }
+
+  ClientCore(const ClientCore&) = delete;
+  ClientCore& operator=(const ClientCore&) = delete;
+
+  /// Called by the client thread before it reads.
+  void bindCallingThread() noexcept {
+    if (core_ >= 0) {
+      cpu_set_t one;
+      CPU_ZERO(&one);
+      CPU_SET(core_, &one);
+      (void)::sched_setaffinity(0, sizeof(one), &one);
+    }
+    clientCpu_.store(::sched_getcpu(), std::memory_order_release);
+  }
+
+  /// True when a core was set aside.
+  [[nodiscard]] bool apart() const noexcept { return core_ >= 0; }
+
+  /// Called by the constructing thread: the client ran on the core set aside and this thread
+  /// may not run there. True as well when no core could be set aside.
+  [[nodiscard]] bool held() const noexcept {
+    if (core_ < 0) {
+      return true;
+    }
+    cpu_set_t now;
+    CPU_ZERO(&now);
+    return ::sched_getaffinity(0, sizeof(now), &now) == 0 && !CPU_ISSET(core_, &now) &&
+           clientCpu_.load(std::memory_order_acquire) == core_;
+  }
+
+private:
+  cpu_set_t callerSet_{};
+  int core_{-1};
+  std::atomic<int> clientCpu_{-1};
+};
+
 /// Loopback TCP pair with a discard reader: the syscall boundary the
 /// in-memory pipeline tests deliberately exclude. TCP_NODELAY on the
 /// writer so Nagle does not synthesize batching the code did not do.
 struct LoopbackTx {
+  ClientCore clientCore;
   int writeFd{-1};
   int readFd{-1};
   std::thread reader;
@@ -679,6 +969,7 @@ struct LoopbackTx {
     const int ONE = 1;
     ::setsockopt(writeFd, IPPROTO_TCP, TCP_NODELAY, &ONE, sizeof(ONE));
     reader = std::thread([this]() {
+      clientCore.bindCallingThread();
       std::array<std::uint8_t, 1 << 16> sink{};
       while (!stop.load(std::memory_order_acquire)) {
         const ssize_t N = ::recv(readFd, sink.data(), sink.size(), 0);
@@ -722,11 +1013,13 @@ std::vector<std::uint8_t> makeWireFrame() {
       aproto::buildHeader(0x006500, 0x0001, 42, payload.size(), true, false, false);
   std::array<std::uint8_t, 512> pkt{};
   std::size_t pktLen = 0;
-  (void)aproto::encodePacket(HDR, {payload.data(), payload.size()}, {pkt.data(), pkt.size()},
-                             pktLen);
+  EXPECT_EQ(
+      aproto::encodePacket(HDR, {payload.data(), payload.size()}, {pkt.data(), pkt.size()}, pktLen),
+      aproto::Status::SUCCESS);
   std::array<std::uint8_t, 1024> framed{};
   const auto SLIP_RESULT =
       apex::protocols::slip::encode({pkt.data(), pktLen}, framed.data(), framed.size());
+  EXPECT_EQ(SLIP_RESULT.status, apex::protocols::slip::Status::OK);
   return {framed.begin(), framed.begin() + static_cast<std::ptrdiff_t>(SLIP_RESULT.bytesProduced)};
 }
 
@@ -739,8 +1032,18 @@ PERF_TEST(InterfacePerf, TxWirePerFrameWrite) {
   ASSERT_TRUE(wire.init());
   const std::vector<std::uint8_t> FRAME = makeWireFrame();
 
-  auto fn = [&]() { (void)::send(wire.writeFd, FRAME.data(), FRAME.size(), MSG_NOSIGNAL); };
+  ASSERT_FALSE(FRAME.empty());
+  const auto WHOLE = static_cast<ssize_t>(FRAME.size());
+
+  std::size_t shortWrites = 0;
+  auto fn = [&]() {
+    shortWrites += static_cast<std::size_t>(
+        ::send(wire.writeFd, FRAME.data(), FRAME.size(), MSG_NOSIGNAL) != WHOLE);
+  };
   perf.throughputLoop(fn, "Interface_TxWire_PerFrameWrite_128B");
+
+  EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole frame";
+  EXPECT_TRUE(wire.clientCore.held()) << "the client did not keep a core of its own";
 }
 
 /** @brief The batched alternative: 64 frames coalesced into one write(). */
@@ -756,8 +1059,18 @@ PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
 
   // Per-op time divides by 64 for the per-frame comparison; the
   // summary line reports batch calls, ops_per_lambda converts.
-  auto fn = [&]() { (void)::send(wire.writeFd, batch.data(), batch.size(), MSG_NOSIGNAL); };
+  ASSERT_FALSE(batch.empty());
+  const auto WHOLE = static_cast<ssize_t>(batch.size());
+
+  std::size_t shortWrites = 0;
+  auto fn = [&]() {
+    shortWrites += static_cast<std::size_t>(
+        ::send(wire.writeFd, batch.data(), batch.size(), MSG_NOSIGNAL) != WHOLE);
+  };
   perf.throughputLoop(fn, "Interface_TxWire_BatchedWrite_64x128B");
+
+  EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole batch";
+  EXPECT_TRUE(wire.clientCore.held()) << "the client did not keep a core of its own";
 }
 
 /* ----------------------------- Real TX Chain ----------------------------- */
@@ -765,15 +1078,27 @@ PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
 namespace {
 
 /// The genuine transmit machinery under harness control: a configured
-/// ApexInterface on loopback TCP with a discard reader. One "burst"
+/// ApexInterface on loopback TCP with a counting reader. One "burst"
 /// models one telemetry tick: N postInternalTelemetry calls through
 /// the real outbox, the task-thread drain into the TX pipe, and the
 /// external-I/O flush to the socket.
+///
+/// The reader is the client. It counts the bytes it takes off the socket
+/// and the frame delimiters among them, on its own thread, so what reached
+/// the wire is known without asking the interface.
 struct TxChain {
+  /// Delimiters the interface writes around each packet: one before, one after. SLIP escapes
+  /// the delimiter's value inside a packet, so every one on the wire is a frame's edge.
+  static constexpr std::uint64_t ENDS_PER_FRAME = 2;
+
+  ClientCore clientCore;
   system_core::interface::ApexInterface iface;
   int clientFd{-1};
   std::thread reader;
   std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> wireBytes{0}; ///< Bytes the client has received.
+  std::atomic<std::uint64_t> wireEnds{0};  ///< Frame delimiters among them.
+  std::uint64_t offered{0};                ///< Messages posted, counted here.
   std::uint32_t uid{0x00D000};
 
   bool init(std::uint16_t port) noexcept {
@@ -803,25 +1128,63 @@ struct TxChain {
       iface.pollSockets(5);
     }
     reader = std::thread([this]() {
+      clientCore.bindCallingThread();
       std::array<std::uint8_t, 1 << 16> sink{};
       while (!stop.load(std::memory_order_acquire)) {
         const ssize_t N = ::recv(clientFd, sink.data(), sink.size(), 0);
         if (N <= 0) {
           break;
         }
+        wireEnds.fetch_add(static_cast<std::uint64_t>(std::count(sink.begin(), sink.begin() + N,
+                                                                 apex::protocols::slip::END)),
+                           std::memory_order_relaxed);
+        wireBytes.fetch_add(static_cast<std::uint64_t>(N), std::memory_order_relaxed);
       }
     });
     return true;
   }
 
-  /// One telemetry tick: post `frames`, drain outboxes, flush wire.
-  void burst(std::size_t frames, const std::uint8_t* payload, std::size_t len) noexcept {
+  /// Posts `frames` messages and counts them as offered.
+  void post(std::size_t frames, const std::uint8_t* payload, std::size_t len) noexcept {
     for (std::size_t i = 0; i < frames; ++i) {
       (void)iface.postInternalTelemetry(uid, static_cast<std::uint16_t>(0x0340 + i),
                                         {payload, len});
     }
+    offered += frames;
+  }
+
+  /// One telemetry tick: post `frames`, drain outboxes, flush wire.
+  void burst(std::size_t frames, const std::uint8_t* payload, std::size_t len) noexcept {
+    post(frames, payload, len);
     iface.drainTelemetryOutboxes();
     iface.pollSockets(0);
+  }
+
+  /// After the runs: every message offered reached the client as a whole frame. A write the
+  /// socket took none or part of loses a delimiter, and a frame missing bytes inside is short
+  /// of its payload. The client gets a bounded time to take what the last flush sent.
+  void expectEveryPostOnTheWire(std::size_t payloadLen) {
+    const std::uint64_t ENDS = offered * ENDS_PER_FRAME;
+    const auto DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (wireEnds.load(std::memory_order_relaxed) < ENDS &&
+           std::chrono::steady_clock::now() < DEADLINE) {
+      iface.pollSockets(1);
+    }
+    EXPECT_NE(offered, 0U);
+    EXPECT_TRUE(clientCore.held()) << "the client did not keep a core of its own";
+    EXPECT_EQ(wireEnds.load(), ENDS) << "a posted message did not reach the client whole";
+    EXPECT_GE(wireBytes.load(), offered * (payloadLen + ENDS_PER_FRAME))
+        << "the client received fewer bytes than the payloads posted";
+  }
+
+  /// The interface's own counts after the runs: no post was refused for a full outbox or an
+  /// empty pool, and the drain framed every message that was posted.
+  void expectEveryPostFramed() const {
+    const auto& stats = iface.stats();
+    EXPECT_EQ(stats.internalTelemetrySent.load(), offered) << "a post was not taken";
+    EXPECT_EQ(stats.tlmQueueOverflows.load(), 0U) << "a post found the outbox or the pool full";
+    EXPECT_EQ(stats.telemetryFrames.load(), stats.internalTelemetrySent.load())
+        << "a posted message was not framed";
   }
 
   ~TxChain() {
@@ -852,6 +1215,8 @@ PERF_TEST(InterfacePerf, TxChainDrainThroughput32) {
   auto fn = [&]() { chain.burst(32, payload.data(), payload.size()); };
   perf.throughputLoop(fn, "Interface_TxChain_Burst32x128B");
   EXPECT_EQ(chain.iface.txDropCount(), 0U) << "drops while draining every burst";
+  chain.expectEveryPostFramed();
+  chain.expectEveryPostOnTheWire(payload.size());
 }
 
 /** @brief Burst absorption: ticks the pipe must hold when the flush is late.
@@ -865,10 +1230,7 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
 
   auto fn = [&]() {
     for (int tick = 0; tick < 8; ++tick) {
-      for (std::size_t i = 0; i < 32; ++i) {
-        (void)chain.iface.postInternalTelemetry(chain.uid, static_cast<std::uint16_t>(0x0340 + i),
-                                                {payload.data(), payload.size()});
-      }
+      chain.post(32, payload.data(), payload.size());
       chain.iface.drainTelemetryOutboxes(); // outbox -> pipe each tick, no flush
     }
     chain.iface.pollSockets(0); // one late flush for all eight ticks
@@ -876,6 +1238,19 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
   perf.throughputLoop(fn, "Interface_TxChain_Absorb8x32");
   EXPECT_EQ(chain.iface.txDropCount(), 0U)
       << "pipe must absorb 8 ticks x 32 frames between flushes";
+  chain.expectEveryPostFramed();
+  chain.expectEveryPostOnTheWire(payload.size());
 }
+
+namespace {
+
+/// Sets this binary's thread default before PERF_MAIN()'s main() parses the flags, so
+/// `--threads` overrides it: the contended case with one thread has nobody to contend with.
+const bool THREAD_DEFAULT_SET = []() noexcept {
+  ub::detail::perfConfigSingleton().threads = 4;
+  return true;
+}();
+
+} // namespace
 
 PERF_MAIN()

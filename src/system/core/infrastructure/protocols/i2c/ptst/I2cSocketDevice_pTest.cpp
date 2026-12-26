@@ -82,15 +82,15 @@ void echoThread(int peerFd, std::atomic<bool>& done) {
       if (wLen > sizeof(buf)) {
         break;
       }
-      std::size_t received = 0;
-      while (received < wLen) {
-        n = ::read(peerFd, buf + received, wLen - received);
-        if (n <= 0) {
+      std::size_t remaining = wLen;
+      while (remaining > 0) {
+        n = ::read(peerFd, buf + (wLen - remaining), remaining);
+        if (n <= 0 || static_cast<std::size_t>(n) > remaining) {
           break;
         }
-        received += static_cast<std::size_t>(n);
+        remaining -= static_cast<std::size_t>(n);
       }
-      if (received < wLen) {
+      if (remaining > 0) {
         break;
       }
     }
@@ -102,6 +102,9 @@ void echoThread(int peerFd, std::atomic<bool>& done) {
 
     if (rLen > 0) {
       std::uint8_t rBuf[8192];
+      if (rLen > sizeof(rBuf)) {
+        break;
+      }
       std::memset(rBuf, 0, rLen);
       if (wLen > 0) {
         std::size_t copyLen = (wLen < rLen) ? wLen : rLen;

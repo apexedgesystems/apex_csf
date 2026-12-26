@@ -130,7 +130,9 @@ public:
    *        This handles accepting new TCP connections, readable/writable I/O, and will invoke the
    *        derived hooks (processBytesRx/Tx) via registered callbacks.
    * @param timeoutMs Poll timeout per server tick (ms).
-   * @note RT-safe: No allocation; bounded poll + callback dispatch.
+   * @note NOT RT-safe: socket system calls. Each server waits up to timeoutMs for events,
+   *       then reads and writes without blocking, and a TCP server takes its client lock to
+   *       write. Meant for the external-I/O thread.
    */
   void pollSockets(int timeoutMs) noexcept;
 
@@ -139,7 +141,7 @@ public:
    *        Same semantics as pollSockets() but scoped to a single server.
    * @param serverId Server index.
    * @param timeoutMs Poll timeout (ms).
-   * @note RT-safe: No allocation; bounded poll + callback dispatch.
+   * @note NOT RT-safe: as pollSockets().
    */
   void pollSocket(std::uint8_t serverId, int timeoutMs) noexcept;
 
@@ -147,7 +149,8 @@ public:
 
   /**
    * @brief Pop one decoded RX message from a server pipe.
-   * @note RT-safe: Lock-free SPSC pop.
+   * @note RT-DEPENDS: an SPSC pop with no lock. The message's storage moves into outMsg,
+   *       and the storage outMsg held before is freed.
    */
   [[nodiscard]] bool popRxMessage(std::uint8_t serverId,
                                   std::vector<std::uint8_t>& outMsg) noexcept;
@@ -156,7 +159,8 @@ public:
    * @brief Enqueue one TX message into a server pipe (bounded; drops on overflow).
    * @param serverId Server index.
    * @param data     Encoded message bytes to send.
-   * @note RT-safe: Lock-free acquire from txPool + pointer push (no heap allocation).
+   * @note RT-DEPENDS: an acquire from the TX pool and a pointer push; no lock, no heap
+   *       allocation (BufferPool.hpp, RT-Safety).
    */
   void enqueueTxMessage(std::uint8_t serverId, apex::compat::rospan<std::uint8_t> data) noexcept;
 
@@ -169,13 +173,15 @@ public:
    */
   void initInterfaceLog(const std::filesystem::path& logDir) noexcept;
 
-  /// Frames dropped at the TX boundary (pool exhausted + pipe full),
-  /// summed across servers. A nonzero value means telemetry or
-  /// responses vanished after their producer saw success.
+  /// Frames dropped at the TX boundary (pool exhausted, pipe full, or a
+  /// client's socket not taking the frame whole), summed across servers.
+  /// A frame written to several clients counts once for each client that
+  /// did not take it. A nonzero value means telemetry or responses
+  /// vanished after their producer saw success.
   [[nodiscard]] std::uint64_t txDropCount() const noexcept {
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < numServers_; ++i) {
-      total += servers_[i].txPoolExhausted + servers_[i].txPipeFull;
+      total += servers_[i].txPoolExhausted + servers_[i].txPipeFull + servers_[i].txSocketShort;
     }
     return total;
   }
@@ -221,7 +227,7 @@ protected:
   [[nodiscard]] bool tryDequeueTxMessage(std::uint8_t serverId, MessageBuffer*& outBuf) noexcept;
 
   /// Release a TX buffer back to the TX pool after use.
-  /// @note RT-safe: Lock-free push to pool free list.
+  /// @note RT-DEPENDS: BufferPool::release() (BufferPool.hpp, RT-Safety).
   void releaseTxBuffer(MessageBuffer* buf) noexcept;
 
 private:
@@ -258,6 +264,7 @@ private:
     std::uint32_t txErrorCount{0};
     std::uint32_t txPoolExhausted{0}; ///< Frames dropped: TX buffer pool empty.
     std::uint32_t txPipeFull{0};      ///< Frames dropped: TX pipe at capacity.
+    std::uint64_t txSocketShort{0};   ///< Frames a client's socket took none or part of.
   };
 
   Status status_{Status::SUCCESS};

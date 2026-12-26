@@ -30,10 +30,14 @@
  *
  * RT-safety
  * ---------
- *  tick() is called from the executive's frame loop; runs in O(1) with
- *  no allocation. processEdge() is bounded by the moving-average filter
- *  size. Broadcast happens via a delegate so the bus integration stays
- *  outside this class.
+ *  tick() is called from the executive's frame loop. Its own work is O(1)
+ *  with no lock and no allocation, and processEdge() is bounded by the
+ *  moving-average filter size. A publish broadcasts the time-at-next-tone
+ *  through the internal bus the executive wired in, so a tick or command
+ *  that publishes also takes the bus's time: with ApexInterface, one buffer
+ *  pool acquire and one queue push per recipient, which depend on
+ *  contention from other threads. The broadcast delegate is a second,
+ *  optional sink for the same message.
  */
 
 #include "src/system/core/components/time_server/apex/inc/TimeServerData.hpp"
@@ -189,7 +193,9 @@ public:
    * @brief Run one frame. Polls the PPS source, advances state, broadcasts
    *        TNT on edges and on state transitions.
    * @param currentCycle Current scheduler cycle (used for MET).
-   * @note RT-safe: O(driftFilterTaps) per edge, O(1) otherwise.
+   * @note RT-DEPENDS: on the bus when it publishes (the first tick, each edge and each
+   *       state transition): one broadcast through postBroadcastCommand(). Its own work
+   *       is O(driftFilterTaps) per edge and O(1) otherwise, with no lock and no allocation.
    */
   void tick(std::uint32_t currentCycle) noexcept;
 
@@ -205,7 +211,8 @@ public:
   /**
    * @brief Set absolute UTC immediately, without a PPS reference.
    *        Quality drops to COARSE; valid becomes VALID.
-   * @note RT-safe.
+   * @note RT-DEPENDS: on the bus. It publishes: one broadcast through
+   *       postBroadcastCommand(). Its own work is O(1).
    */
   void handleSetTimeManual(const SetTimeManual& cmd) noexcept;
 
@@ -227,7 +234,8 @@ public:
    * Has no effect outside RELAY mode (caller can still dispatch the
    * opcode; TimeServer just ignores it).
    *
-   * @note RT-safe.
+   * @note RT-DEPENDS: on the bus. In RELAY mode it publishes: one broadcast through
+   *       postBroadcastCommand(). Its own work is O(1).
    */
   void handleAcceptRemoteTnt(const TimeAtNextTone& remote) noexcept;
 

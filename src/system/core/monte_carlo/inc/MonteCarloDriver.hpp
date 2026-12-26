@@ -58,6 +58,7 @@
 
 #include <cstdint>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -90,11 +91,14 @@ struct DriverConfig {
   std::uint64_t baseSeed{0};
 
   /// Progress callback interval (runs). 0 = no callback.
-  /// Called from the main thread after every N completed runs.
-  /// Signature: void(uint32_t completedRuns, uint32_t totalRuns, double elapsedSeconds)
+  /// Called on the thread that called execute(), from its wait, each time N more runs have
+  /// been started, and once more when all have finished.
+  /// Signature: void(uint32_t startedRuns, uint32_t totalRuns, double elapsedSeconds).
+  /// startedRuns counts the runs in progress with the finished ones and never exceeds totalRuns.
   std::uint32_t progressInterval{0};
 
-  /// Progress callback function. Called if progressInterval > 0.
+  /// Progress callback function. Called if progressInterval > 0. It may throw: execute()
+  /// passes the exception on once no worker is left in a run of that call.
   std::function<void(std::uint32_t, std::uint32_t, double)> onProgress;
 
   /// Poll interval in milliseconds for progress checking (default: 100ms).
@@ -121,9 +125,18 @@ struct DriverConfig {
  * allocation-free (DelegateU8 + void* context).
  *
  * Thread safety:
- *   - execute() must not be called concurrently from multiple threads.
- *   - The run function is called concurrently from pool workers.
- *   - The run function must be thread-safe (no shared mutable state).
+ *   - execute() may be called from several threads at once, none of them a
+ *     worker of this driver. The calls share the pool; execute() says what
+ *     a call gets when the pool is busy.
+ *   - The run function is called concurrently from pool workers, and by
+ *     overlapping calls at once. It must be thread-safe (no shared mutable
+ *     state) and must not call execute() on the driver it runs under: with
+ *     every worker inside such a call, each waits for a task that only a
+ *     worker can run.
+ *   - onProgress is called on each thread that calls execute(), so
+ *     overlapping calls make it concurrently.
+ *   - The driver outlives every execute() call, and is not moved from or
+ *     assigned to during one.
  *
  * @note NOT RT-safe: Allocates vectors, uses thread pool.
  */
@@ -181,6 +194,15 @@ public:
    * The results vector is pre-allocated to params.size() before
    * workers start. Each worker writes to its own slot (no contention).
    *
+   * Calls that overlap on one driver share its pool, which queues one task
+   * per worker. A call the pool takes fewer tasks from completes every run
+   * with that many workers (MonteCarloResults::threadCount says how many).
+   *
+   * @throws std::runtime_error when the pool takes none of the call's tasks;
+   *         no run has been made.
+   * @throws Whatever DriverConfig::onProgress throws. The workers stop taking
+   *         runs of this call, the runs in progress finish, and then the
+   *         exception leaves; the runs not yet started are not made.
    * @note NOT RT-safe: Allocates, blocks on latch.
    */
   [[nodiscard]] MonteCarloResults<ResultT> execute(std::span<const ParamT> params) {
@@ -208,24 +230,46 @@ public:
     // Time the execution
     const auto START = std::chrono::steady_clock::now();
 
-    // Submit one work-stealing task per pool worker
+    // Submit one work-stealing task per pool worker. The pool's ring has one slot per worker
+    // and calls that overlap share it, so a task can be refused. A refused task is an arrival
+    // the latch will never see: it is counted down here, and the tasks that were taken run its
+    // share, since each one pulls runs until none is left.
+    std::uint32_t accepted = 0;
     for (std::uint32_t t = 0; t < WORKER_COUNT; ++t) {
       const concurrency::DelegateU8 TASK{workerFn, &ctx};
-      pool_->enqueueTask("mc-worker", TASK);
+      if (pool_->tryEnqueue("mc-worker", TASK) == concurrency::PoolStatus::SUCCESS) {
+        ++accepted;
+      } else {
+        latch.countDown();
+      }
+    }
+    if (accepted == 0) {
+      // No worker holds the context, so nothing is left behind.
+      throw std::runtime_error("MonteCarloDriver: the worker pool accepted none of the tasks");
     }
 
     // Wait for completion with optional progress reporting
     if (config_.progressInterval > 0 && config_.onProgress) {
-      std::uint32_t lastReported = 0;
-      while (!latch.tryWait()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(config_.pollIntervalMs));
-        std::uint32_t completed = nextRun.load(std::memory_order_relaxed);
-        if (completed >= lastReported + config_.progressInterval) {
-          double elapsed =
-              std::chrono::duration<double>(std::chrono::steady_clock::now() - START).count();
-          config_.onProgress(completed, TOTAL_RUNS, elapsed);
-          lastReported = completed;
+      try {
+        std::uint32_t lastReported = 0;
+        while (!latch.tryWait()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(config_.pollIntervalMs));
+          // A worker that finds no run left has still counted one, hence the cap.
+          const std::uint32_t STARTED =
+              std::min(nextRun.load(std::memory_order_relaxed), TOTAL_RUNS);
+          if (STARTED >= lastReported + config_.progressInterval) {
+            double elapsed =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - START).count();
+            config_.onProgress(STARTED, TOTAL_RUNS, elapsed);
+            lastReported = STARTED;
+          }
         }
+      } catch (...) {
+        // The workers hold pointers into this frame. Leave them no run to take, wait for the
+        // runs they are in, and only then let the callback's exception unwind the frame.
+        nextRun.store(TOTAL_RUNS, std::memory_order_relaxed);
+        latch.wait();
+        throw;
       }
       // Final progress report
       double elapsed =
@@ -240,7 +284,7 @@ public:
     results.wallTimeSeconds = std::chrono::duration<double>(END - START).count();
     results.completedRuns = TOTAL_RUNS - failedCount.load();
     results.failedRuns = failedCount.load();
-    results.threadCount = WORKER_COUNT;
+    results.threadCount = accepted;
 
     return results;
   }

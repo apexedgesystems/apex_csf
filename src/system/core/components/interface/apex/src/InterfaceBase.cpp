@@ -275,8 +275,10 @@ void InterfaceBase::flushTxToClients(std::uint8_t serverId,
     if (PRODUCED == 0U) {
       break;
     }
-    // Write to ALL connected clients (broadcast pattern for now)
-    srv->writeAll(apex::compat::bytes_span{tbuf.data(), PRODUCED});
+    // Write to ALL connected clients (broadcast pattern for now). The write does not wait
+    // and nothing is kept to send again, so a frame a client's socket has no room for is
+    // lost to that client; it is counted with the other TX drops.
+    s.txSocketShort += srv->writeAll(apex::compat::bytes_span{tbuf.data(), PRODUCED});
   }
 }
 
@@ -352,7 +354,7 @@ void InterfaceBase::enqueueTxMessage(std::uint8_t serverId,
   if (COMPAT_UNLIKELY(!s.txPipe)) {
     return;
   }
-  // Acquire pre-allocated buffer from pool (RT-safe, lock-free).
+  // Acquire a pre-allocated buffer from the pool: no lock, no allocation.
   MessageBuffer* buf = txPool_->acquire(data.size());
   if (COMPAT_UNLIKELY(buf == nullptr)) {
     // A frame the producer believes sent must never vanish silently.

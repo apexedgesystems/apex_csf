@@ -21,13 +21,13 @@ Header-only compatibility shims providing portability across C++ standards, Open
 
 ## 1. Quick Reference
 
-### Core Language (10 headers)
+### Core Language (11 headers)
 
 | Header                   | Purpose               | Key Features                                                                                             |
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
-| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                                         |
+| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_ALWAYS_INLINE`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                 |
 | `compat_byteswap.hpp`    | Byte order conversion | `byteswap()`, `byteswap_ieee()` - C++23 shim                                                             |
-| `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim                                                               |
+| `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim; `parkIfEq()`, `unparkOne/All()` - futex wait with no polling |
 | `compat_endian.hpp`      | Endian detection      | `endian` enum, `NATIVE_ENDIAN` - C++20 shim                                                              |
 | `compat_array.hpp`       | Fixed-size array      | `apex::compat::array<T, N>` - std::array on hosted, constexpr shim on freestanding                       |
 | `compat_lang.hpp`        | C++17 language macros | `APEX_IF_CONSTEXPR`, `APEX_INLINE_VAR` - degrade below C++17                                             |
@@ -91,27 +91,27 @@ Every header documents its real-time safety:
 
 ### RT-Safety Overview
 
-| Header                   | RT Status  | Reason                    | Notes                          |
-| ------------------------ | ---------- | ------------------------- | ------------------------------ |
-| `compat_attributes.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_byteswap.hpp`    | RT-SAFE    | constexpr functions       | Zero cost on C++23             |
-| `compat_endian.hpp`      | RT-SAFE    | Compile-time detection    | Zero runtime cost              |
-| `compat_span.hpp`        | RT-SAFE    | Inline accessors          | Zero-cost wrapper              |
-| `compat_cuda_attrs.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_cuda_detect.hpp` | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_nvml_detect.hpp` | RT-SAFE    | Header detection only     | Compile-time macros            |
-| `compat_concurrency.hpp` | RT-CAUTION | Syscalls on C++17         | C++20 uses `std::atomic::wait` |
-| `compat_openssl.hpp`     | RT-CAUTION | One-time `std::call_once` | Pre-load in init               |
-| `compat_cuda_error.hpp`  | RT-DEPENDS | Depends on NDEBUG         | Safe in release mode           |
-| `compat_cuda_memory.hpp` | RT-DEPENDS | Depends on fallback       | Safe with pinned memory        |
-| `compat_array.hpp`       | RT-SAFE    | Aggregate wrapper         | Zero-cost view of a C array    |
-| `compat_lang.hpp`        | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_legacy.hpp`      | RT-SAFE    | Compile-time macros       | Zero runtime cost              |
-| `compat_math.hpp`        | RT-SAFE    | Pure inline functions     | libm calls, no allocation      |
-| `compat_rt_attrs.hpp`    | RT-SAFE    | Compile-time attributes   | Enforced only under RTSan      |
-| `compat_type_traits.hpp` | RT-SAFE    | Compile-time only         | Zero runtime cost              |
-| `compat_blas.hpp`        | RT-SAFE    | constexpr functions       | Pure dimension helpers         |
-| `compat_cuda_blas.hpp`   | RT-DEPENDS | Handle ops are RT-UNSAFE  | Status mapping is RT-SAFE      |
+| Header                   | RT Status  | Reason                    | Notes                       |
+| ------------------------ | ---------- | ------------------------- | --------------------------- |
+| `compat_attributes.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_byteswap.hpp`    | RT-SAFE    | constexpr functions       | Zero cost on C++23          |
+| `compat_endian.hpp`      | RT-SAFE    | Compile-time detection    | Zero runtime cost           |
+| `compat_span.hpp`        | RT-SAFE    | Inline accessors          | Zero-cost wrapper           |
+| `compat_cuda_attrs.hpp`  | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_cuda_detect.hpp` | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_nvml_detect.hpp` | RT-SAFE    | Header detection only     | Compile-time macros         |
+| `compat_concurrency.hpp` | RT-CAUTION | Blocking system calls     | See Concurrency Helpers     |
+| `compat_openssl.hpp`     | RT-CAUTION | One-time `std::call_once` | Pre-load in init            |
+| `compat_cuda_error.hpp`  | RT-DEPENDS | Depends on NDEBUG         | Safe in release mode        |
+| `compat_cuda_memory.hpp` | RT-DEPENDS | Depends on fallback       | Safe with pinned memory     |
+| `compat_array.hpp`       | RT-SAFE    | Aggregate wrapper         | Zero-cost view of a C array |
+| `compat_lang.hpp`        | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_legacy.hpp`      | RT-SAFE    | Compile-time macros       | Zero runtime cost           |
+| `compat_math.hpp`        | RT-SAFE    | Pure inline functions     | libm calls, no allocation   |
+| `compat_rt_attrs.hpp`    | RT-SAFE    | Compile-time attributes   | Enforced only under RTSan   |
+| `compat_type_traits.hpp` | RT-SAFE    | Compile-time only         | Zero runtime cost           |
+| `compat_blas.hpp`        | RT-SAFE    | constexpr functions       | Pure dimension helpers      |
+| `compat_cuda_blas.hpp`   | RT-DEPENDS | Handle ops are RT-UNSAFE  | Status mapping is RT-SAFE   |
 
 ### Recommendations for RT Systems
 
@@ -144,6 +144,15 @@ int processPacket() COMPAT_HOT;
 if (COMPAT_LIKELY(packetValid)) {
   // fast path
 }
+```
+
+`COMPAT_ALWAYS_INLINE` builds a function into each of its callers whatever
+the optimizer would choose (`inline` alone on other compilers). It is for a
+short function on a timed path whose call the compiler would otherwise
+keep, and the definition must be visible at every call.
+
+```cpp
+COMPAT_ALWAYS_INLINE Cell* claim(std::size_t& pos) noexcept;
 ```
 
 ### Endian Detection
@@ -205,9 +214,9 @@ receive(buf);   // implicit mutable_bytes_span construction
 ### Concurrency Helpers
 
 **Header:** `compat_concurrency.hpp`
-**RT-Safety:** RT-CAUTION (syscalls on C++17)
+**RT-Safety:** RT-CAUTION (the calls block, and make system calls)
 
-Atomic wait/notify operations with C++20 fast-path and C++17 fallback.
+Two ways to sleep on an atomic until another thread changes it. `waitEq()` with `notifyOne()`/`notifyAll()` is `std::atomic`'s wait and notify at C++20, with a fallback at C++17. `parkIfEq()` with `unparkOne()`/`unparkAll()` is one futex wait on a 32-bit word with nothing before it, at every standard level.
 
 ```cpp
 #include "compat_concurrency.hpp"
@@ -222,13 +231,38 @@ status.store(1, std::memory_order_release);
 apex::compat::atom::notifyOne(status);
 ```
 
-**Performance:**
+```cpp
+std::atomic<std::uint32_t> word{0};
+std::atomic<std::uint32_t> waiters{0};
 
-| C++ Version      | Implementation      | Latency | RT-Safe?            |
-| ---------------- | ------------------- | ------- | ------------------- |
-| C++20            | `std::atomic::wait` | 10-50ns | Yes                 |
-| C++17 + futex    | Linux futex syscall | ~100ns  | Caution             |
-| C++17 + spinlock | Exponential backoff | 0ns     | Yes (CPU-intensive) |
+// Thread 1: sleep while the word is 0. A park may return early, so loop on the condition.
+waiters.fetch_add(1);
+while (word.load() == 0) {
+  apex::compat::atom::parkIfEq(word, std::uint32_t{0});
+}
+waiters.fetch_sub(1);
+
+// Thread 2: change the word, then wake. The wake is a system call, so make it only for a waiter.
+word.store(1);
+if (waiters.load() != 0) {
+  apex::compat::atom::unparkOne(word);
+}
+```
+
+A wait and its wake come from the same pair: `notifyOne()` does not reach a thread in `parkIfEq()`, and `unparkOne()` does not reach one in `waitEq()`.
+
+**What each call does:**
+
+| Call                        | Build                     | Behaviour                                                                                                                                                                                                                     |
+| --------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `waitEq()`                  | C++20                     | `std::atomic::wait`. libstdc++ polls the value first (sixteen times in GCC 12 and 13): on x86 twelve `pause` instructions and four `sched_yield` calls, on other architectures sixteen `sched_yield` calls. Then a futex wait |
+| `notifyOne()`/`notifyAll()` | C++20                     | `std::atomic`'s notify: a futex wake while a waiter is registered, no system call otherwise                                                                                                                                   |
+| `waitEq()`                  | C++17, Linux, 32-bit word | Futex wait                                                                                                                                                                                                                    |
+| `notifyOne()`/`notifyAll()` | C++17, Linux, 32-bit word | Futex wake on every call                                                                                                                                                                                                      |
+| `waitEq()`                  | C++17, otherwise          | Spin with exponential backoff and a yield every 64 steps; holds a CPU for the length of the wait                                                                                                                              |
+| `parkIfEq()`                | Linux                     | One futex wait, no polling. Returns on a wake, when the word differs, or early on a signal                                                                                                                                    |
+| `unparkOne()`/`unparkAll()` | Linux                     | Futex wake on every call                                                                                                                                                                                                      |
+| `parkIfEq()`, `unpark*()`   | No futex                  | `waitEq()` and `notifyOne()`/`notifyAll()`                                                                                                                                                                                    |
 
 ### OpenSSL Helpers
 
@@ -407,6 +441,7 @@ Below the hosted minimum, two dedicated ladders serve the bare-metal targets:
 | `apex::compat::mutable_bytes_span` | Shim           | Native   | Native |
 | `apex::compat::byteswap`           | Fallback       | Fallback | Native |
 | `apex::compat::atom::waitEq`       | Futex/spinlock | Native   | Native |
+| `apex::compat::atom::parkIfEq`     | Futex          | Futex    | Futex  |
 | CUDA shims                         | Active         | Active   | Active |
 
 ---
@@ -429,8 +464,14 @@ docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -
 | ----------- | ------------------------------ | ----- |
 | Endian      | `compat_endian_uTest.cpp`      | 5     |
 | Byteswap    | `compat_byteswap_uTest.cpp`    | 9     |
-| Span        | `compat_span_uTest.cpp`        | 13    |
-| Concurrency | `compat_concurrency_uTest.cpp` | 8     |
+| Span        | `compat_span_uTest.cpp`        | 21    |
+| Concurrency | `compat_concurrency_uTest.cpp` | 13    |
+
+The concurrency cases run three times: in `TestUtilitiesCompatibility` at the build's standard,
+and as C++17 in `TestUtilitiesCompatibilityCpp17` and `TestUtilitiesCompatibilityCpp17NoFutex`
+(`COMPAT_DISABLE_FUTEX`), where `waitEq()` and the notify calls are the shim's own futex calls or
+its spin. CTest names the C++17 runs with a `.Cpp17` or `.Cpp17NoFutex` suffix. The two cases that
+require a waiting thread to sleep are skipped in the build whose wait is a spin.
 
 **Note:** CUDA tests require CUDA-enabled builds. OpenSSL tests require OpenSSL availability.
 

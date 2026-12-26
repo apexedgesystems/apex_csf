@@ -8,15 +8,21 @@
  */
 
 #include "src/system/core/monte_carlo/inc/MonteCarloDriver.hpp"
+#include "src/utilities/concurrency/utst/support/Crew.hpp"
+#include "src/utilities/concurrency/utst/support/ThreadProbe.hpp"
 #include "src/utilities/concurrency/utst/support/ThreadStartFault.hpp"
+#include "src/utilities/concurrency/utst/support/Waiting.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 
 #include <atomic>
+#include <chrono>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -308,4 +314,257 @@ TEST(MonteCarloDriverTest, PoolReusedAcrossExecuteCalls) {
   EXPECT_EQ(results1.completedRuns, 100U);
   EXPECT_EQ(results2.completedRuns, 200U);
   EXPECT_EQ(totalCalls.load(), 300U);
+}
+
+/* ----------------------------- Overlapping Calls ----------------------------- */
+
+namespace {
+
+/// One driver of three workers and what overlapping execute() calls on it did. The run
+/// function holds its worker until the gate opens.
+struct OverlappingCalls : apex::concurrency::test::CrewState {
+  static constexpr std::uint32_t RUNS_PER_CALL = 8;
+  static constexpr std::uint32_t CALLS = 4;
+
+  static DriverConfig threeWorkers() {
+    DriverConfig config;
+    config.threadCount = 3;
+    return config;
+  }
+
+  std::atomic<bool> open{false};
+  std::atomic<std::uint32_t> inside{0};
+  std::atomic<std::uint32_t> runs{0};
+  std::atomic<std::uint32_t> refusedCalls{0};
+  std::atomic<std::uint32_t> wrongResults{0};
+  /// The worker tasks the pool took from each call that returned its results.
+  std::array<std::atomic<std::uint32_t>, CALLS> tasksTaken{};
+  std::array<std::atomic<long>, CALLS> threadIds{};
+  std::array<std::uintptr_t, CALLS> lastWord{}; ///< The watching thread's own notes.
+  MonteCarloDriver<int, int> driver{[this](const int& p, std::uint32_t) {
+                                      inside.fetch_add(1, std::memory_order_acq_rel);
+                                      while (!open.load(std::memory_order_acquire) &&
+                                             !abandoned.load(std::memory_order_acquire)) {
+                                        std::this_thread::yield();
+                                      }
+                                      runs.fetch_add(1, std::memory_order_acq_rel);
+                                      return p * 2;
+                                    },
+                                    threeWorkers()};
+
+  void call(std::uint32_t index) {
+    threadIds[index].store(apex::concurrency::test::threadIdHere(), std::memory_order_release);
+    const std::vector<int> PARAMS(RUNS_PER_CALL, 21);
+    try {
+      const auto RESULTS = driver.execute(PARAMS);
+      bool right = RESULTS.completedRuns == RUNS_PER_CALL;
+      for (const int VALUE : RESULTS.runs) {
+        right = right && VALUE == 42;
+      }
+      if (!right) {
+        wrongResults.fetch_add(1, std::memory_order_acq_rel);
+      }
+      tasksTaken[index].store(RESULTS.threadCount, std::memory_order_release);
+    } catch (const std::runtime_error&) {
+      refusedCalls.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+
+  /// Whether call `index` has been asleep on one futex word since the last look. Inside
+  /// execute() the one thing a call sleeps on is its latch, which it waits on only after it
+  /// has offered every one of its tasks. Called by the watching thread alone.
+  [[nodiscard]] bool waitsOnItsLatch(std::uint32_t index) {
+    const long THREAD = threadIds[index].load(std::memory_order_acquire);
+    const std::uintptr_t WORD = (THREAD == 0) ? 0 : apex::concurrency::test::futexWordOf(THREAD);
+    const bool STAYED = WORD != 0 && WORD == lastWord[index];
+    lastWord[index] = WORD;
+    return STAYED;
+  }
+};
+
+} // namespace
+
+/** @test Calls that overlap on one driver all return, each with what the pool took from it. The
+ * pool's ring holds four tasks for three workers. With all three workers held inside a run of
+ * the first call, the second call's three tasks fill three of the four slots, the third call
+ * gets the last slot and is refused twice, and the fourth is refused three times. Each later
+ * call is started only once the one before it is seen asleep on its latch, so the order of the
+ * offers is the order of the calls. A call the pool took a task from completes every one of its
+ * runs with the workers it got; the call it took none from throws and makes no run. A refused
+ * task that is dropped while the latch still waits for it leaves the third call waiting for
+ * good, which the bound catches. */
+TEST(MonteCarloDriverTest, OverlappingExecutesReturnWhenThePoolRefusesTasks) {
+  using apex::concurrency::test::Crew;
+  using apex::concurrency::test::settles;
+  int probe = 0;
+  if (apex::concurrency::test::threadsAsleepIn(&probe, sizeof(probe)) < 0) {
+    GTEST_SKIP() << "this host does not show what its threads sleep on";
+  }
+  Crew<OverlappingCalls> crew;
+  crew.start([](OverlappingCalls& shared) { shared.call(0); });
+  ASSERT_TRUE(settles([&]() { return crew->inside.load(std::memory_order_acquire) == 3U; }))
+      << "the first call's three workers did not all start a run";
+  for (const std::uint32_t WAITER : {1U, 2U}) {
+    crew.start([WAITER](OverlappingCalls& shared) { shared.call(WAITER); });
+    ASSERT_TRUE(settles([&]() { return crew->waitsOnItsLatch(WAITER); }))
+        << "call " << WAITER << " did not come to wait on its latch";
+  }
+  crew.start([](OverlappingCalls& shared) { shared.call(3); });
+  ASSERT_TRUE(settles([&]() { return crew->refusedCalls.load(std::memory_order_acquire) == 1U; }))
+      << "the fourth call was not refused with the ring full";
+  EXPECT_EQ(crew->runs.load(), 0U) << "a run finished with the gate shut";
+  crew->open.store(true, std::memory_order_release);
+
+  ASSERT_TRUE(crew.finish()) << "an execute() call did not return";
+  EXPECT_EQ(crew->wrongResults.load(), 0U);
+  EXPECT_EQ(crew->refusedCalls.load(), 1U);
+  EXPECT_EQ(crew->tasksTaken[0].load(), 3U);
+  EXPECT_EQ(crew->tasksTaken[1].load(), 3U);
+  EXPECT_EQ(crew->tasksTaken[2].load(), 1U) << "the third call was not the partly taken one";
+  EXPECT_EQ(crew->tasksTaken[3].load(), 0U);
+  EXPECT_EQ(crew->runs.load(), 3U * OverlappingCalls::RUNS_PER_CALL)
+      << "the three calls that returned results did not make exactly their own runs";
+}
+
+/* ----------------------------- Progress Callback ----------------------------- */
+
+namespace {
+
+/// One driver of two workers that reports progress every run, and one execute() call on it.
+/// Run 0 of a call, or every run, holds its worker until the gate opens.
+struct ReportedCall : apex::concurrency::test::CrewState {
+  explicit ReportedCall(std::uint32_t runs, bool holdsEveryRun, std::uint32_t throwCount)
+      : runCount(runs), holdEveryRun(holdsEveryRun), throwsLeft(throwCount) {}
+
+  static constexpr std::uint32_t WORKERS = 2;
+
+  DriverConfig reportingEveryRun() {
+    DriverConfig config;
+    config.threadCount = WORKERS;
+    config.progressInterval = 1;
+    config.pollIntervalMs = 1;
+    config.onProgress = [this](std::uint32_t started, std::uint32_t total, double) {
+      std::uint32_t most = mostStarted.load(std::memory_order_acquire);
+      while (started > most && !mostStarted.compare_exchange_weak(most, started)) {
+      }
+      totalReported.store(total, std::memory_order_release);
+      // A throw waits for both workers to be inside a run: a report can arrive with one run
+      // handed out, or with the second handed out and not yet entered, and a throw then would
+      // leave the other worker no run to be held in.
+      std::uint32_t left = throwsLeft.load(std::memory_order_acquire);
+      if (left > 0 && started >= WORKERS) {
+        while (inside.load(std::memory_order_acquire) < WORKERS &&
+               !abandoned.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        if (throwsLeft.compare_exchange_strong(left, left - 1)) {
+          threw.store(true, std::memory_order_release);
+          throw std::runtime_error("progress callback");
+        }
+      }
+    };
+    return config;
+  }
+
+  void call() {
+    const std::vector<int> PARAMS(runCount, 21);
+    try {
+      const auto RESULTS = driver.execute(PARAMS);
+      completedRuns.store(RESULTS.completedRuns, std::memory_order_release);
+    } catch (const std::runtime_error& failure) {
+      finishedAtCatch.store(finished.load(std::memory_order_acquire), std::memory_order_release);
+      message = failure.what();
+      caught.store(true, std::memory_order_release);
+    }
+  }
+
+  const std::uint32_t runCount;
+  const bool holdEveryRun;
+  std::atomic<std::uint32_t> throwsLeft;
+  std::atomic<bool> open{false};
+  std::atomic<std::uint32_t> inside{0};
+  std::atomic<std::uint32_t> finished{0};
+  std::atomic<std::uint32_t> mostStarted{0};
+  std::atomic<std::uint32_t> totalReported{0};
+  std::atomic<std::uint32_t> completedRuns{0};
+  std::atomic<bool> threw{false};
+  std::atomic<bool> caught{false};
+  std::atomic<std::uint32_t> finishedAtCatch{0};
+  std::string message; ///< Written by the calling thread before `caught`.
+  MonteCarloDriver<int, int> driver{[this](const int& p, std::uint32_t index) {
+                                      inside.fetch_add(1, std::memory_order_acq_rel);
+                                      while ((holdEveryRun || index == 0) &&
+                                             !open.load(std::memory_order_acquire) &&
+                                             !abandoned.load(std::memory_order_acquire)) {
+                                        std::this_thread::yield();
+                                      }
+                                      finished.fetch_add(1, std::memory_order_acq_rel);
+                                      return p * 2;
+                                    },
+                                    reportingEveryRun()};
+};
+
+} // namespace
+
+/** @test An exception from the progress callback leaves execute() only once no worker is in a
+ * run of the call. Both workers are held inside a run when the callback throws: the call must
+ * still be inside execute() while they are, the two runs in progress finish before the
+ * exception arrives, and the six runs not yet started are not made. The driver then runs a
+ * whole call. Workers left running would write through the latch, the counters and the results
+ * of a frame the exception has already unwound. */
+TEST(MonteCarloDriverTest, ProgressExceptionLeavesAfterTheRunsInProgress) {
+  using apex::concurrency::test::Crew;
+  using apex::concurrency::test::escapesWithin;
+  using apex::concurrency::test::settles;
+  constexpr std::uint32_t RUNS = 8;
+  Crew<ReportedCall> crew(RUNS, true, 1U);
+  crew.start([](ReportedCall& shared) { shared.call(); });
+  ASSERT_TRUE(settles([&]() { return crew->inside.load(std::memory_order_acquire) == 2U; }))
+      << "the two workers did not both start a run";
+  ASSERT_TRUE(settles([&]() { return crew->threw.load(std::memory_order_acquire); }))
+      << "the progress callback was not called with two runs started";
+  EXPECT_FALSE(escapesWithin([&]() { return crew->caught.load(std::memory_order_acquire); }))
+      << "the exception left execute() with both workers inside the call's runs";
+  crew->open.store(true, std::memory_order_release);
+
+  ASSERT_TRUE(crew.finish()) << "execute() did not return";
+  EXPECT_TRUE(crew->caught.load());
+  EXPECT_EQ(crew->message, "progress callback");
+  EXPECT_EQ(crew->finishedAtCatch.load(), 2U) << "the runs in progress had not both finished";
+  EXPECT_EQ(crew->finished.load(), 2U) << "a run was started after the callback threw";
+
+  // The callback threw its one exception; the next call on the same driver is whole.
+  const std::vector<int> PARAMS(RUNS, 21);
+  const auto RESULTS = crew->driver.execute(PARAMS);
+  EXPECT_EQ(RESULTS.completedRuns, RUNS);
+  EXPECT_EQ(RESULTS.threadCount, 2U);
+  for (const int VALUE : RESULTS.runs) {
+    EXPECT_EQ(VALUE, 42);
+  }
+}
+
+/** @test The progress callback never reports more runs started than the call has. A call of two
+ * runs: one worker is held in run 0, the other makes run 1 and then counts once more to find
+ * that none is left, which takes the count of runs handed out to three. */
+TEST(MonteCarloDriverTest, ProgressNeverReportsMoreRunsThanTheCallHas) {
+  using apex::concurrency::test::Crew;
+  using apex::concurrency::test::escapesWithin;
+  using apex::concurrency::test::settles;
+  constexpr std::uint32_t RUNS = 2;
+  Crew<ReportedCall> crew(RUNS, false, 0U);
+  crew.start([](ReportedCall& shared) { shared.call(); });
+  ASSERT_TRUE(settles([&]() {
+    return crew->inside.load(std::memory_order_acquire) == 2U &&
+           crew->finished.load(std::memory_order_acquire) == 1U &&
+           crew->mostStarted.load(std::memory_order_acquire) == RUNS;
+  })) << "run 1 did not finish and get reported with run 0 held";
+  EXPECT_FALSE(escapesWithin([&]() {
+    return crew->mostStarted.load(std::memory_order_acquire) > RUNS;
+  })) << "the callback was told of more runs than the call has";
+  crew->open.store(true, std::memory_order_release);
+
+  ASSERT_TRUE(crew.finish()) << "execute() did not return";
+  EXPECT_EQ(crew->completedRuns.load(), RUNS);
+  EXPECT_EQ(crew->mostStarted.load(), RUNS);
+  EXPECT_EQ(crew->totalReported.load(), RUNS);
 }

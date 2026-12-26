@@ -15,6 +15,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -25,9 +29,100 @@ using apex::protocols::tcp::TCP_SERVER_SUCCESS;
 using apex::protocols::tcp::TcpSocketClient;
 using apex::protocols::tcp::TcpSocketServer;
 
+/* ----------------------------- Allocation Seam ----------------------------- */
+
+// This binary's plain operator new counts the calling thread's allocations while the thread has
+// the count armed. A sanitizer runtime owns the allocation functions, so in those builds the
+// seam is absent and the case that needs it skips.
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) ||                         \
+    __has_feature(realtime_sanitizer)
+#define TCP_TEST_ALLOCATION_COUNT 0
+#endif
+#endif
+#ifndef TCP_TEST_ALLOCATION_COUNT
+#define TCP_TEST_ALLOCATION_COUNT 1
+#endif
+#else
+#define TCP_TEST_ALLOCATION_COUNT 0
+#endif
+
+namespace {
+
+thread_local bool countingAllocations = false;
+thread_local std::size_t allocationsCounted = 0;
+
+} // namespace
+
+#if TCP_TEST_ALLOCATION_COUNT
+
+void* operator new(std::size_t size) {
+  if (countingAllocations) {
+    ++allocationsCounted;
+  }
+  if (void* const BLOCK = std::malloc(size != 0 ? size : 1)) {
+    return BLOCK;
+  }
+  throw std::bad_alloc();
+}
+
+// Out of line: inlined beside the operator new call it pairs with, the body reads to the
+// compiler as std::free() of a block from operator new (-Wmismatched-new-delete).
+[[gnu::noinline]] void operator delete(void* block) noexcept { std::free(block); }
+[[gnu::noinline]] void operator delete(void* block, std::size_t /*size*/) noexcept {
+  std::free(block);
+}
+
+#endif // TCP_TEST_ALLOCATION_COUNT
+
 /* ----------------------------- Test Helpers ----------------------------- */
 
 namespace {
+
+/// A server with its event loop on a thread and `count` clients connected to it. `ready` says
+/// that the server had accepted every one of them when the constructor returned.
+struct Broadcast {
+  Broadcast(const std::string& port, std::size_t count) : server("127.0.0.1", port) {
+    std::string err;
+    if (server.init(err) != TCP_SERVER_SUCCESS) {
+      return;
+    }
+    ioThread = std::thread([this]() {
+      while (!ioExit.load(std::memory_order_relaxed)) {
+        server.processEvents(50);
+      }
+    });
+    for (std::size_t i = 0; i < count; ++i) {
+      auto client = std::make_unique<TcpSocketClient>("127.0.0.1", port);
+      std::string cliErr;
+      if (client->init(1000, cliErr) != TCP_CLIENT_SUCCESS) {
+        return;
+      }
+      clients.push_back(std::move(client));
+    }
+    const auto DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (server.connectionCount() != count && std::chrono::steady_clock::now() < DEADLINE) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ready = server.connectionCount() == count;
+  }
+  Broadcast(const Broadcast&) = delete;
+  Broadcast& operator=(const Broadcast&) = delete;
+  ~Broadcast() {
+    ioExit = true;
+    server.stop();
+    if (ioThread.joinable()) {
+      ioThread.join();
+    }
+  }
+
+  TcpSocketServer server;
+  std::atomic_bool ioExit{false};
+  std::thread ioThread;
+  std::vector<std::unique_ptr<TcpSocketClient>> clients;
+  bool ready{false};
+};
 
 /**
  * @brief Echo callback context for Delegate-based callbacks.
@@ -297,7 +392,7 @@ TEST(TcpSocketServerTest, WriteAll) {
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
   std::array<uint8_t, 3> broadcast{0xAA, 0xBB, 0xCC};
-  server.writeAll(apex::compat::bytes_span(broadcast.data(), broadcast.size()));
+  EXPECT_EQ(server.writeAll(apex::compat::bytes_span(broadcast.data(), broadcast.size())), 0U);
 
   size_t received = 0;
   for (auto& c : clients) {
@@ -312,6 +407,83 @@ TEST(TcpSocketServerTest, WriteAll) {
   ioExit = true;
   server.stop();
   ioThread.join();
+}
+
+/**
+ * @test TcpSocketServerTest.WriteAllReachesMoreClientsThanItListsOnItsStack
+ * @brief Verifies writeAll sends to every client of a set one larger than its stack list holds.
+ */
+TEST(TcpSocketServerTest, WriteAllReachesMoreClientsThanItListsOnItsStack) {
+  const std::size_t N = TcpSocketServer::WRITE_ALL_STACK_CLIENTS + 1;
+  Broadcast net("9102", N);
+  ASSERT_TRUE(net.ready) << net.server.connectionCount() << " of " << N << " clients connected";
+
+  const std::array<uint8_t, 3> BROADCAST{0xAA, 0xBB, 0xCC};
+  EXPECT_EQ(net.server.writeAll(apex::compat::bytes_span(BROADCAST.data(), BROADCAST.size())), 0U);
+
+  std::size_t received = 0;
+  for (auto& c : net.clients) {
+    std::array<uint8_t, 64> buf{};
+    const ssize_t READ = c->read(buf, 500);
+    if (READ == static_cast<ssize_t>(BROADCAST.size()) &&
+        std::equal(BROADCAST.begin(), BROADCAST.end(), buf.begin())) {
+      ++received;
+    }
+  }
+  EXPECT_EQ(received, N);
+}
+
+/**
+ * @test TcpSocketServerTest.WriteAllAllocatesNothingForClientsItListsOnItsStack
+ * @brief Verifies a hundred writeAll calls to three clients make no allocation.
+ */
+TEST(TcpSocketServerTest, WriteAllAllocatesNothingForClientsItListsOnItsStack) {
+  if (TCP_TEST_ALLOCATION_COUNT == 0) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  Broadcast net("9103", 3);
+  ASSERT_TRUE(net.ready) << net.server.connectionCount() << " of 3 clients connected";
+
+  const std::array<uint8_t, 3> BROADCAST{0xAA, 0xBB, 0xCC};
+  allocationsCounted = 0;
+  countingAllocations = true;
+  std::size_t incomplete = 0;
+  for (int i = 0; i < 100; ++i) {
+    incomplete += net.server.writeAll(apex::compat::bytes_span(BROADCAST.data(), BROADCAST.size()));
+  }
+  countingAllocations = false;
+
+  EXPECT_EQ(incomplete, 0U);
+
+  EXPECT_EQ(allocationsCounted, 0U);
+  EXPECT_EQ(net.server.stats().packetsTx, 300U);
+}
+
+/**
+ * @test TcpSocketServerTest.WriteAllCountsTheClientsThatDidNotTakeTheBuffer
+ * @brief Verifies writeAll returns how many clients' sockets fell short of the buffer: none while
+ *        the sockets have room, and both of two clients that do not read once theirs are full.
+ */
+TEST(TcpSocketServerTest, WriteAllCountsTheClientsThatDidNotTakeTheBuffer) {
+  Broadcast net("9105", 2);
+  ASSERT_TRUE(net.ready) << net.server.connectionCount() << " of 2 clients connected";
+
+  // Neither client reads. A call hands each socket 64 KiB; loopback buffers hold a few
+  // megabytes, so the bound below is far past the call that finds both full.
+  const std::vector<uint8_t> BLOCK(std::size_t{1} << 16, 0x5A);
+  const apex::compat::bytes_span BYTES(BLOCK.data(), BLOCK.size());
+  constexpr int MOST_CALLS = 4096;
+
+  EXPECT_EQ(net.server.writeAll(BYTES), 0U) << "an empty socket takes the first buffer";
+
+  std::size_t incomplete = 0;
+  for (int i = 0; i < MOST_CALLS && incomplete < 2U; ++i) {
+    incomplete = net.server.writeAll(BYTES);
+  }
+  ASSERT_EQ(incomplete, 2U) << "the sockets were not both full after " << MOST_CALLS << " calls";
+
+  // Full sockets stay full while nobody reads: every further call falls short for both.
+  EXPECT_EQ(net.server.writeAll(BYTES), 2U);
 }
 
 /**

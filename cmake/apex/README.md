@@ -204,6 +204,12 @@ Test output directories:
 | `apex_add_ptest`   | `bin/ptests/`    | No       |
 | `apex_add_devtest` | `bin/dtests/`    | No       |
 
+Performance tests link gperftools' sampling profiler library when it is
+found. They allocate with the C library's allocator, as the shipped
+executables do. `-DAPEX_PTEST_TCMALLOC=ON` links tcmalloc into them instead,
+for a heap profile that needs it; configure fails when it is asked for and
+the library is not found.
+
 ## Code Coverage
 
 The coverage system provides per-library HTML reports using LLVM's source-based
