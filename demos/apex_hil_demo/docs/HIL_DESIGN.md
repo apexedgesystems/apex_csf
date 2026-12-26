@@ -319,9 +319,13 @@ Pi 4's 4x Cortex-A72 cores.
 ```
 
 **Core 0 -- CLOCK (SCHED_FIFO, priority 90):** Generates the system tick.
-Highest-priority thread on a dedicated core ensures the tick is never delayed
-by task execution, I/O, or OS housekeeping. Priority 90 means only kernel
-threads (priority 99) can preempt it.
+It is the executive's highest-priority thread and is pinned to core 0, so
+the executive's own task execution and I/O do not run in its place. The
+core is not reserved for it: interrupts and kernel threads run there, a
+real-time thread of higher priority preempts it, and the pool's workers may
+be placed there. The policy and the pinning bound no delay by themselves.
+In the 2026-12-24 soaks below, the latest tick of a run came 113 to 211 us
+after its time.
 
 **Core 1 -- TASK_EXECUTION (SCHED_FIFO, priority 80):** Dispatches each
 tick's tasks to the scheduler's pool, waits for them, and delivers queued
@@ -348,22 +352,28 @@ process's default policy and may run on any core, the four above included.
 The Pi 4 has 4 cores: 2 for the clock and the dispatcher, 2 for non-critical
 functions. Pinning one function per core keeps those threads from migrating.
 The pool's workers are neither pinned nor real-time threads, and the 1 kHz
-configuration counts frame overruns: 388 and 412 in two 30-minute soaks on
-2026-12-24 (1.8 million cycles each, about 0.02%), with no accumulated lag
-and no watchdog warning. A frame overrun is a tick that finds the previous
-frame's tasks unfinished; in `HARD_PERIOD_COMPLETE` it is counted and is not
-a violation. In a traced run the work still running at a tick was the
-once-a-second frame that holds the system monitor's sampling, on cores the
-`ondemand` governor had at 600 or 700 MHz. [RESULTS.md](RESULTS.md) has an
-earlier 37-minute soak. The 100 Hz configuration has not been soaked on the
-current build.
+configuration counts frame overruns. Two 30-minute soaks on 2026-12-24
+counted 388 and 412 (1.8 million cycles each, about 0.02%), with no period
+violation, no lag at the end and no watchdog warning. They ran the package
+built from revision `97f9ea8d` on the Pi 4 with the STM32 on the UART, in
+`HARD_PERIOD_COMPLETE`, under the `ondemand` CPU governor, which the demo
+does not set. The count is a diagnostic (see the mode below): it bounds no
+task's execution time and is not a deadline result. [RESULTS.md](RESULTS.md)
+has an earlier 37-minute soak. The 100 Hz configuration has not been soaked
+on the current build.
 
 ### RT Mode: HARD_PERIOD_COMPLETE
 
-- The clock thread defines the period (10 ms at 100 Hz, 1 ms at 1 kHz).
-- The executor must complete all tasks within that period.
-- Frame overruns increment a lag counter.
-- `rtMaxLagTicks = 5` allows up to 5 frames of accumulated lag.
+- The clock thread defines the tick (10 ms at 100 Hz, 1 ms at 1 kHz).
+- A task's deadline is its own next dispatch, not the next tick: a 5 Hz
+  task has 200 ms. A task still running when the scheduler comes to dispatch
+  it again is a period violation, and the executive shuts down on it.
+- A frame overrun is a separate diagnostic. The clock counts a tick at which
+  the previous frame's dispatch is still pending or a pool worker is still
+  running. In this mode it is counted and reported at shutdown, and it is
+  not a violation.
+- `rtMaxLagTicks` (5 at 100 Hz, 50 at 1 kHz) is read only in
+  `SOFT_LAG_TOLERANT`. It sets nothing in this mode.
 
 Requires `sudo` or `CAP_SYS_NICE` for SCHED_FIFO. Without elevated
 privileges, the executive falls back to SCHED_OTHER with a warning.

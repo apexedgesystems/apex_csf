@@ -84,7 +84,7 @@ template <typename ResultT> struct MonteCarloResults {
   /// Wall-clock execution time in seconds.
   double wallTimeSeconds{0.0};
 
-  /// Number of worker tasks the pool took for the call: the most workers that ran it at once.
+  /// Number of worker tasks the pool took for the call. One worker may have run several.
   std::uint32_t threadCount{0};
 
   /**

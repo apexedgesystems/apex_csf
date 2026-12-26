@@ -23,9 +23,11 @@ entry that begins with **Breaking:**.
   order (`tryPushOrdered()`).
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `COMPAT_ALWAYS_INLINE` (`compat_attributes.hpp`) builds a function into each
-  of its callers. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- `apex::compat::atom::parkIfEq()`, `unparkOne()` and `unparkAll()` put a
-  thread to sleep on a 32-bit atomic until it is woken.
+  of its callers with GCC and Clang; with another compiler it is `inline`, a
+  request only. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `apex::compat::atom::parkIfEq()` blocks while a 32-bit atomic holds an
+  expected value, with `unparkOne()` and `unparkAll()` as its wakes. It can
+  return early, and where there is no futex it spins.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `MnaSystemSparse` assembles through declared matrix entries and from held
   stamps and can leave the pivot-growth measurement to the solution that is
@@ -324,6 +326,11 @@ entry that begins with **Breaking:**.
 - **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
   out has one consumer, the interface's own drain. Post through the pointer and
   read its state; do not pop from it.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `system_core::data::detail::extractDouble()`
+  (`DataWatchpoint.hpp`) takes the number of bytes readable at `data` as its
+  second argument and gives 0.0 for a datum shorter than the type. Change
+  `extractDouble(data, type)` to `extractDouble(data, dataLen, type)`.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** The constructors of `LockFreeQueue`, `SPSCQueue` and
   `RingBuffer` throw for a capacity whose ring cannot be built
