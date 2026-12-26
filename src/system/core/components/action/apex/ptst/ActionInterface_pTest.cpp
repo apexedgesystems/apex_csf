@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace ub = vernier::bench;
 using namespace system_core::data;
@@ -1125,13 +1126,14 @@ PERF_TEST(ActionInterfacePerf, WatchFunctionCost) {
     wp.sampleWindow = 8;
     wp.computedValue = NOT_COMPUTED;
     wp.armed = true;
-    // Never fires (steady-state cost). A function's value is compared as a double; the direct
-    // comparison reads the threshold in the watched type.
+    // Never fires (steady-state cost): the threshold is the largest value of its type, which
+    // no run length brings STALE's count to. A function's value is compared as a double; the
+    // direct comparison reads the threshold in the watched type.
     if (fn == WatchFunction::NONE) {
-      const float ABOVE = 999999.0F;
+      const float ABOVE = std::numeric_limits<float>::max();
       std::memcpy(wp.threshold.data(), &ABOVE, sizeof(ABOVE));
     } else {
-      const double ABOVE = 999999.0;
+      const double ABOVE = std::numeric_limits<double>::max();
       std::memcpy(wp.threshold.data(), &ABOVE, sizeof(ABOVE));
     }
 
