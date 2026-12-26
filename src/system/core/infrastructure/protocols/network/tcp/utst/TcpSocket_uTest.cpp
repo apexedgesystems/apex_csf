@@ -392,7 +392,7 @@ TEST(TcpSocketServerTest, WriteAll) {
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
   std::array<uint8_t, 3> broadcast{0xAA, 0xBB, 0xCC};
-  server.writeAll(apex::compat::bytes_span(broadcast.data(), broadcast.size()));
+  EXPECT_EQ(server.writeAll(apex::compat::bytes_span(broadcast.data(), broadcast.size())), 0U);
 
   size_t received = 0;
   for (auto& c : clients) {
@@ -419,7 +419,7 @@ TEST(TcpSocketServerTest, WriteAllReachesMoreClientsThanItListsOnItsStack) {
   ASSERT_TRUE(net.ready) << net.server.connectionCount() << " of " << N << " clients connected";
 
   const std::array<uint8_t, 3> BROADCAST{0xAA, 0xBB, 0xCC};
-  net.server.writeAll(apex::compat::bytes_span(BROADCAST.data(), BROADCAST.size()));
+  EXPECT_EQ(net.server.writeAll(apex::compat::bytes_span(BROADCAST.data(), BROADCAST.size())), 0U);
 
   std::size_t received = 0;
   for (auto& c : net.clients) {
@@ -447,13 +447,43 @@ TEST(TcpSocketServerTest, WriteAllAllocatesNothingForClientsItListsOnItsStack) {
   const std::array<uint8_t, 3> BROADCAST{0xAA, 0xBB, 0xCC};
   allocationsCounted = 0;
   countingAllocations = true;
+  std::size_t incomplete = 0;
   for (int i = 0; i < 100; ++i) {
-    net.server.writeAll(apex::compat::bytes_span(BROADCAST.data(), BROADCAST.size()));
+    incomplete += net.server.writeAll(apex::compat::bytes_span(BROADCAST.data(), BROADCAST.size()));
   }
   countingAllocations = false;
 
+  EXPECT_EQ(incomplete, 0U);
+
   EXPECT_EQ(allocationsCounted, 0U);
   EXPECT_EQ(net.server.stats().packetsTx, 300U);
+}
+
+/**
+ * @test TcpSocketServerTest.WriteAllCountsTheClientsThatDidNotTakeTheBuffer
+ * @brief Verifies writeAll returns how many clients' sockets fell short of the buffer: none while
+ *        the sockets have room, and both of two clients that do not read once theirs are full.
+ */
+TEST(TcpSocketServerTest, WriteAllCountsTheClientsThatDidNotTakeTheBuffer) {
+  Broadcast net("9105", 2);
+  ASSERT_TRUE(net.ready) << net.server.connectionCount() << " of 2 clients connected";
+
+  // Neither client reads. A call hands each socket 64 KiB; loopback buffers hold a few
+  // megabytes, so the bound below is far past the call that finds both full.
+  const std::vector<uint8_t> BLOCK(std::size_t{1} << 16, 0x5A);
+  const apex::compat::bytes_span BYTES(BLOCK.data(), BLOCK.size());
+  constexpr int MOST_CALLS = 4096;
+
+  EXPECT_EQ(net.server.writeAll(BYTES), 0U) << "an empty socket takes the first buffer";
+
+  std::size_t incomplete = 0;
+  for (int i = 0; i < MOST_CALLS && incomplete < 2U; ++i) {
+    incomplete = net.server.writeAll(BYTES);
+  }
+  ASSERT_EQ(incomplete, 2U) << "the sockets were not both full after " << MOST_CALLS << " calls";
+
+  // Full sockets stay full while nobody reads: every further call falls short for both.
+  EXPECT_EQ(net.server.writeAll(BYTES), 2U);
 }
 
 /**

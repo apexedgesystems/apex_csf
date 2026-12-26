@@ -112,7 +112,7 @@ Latency is stable for typical RT control message sizes (64-1024 bytes).
 
 ### Epoll-Driven Event Loop
 
-Single epoll instance owns all waiting (accept + client I/O) via `processEvents()`. Nonblocking I/O helpers never wait; they return immediately (EAGAIN-safe). Per-connection flow control and backpressure are handled internally.
+Single epoll instance owns all waiting (accept + client I/O) via `processEvents()`. Nonblocking I/O helpers never wait; they return immediately (EAGAIN-safe). A write the socket cannot take whole is not finished later: `write()` returns what the kernel took, `writeAll()` how many clients fell short, and the caller decides whether to send the rest once the callback of `setOnClientWritable()` says the socket has room.
 
 ### Platform: Linux-Only
 
@@ -154,7 +154,7 @@ ssize_t read(int clientfd, apex::compat::bytes_span bytes,
              std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 ssize_t write(int clientfd, apex::compat::bytes_span bytes,
               std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
-void writeAll(apex::compat::bytes_span bytes);  // NOT RT-safe: lists the clients under a lock; no allocation up to 64 clients
+std::size_t writeAll(apex::compat::bytes_span bytes);  // NOT RT-safe: lists the clients under a lock; no allocation up to 64 clients. Returns how many clients did not take the whole buffer
 void closeConnection(int clientfd);              // NOT RT-safe: modifies client set under lock
 
 // Event loop

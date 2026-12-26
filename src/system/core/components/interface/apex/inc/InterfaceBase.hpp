@@ -173,13 +173,15 @@ public:
    */
   void initInterfaceLog(const std::filesystem::path& logDir) noexcept;
 
-  /// Frames dropped at the TX boundary (pool exhausted + pipe full),
-  /// summed across servers. A nonzero value means telemetry or
-  /// responses vanished after their producer saw success.
+  /// Frames dropped at the TX boundary (pool exhausted, pipe full, or a
+  /// client's socket not taking the frame whole), summed across servers.
+  /// A frame written to several clients counts once for each client that
+  /// did not take it. A nonzero value means telemetry or responses
+  /// vanished after their producer saw success.
   [[nodiscard]] std::uint64_t txDropCount() const noexcept {
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < numServers_; ++i) {
-      total += servers_[i].txPoolExhausted + servers_[i].txPipeFull;
+      total += servers_[i].txPoolExhausted + servers_[i].txPipeFull + servers_[i].txSocketShort;
     }
     return total;
   }
@@ -262,6 +264,7 @@ private:
     std::uint32_t txErrorCount{0};
     std::uint32_t txPoolExhausted{0}; ///< Frames dropped: TX buffer pool empty.
     std::uint32_t txPipeFull{0};      ///< Frames dropped: TX pipe at capacity.
+    std::uint64_t txSocketShort{0};   ///< Frames a client's socket took none or part of.
   };
 
   Status status_{Status::SUCCESS};

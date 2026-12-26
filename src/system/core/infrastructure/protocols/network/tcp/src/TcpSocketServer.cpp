@@ -194,7 +194,7 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
       stats_.lastActivityNs = nowNs();
       invokeTrace(TraceDirection::TX, bytes.data(), static_cast<std::size_t>(n));
     }
-    // If kernel couldn't take all, ask for EPOLLOUT so app can continue on writable notification
+    // The kernel took part: ask for EPOLLOUT so the caller hears when the socket has room.
     if (static_cast<size_t>(n) < bytes.size()) {
       (void)apex::helpers::net::epollMod(epfd_.get(), clientfd,
                                          EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET);
@@ -203,7 +203,7 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
   }
 
   if (apex::helpers::net::isWouldBlock(errno)) {
-    // Request EPOLLOUT; app will get onClientWritable and can try again
+    // Nothing taken: ask for EPOLLOUT so the caller hears when the socket has room.
     (void)apex::helpers::net::epollMod(epfd_.get(), clientfd,
                                        EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET);
     return 0;
@@ -215,7 +215,7 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
   return -1;
 }
 
-void TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
+std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
   // The clients are listed under the mutex and sent to without it. The list
   // is on the stack, so the call allocates nothing; a set too large for it
   // is listed in a vector for that call.
@@ -233,10 +233,15 @@ void TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
       std::copy(clientsSockfds_.begin(), clientsSockfds_.end(), onStack.begin());
     }
   }
+  std::size_t incomplete = 0;
   for (std::size_t i = 0; i < count; ++i) {
     std::optional<std::reference_wrapper<std::string>> errOpt = std::nullopt;
-    (void)write(fds[i], bytes, errOpt); // nonblocking; may request EPOLLOUT
+    const ssize_t TAKEN = write(fds[i], bytes, errOpt); // nonblocking; may request EPOLLOUT
+    if (TAKEN < 0 || static_cast<std::size_t>(TAKEN) < bytes.size()) {
+      ++incomplete;
+    }
   }
+  return incomplete;
 }
 
 void TcpSocketServer::closeConnection(int clientfd) {

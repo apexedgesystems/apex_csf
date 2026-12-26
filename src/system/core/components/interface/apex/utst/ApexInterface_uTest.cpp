@@ -712,6 +712,77 @@ TEST(ApexInterfaceTest, TxBoundaryDropsAreCounted) {
   EXPECT_EQ(iface.shutdown(), Status::SUCCESS);
 }
 
+/** @test A frame a client's socket has no room for is counted, never silent. With a client that
+ * does not read, the flush's sends are refused once the socket buffers are full: every frame the
+ * client then turns out to be short of is in txDropCount(), and no frame it received is. */
+TEST(ApexInterfaceTest, FrameAClientsSocketDoesNotTakeIsCounted) {
+  ApexInterface iface;
+
+  ApexInterfaceTunables tun{};
+  std::snprintf(tun.host.data(), tun.host.size(), "127.0.0.1");
+  tun.port = 6206;
+  tun.framing = FramingType::SLIP;
+  ASSERT_EQ(iface.configure(tun), Status::SUCCESS);
+
+  constexpr std::uint32_t SRC_UID = 0x00CB00;
+  ASSERT_NE(iface.allocateQueues(SRC_UID), nullptr);
+  iface.freezeQueues();
+
+  TcpSocketClient cli("127.0.0.1", std::to_string(tun.port));
+  std::string err;
+  ASSERT_EQ(cli.init(1000, err), TCP_CLIENT_SUCCESS) << err;
+  for (int i = 0; i < 20; ++i) {
+    iface.pollSockets(5); // Let the server accept.
+  }
+
+  // One telemetry tick as the executive runs it: post, drain the outboxes, flush to the socket.
+  // SLIP escapes its delimiter inside a packet, so each frame on the wire carries exactly two.
+  constexpr std::size_t TICK_FRAMES = 32;
+  constexpr std::uint64_t MOST_FRAMES = 400'000; // 200 MB: far past what loopback buffers hold.
+  std::array<std::uint8_t, 512> payload{};
+  payload.fill(0x55);
+  std::uint64_t offered = 0;
+  const auto TICK = [&]() {
+    for (std::size_t i = 0; i < TICK_FRAMES; ++i) {
+      if (iface.postInternalTelemetry(SRC_UID, static_cast<std::uint16_t>(0x0350),
+                                      {payload.data(), payload.size()})) {
+        ++offered;
+      }
+    }
+    iface.drainTelemetryOutboxes();
+    iface.pollSockets(0);
+  };
+
+  TICK();
+  ASSERT_EQ(offered, TICK_FRAMES);
+  EXPECT_EQ(iface.txDropCount(), 0U) << "an empty socket takes the first frames";
+
+  while (iface.txDropCount() == 0U && offered < MOST_FRAMES) {
+    TICK();
+  }
+  const std::uint64_t DROPPED = iface.txDropCount();
+  ASSERT_GT(DROPPED, 0U) << "no frame was counted as dropped in " << offered << " frames";
+  EXPECT_EQ(iface.stats().tlmQueueOverflows.load(), 0U);
+
+  // The client now takes all the sockets hold. Nothing more is posted, so what it receives
+  // is what the kernel accepted. A refused frame is short two delimiters and a frame taken in
+  // part at least one; each is one drop.
+  std::uint64_t delimiters = 0;
+  std::vector<std::uint8_t> sink(std::size_t{1} << 16);
+  for (;;) {
+    const ssize_t READ = cli.read(apex::compat::mutable_bytes_span{sink.data(), sink.size()}, 200);
+    if (READ <= 0) {
+      break;
+    }
+    delimiters += static_cast<std::uint64_t>(
+        std::count(sink.begin(), sink.begin() + READ, apex::protocols::slip::END));
+  }
+  EXPECT_GE(delimiters, 2U * (offered - DROPPED)) << "a frame the client is short of is uncounted";
+  EXPECT_LE(delimiters, 2U * offered - DROPPED) << "a frame the client received is counted";
+
+  EXPECT_EQ(iface.shutdown(), Status::SUCCESS);
+}
+
 /** @test A multicast gives up the reference of every recipient it could not reach. One of two
  * inboxes is kept full (its component is never resolved, so no drain empties it), and the
  * multicast to both and to an unknown component is repeated more times than the pool has

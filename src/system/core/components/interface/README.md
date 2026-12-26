@@ -171,7 +171,7 @@ not established.
 ### TX Wire and Chain
 
 The frame is a SLIP-framed telemetry packet of 128 bytes, sent over
-loopback TCP to a thread that discards it.
+loopback TCP to a thread that counts the frames it receives.
 
 | Operation                                    | Thor    | Thor, lowest and highest run | Thor frames/s | Pi 4    | Pi 4, lowest and highest run |
 | -------------------------------------------- | ------- | ---------------------------- | ------------- | ------- | ---------------------------- |

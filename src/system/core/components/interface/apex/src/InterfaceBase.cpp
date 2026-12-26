@@ -275,8 +275,10 @@ void InterfaceBase::flushTxToClients(std::uint8_t serverId,
     if (PRODUCED == 0U) {
       break;
     }
-    // Write to ALL connected clients (broadcast pattern for now)
-    srv->writeAll(apex::compat::bytes_span{tbuf.data(), PRODUCED});
+    // Write to ALL connected clients (broadcast pattern for now). The write does not wait
+    // and nothing is kept to send again, so a frame a client's socket has no room for is
+    // lost to that client; it is counted with the other TX drops.
+    s.txSocketShort += srv->writeAll(apex::compat::bytes_span{tbuf.data(), PRODUCED});
   }
 }
 

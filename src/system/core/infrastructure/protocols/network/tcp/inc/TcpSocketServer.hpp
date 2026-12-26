@@ -119,9 +119,10 @@ public:
 
   /**
    * @brief Nonblocking write from a caller-provided buffer.
-   * Writes as much as the kernel will accept now; any remainder is queued internally
-   * and flushed when EPOLLOUT is signaled by the event loop.
-   * @return bytes written immediately (>=0), or -1 on error.
+   * Writes as much as the kernel will accept now and keeps none of the rest: the bytes not
+   * taken are the caller's to send again. The client's next writable event reaches the
+   * callback of setOnClientWritable().
+   * @return bytes the kernel took (>=0; 0 when the socket would block), or -1 on error.
    * @note RT-safe: Nonblocking send syscall, no allocation.
    */
   ssize_t write(int clientfd, apex::compat::bytes_span bytes,
@@ -132,11 +133,13 @@ public:
 
   /**
    * @brief Send a buffer to every connected client (nonblocking).
-   * Each connection will flush on its next EPOLLOUT opportunity.
+   * A client whose socket takes less than the whole buffer is sent no more of it: the call
+   * keeps nothing to send later.
+   * @return How many clients did not take the whole buffer (0 with no client connected).
    * @note NOT RT-safe: takes the client mutex to list the clients, then sends without it.
    *       No allocation for up to WRITE_ALL_STACK_CLIENTS clients; one per call above that.
    */
-  void writeAll(apex::compat::bytes_span bytes);
+  std::size_t writeAll(apex::compat::bytes_span bytes);
 
   /**
    * @brief Closes the connection to a client.
