@@ -36,6 +36,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -855,10 +856,85 @@ PERF_TEST(InterfacePerf, InternalBusRoundTrip) {
 
 namespace {
 
+/// A core of its own for the client thread of a loopback fixture.
+///
+/// A client left on the sending thread's core is run by the scheduler in one of two ways:
+/// it preempts the sender at every wake, which is cheaper than a wake on another core, or it
+/// waits while the sender goes on writing, until the socket is full and a nonblocking write is
+/// refused. Which of the two a run gets is the scheduler's choice, so a row read at two levels
+/// from run to run and a chain case now and then lost frames. A deployed client is another
+/// process, and the wake across cores is the cost the rows are meant to carry.
+///
+/// The constructing thread gives up the highest core it may run on and the client binds itself
+/// to that core; the destructor gives the core back. With one core allowed nothing changes and
+/// apart() is false.
+class ClientCore {
+public:
+  ClientCore() noexcept {
+    CPU_ZERO(&callerSet_);
+    if (::sched_getaffinity(0, sizeof(callerSet_), &callerSet_) != 0 ||
+        CPU_COUNT(&callerSet_) < 2) {
+      return;
+    }
+    int highest = -1;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (CPU_ISSET(cpu, &callerSet_)) {
+        highest = cpu;
+      }
+    }
+    cpu_set_t rest = callerSet_;
+    CPU_CLR(highest, &rest);
+    if (::sched_setaffinity(0, sizeof(rest), &rest) == 0) {
+      core_ = highest;
+    }
+  }
+
+  ~ClientCore() {
+    if (core_ >= 0) {
+      (void)::sched_setaffinity(0, sizeof(callerSet_), &callerSet_);
+    }
+  }
+
+  ClientCore(const ClientCore&) = delete;
+  ClientCore& operator=(const ClientCore&) = delete;
+
+  /// Called by the client thread before it reads.
+  void bindCallingThread() noexcept {
+    if (core_ >= 0) {
+      cpu_set_t one;
+      CPU_ZERO(&one);
+      CPU_SET(core_, &one);
+      (void)::sched_setaffinity(0, sizeof(one), &one);
+    }
+    clientCpu_.store(::sched_getcpu(), std::memory_order_release);
+  }
+
+  /// True when a core was set aside.
+  [[nodiscard]] bool apart() const noexcept { return core_ >= 0; }
+
+  /// Called by the constructing thread: the client ran on the core set aside and this thread
+  /// may not run there. True as well when no core could be set aside.
+  [[nodiscard]] bool held() const noexcept {
+    if (core_ < 0) {
+      return true;
+    }
+    cpu_set_t now;
+    CPU_ZERO(&now);
+    return ::sched_getaffinity(0, sizeof(now), &now) == 0 && !CPU_ISSET(core_, &now) &&
+           clientCpu_.load(std::memory_order_acquire) == core_;
+  }
+
+private:
+  cpu_set_t callerSet_{};
+  int core_{-1};
+  std::atomic<int> clientCpu_{-1};
+};
+
 /// Loopback TCP pair with a discard reader: the syscall boundary the
 /// in-memory pipeline tests deliberately exclude. TCP_NODELAY on the
 /// writer so Nagle does not synthesize batching the code did not do.
 struct LoopbackTx {
+  ClientCore clientCore;
   int writeFd{-1};
   int readFd{-1};
   std::thread reader;
@@ -893,6 +969,7 @@ struct LoopbackTx {
     const int ONE = 1;
     ::setsockopt(writeFd, IPPROTO_TCP, TCP_NODELAY, &ONE, sizeof(ONE));
     reader = std::thread([this]() {
+      clientCore.bindCallingThread();
       std::array<std::uint8_t, 1 << 16> sink{};
       while (!stop.load(std::memory_order_acquire)) {
         const ssize_t N = ::recv(readFd, sink.data(), sink.size(), 0);
@@ -966,6 +1043,7 @@ PERF_TEST(InterfacePerf, TxWirePerFrameWrite) {
   perf.throughputLoop(fn, "Interface_TxWire_PerFrameWrite_128B");
 
   EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole frame";
+  EXPECT_TRUE(wire.clientCore.held()) << "the client did not keep a core of its own";
 }
 
 /** @brief The batched alternative: 64 frames coalesced into one write(). */
@@ -992,6 +1070,7 @@ PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
   perf.throughputLoop(fn, "Interface_TxWire_BatchedWrite_64x128B");
 
   EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole batch";
+  EXPECT_TRUE(wire.clientCore.held()) << "the client did not keep a core of its own";
 }
 
 /* ----------------------------- Real TX Chain ----------------------------- */
@@ -1012,6 +1091,7 @@ struct TxChain {
   /// the delimiter's value inside a packet, so every one on the wire is a frame's edge.
   static constexpr std::uint64_t ENDS_PER_FRAME = 2;
 
+  ClientCore clientCore;
   system_core::interface::ApexInterface iface;
   int clientFd{-1};
   std::thread reader;
@@ -1048,6 +1128,7 @@ struct TxChain {
       iface.pollSockets(5);
     }
     reader = std::thread([this]() {
+      clientCore.bindCallingThread();
       std::array<std::uint8_t, 1 << 16> sink{};
       while (!stop.load(std::memory_order_acquire)) {
         const ssize_t N = ::recv(clientFd, sink.data(), sink.size(), 0);
@@ -1090,6 +1171,7 @@ struct TxChain {
       iface.pollSockets(1);
     }
     EXPECT_NE(offered, 0U);
+    EXPECT_TRUE(clientCore.held()) << "the client did not keep a core of its own";
     EXPECT_EQ(wireEnds.load(), ENDS) << "a posted message did not reach the client whole";
     EXPECT_GE(wireBytes.load(), offered * (payloadLen + ENDS_PER_FRAME))
         << "the client received fewer bytes than the payloads posted";
