@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1104,20 +1105,35 @@ PERF_TEST(ActionInterfacePerf, WatchFunctionCost) {
 
   std::printf("\n=== WatchFunction Per-Evaluation Cost ===\n");
 
-  // Helper: build a single-WP engine, benchmark processCycle
-  auto benchFunction = [&](const char* name, WatchFunction fn, std::uint8_t magFields = 1) {
+  // The value each function leaves in computedValue once the vector above has been read.
+  // A function that refuses the datum computes nothing and leaves this instead.
+  constexpr double NOT_COMPUTED = -1.0;
+
+  // Helper: build a single-WP engine and benchmark processCycle. Outside the timed loop it
+  // checks that the function did compute from the vector, so a refusal is not timed as work.
+  auto benchFunction = [&](const char* name, WatchFunction fn, double expected,
+                           std::uint8_t magFields = 1, WatchComputeDelegate custom = {}) {
     ActionInterface iface = makeEngine(ctx);
     auto& wp = iface.watchpoints[0];
     wp.watchpointId = 1;
-    wp.target = {0x007800, DataCategory::OUTPUT, 0, 4};
+    wp.target = {0x007800, DataCategory::OUTPUT, 0, static_cast<std::uint8_t>(4U * magFields)};
     wp.predicate = WatchPredicate::GT;
     wp.dataType = WatchDataType::FLOAT32;
     wp.function = fn;
+    wp.customCompute = custom;
     wp.magnitudeFields = magFields;
     wp.sampleWindow = 8;
+    wp.computedValue = NOT_COMPUTED;
     wp.armed = true;
-    double threshold = 999999.0; // Never fires (steady-state cost)
-    std::memcpy(wp.threshold.data(), &threshold, sizeof(double));
+    // Never fires (steady-state cost). A function's value is compared as a double; the direct
+    // comparison reads the threshold in the watched type.
+    if (fn == WatchFunction::NONE) {
+      const float ABOVE = 999999.0F;
+      std::memcpy(wp.threshold.data(), &ABOVE, sizeof(ABOVE));
+    } else {
+      const double ABOVE = 999999.0;
+      std::memcpy(wp.threshold.data(), &ABOVE, sizeof(ABOVE));
+    }
 
     rebuildWatchpointIndex(iface);
     rebuildEventIndex(iface);
@@ -1126,15 +1142,23 @@ PERF_TEST(ActionInterfacePerf, WatchFunctionCost) {
     auto result = perf.throughputLoop([&] { processCycle(iface, iface.stats.totalCycles); }, name);
     std::printf("  %-12s: %10.0f ops/s  (%.1f ns/call)\n", name, result.callsPerSecond,
                 result.stats.median * 1000.0);
-  };
 
-  benchFunction("NONE", WatchFunction::NONE);
-  benchFunction("DELTA", WatchFunction::DELTA);
-  benchFunction("RATE", WatchFunction::RATE);
-  benchFunction("MEAN", WatchFunction::MEAN);
-  benchFunction("STALE", WatchFunction::STALE);
-  benchFunction("MAGNITUDE_1", WatchFunction::MAGNITUDE, 1);
-  benchFunction("MAGNITUDE_3", WatchFunction::MAGNITUDE, 3);
+    EXPECT_EQ(iface.stats.resolveFailures, 0U) << name;
+    EXPECT_EQ(wp.fireCount, 0U) << name;
+    if (fn == WatchFunction::NONE) {
+      // The direct comparison keeps no value: lower the threshold under the vector's first
+      // field and the next cycle must see it.
+      const float BELOW = 1.0F;
+      std::memcpy(wp.threshold.data(), &BELOW, sizeof(BELOW));
+      processCycle(iface, iface.stats.totalCycles);
+      EXPECT_EQ(wp.fireCount, 1U) << name;
+    } else if (fn == WatchFunction::STALE) {
+      // One count for every cycle after the first, which met the empty last value.
+      EXPECT_EQ(wp.staleTicks, iface.stats.totalCycles - 1U) << name;
+    } else {
+      EXPECT_NEAR(wp.computedValue, expected, 1e-9) << name;
+    }
+  };
 
   // CUSTOM: square function
   auto squareFn = [](void*, const std::uint8_t* data, std::size_t) noexcept -> double {
@@ -1142,28 +1166,15 @@ PERF_TEST(ActionInterfacePerf, WatchFunctionCost) {
     std::memcpy(&v, data, 4);
     return static_cast<double>(v) * static_cast<double>(v);
   };
-  {
-    ActionInterface iface = makeEngine(ctx);
-    auto& wp = iface.watchpoints[0];
-    wp.watchpointId = 1;
-    wp.target = {0x007800, DataCategory::OUTPUT, 0, 4};
-    wp.predicate = WatchPredicate::GT;
-    wp.dataType = WatchDataType::FLOAT32;
-    wp.function = WatchFunction::CUSTOM;
-    wp.customCompute = {squareFn, nullptr};
-    wp.armed = true;
-    double threshold = 999999.0;
-    std::memcpy(wp.threshold.data(), &threshold, sizeof(double));
 
-    rebuildWatchpointIndex(iface);
-    rebuildEventIndex(iface);
-    processCycle(iface, 0);
-
-    auto result =
-        perf.throughputLoop([&] { processCycle(iface, iface.stats.totalCycles); }, "CUSTOM");
-    std::printf("  %-12s: %10.0f ops/s  (%.1f ns/call)\n", "CUSTOM", result.callsPerSecond,
-                result.stats.median * 1000.0);
-  }
+  benchFunction("NONE", WatchFunction::NONE, 0.0);
+  benchFunction("DELTA", WatchFunction::DELTA, 0.0);
+  benchFunction("RATE", WatchFunction::RATE, 0.0);
+  benchFunction("MEAN", WatchFunction::MEAN, 3.0);
+  benchFunction("STALE", WatchFunction::STALE, 0.0);
+  benchFunction("MAGNITUDE_1", WatchFunction::MAGNITUDE, 3.0, 1);
+  benchFunction("MAGNITUDE_3", WatchFunction::MAGNITUDE, std::sqrt(50.0), 3);
+  benchFunction("CUSTOM", WatchFunction::CUSTOM, 9.0, 1, {squareFn, nullptr});
 }
 
 /* ----------------------------- Computed Function Cascade ----------------------------- */

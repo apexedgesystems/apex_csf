@@ -42,7 +42,9 @@
 #include <atomic>
 #include <thread>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -997,15 +999,26 @@ PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
 namespace {
 
 /// The genuine transmit machinery under harness control: a configured
-/// ApexInterface on loopback TCP with a discard reader. One "burst"
+/// ApexInterface on loopback TCP with a counting reader. One "burst"
 /// models one telemetry tick: N postInternalTelemetry calls through
 /// the real outbox, the task-thread drain into the TX pipe, and the
 /// external-I/O flush to the socket.
+///
+/// The reader is the client. It counts the bytes it takes off the socket
+/// and the frame delimiters among them, on its own thread, so what reached
+/// the wire is known without asking the interface.
 struct TxChain {
+  /// Delimiters the interface writes around each packet: one before, one after. SLIP escapes
+  /// the delimiter's value inside a packet, so every one on the wire is a frame's edge.
+  static constexpr std::uint64_t ENDS_PER_FRAME = 2;
+
   system_core::interface::ApexInterface iface;
   int clientFd{-1};
   std::thread reader;
   std::atomic<bool> stop{false};
+  std::atomic<std::uint64_t> wireBytes{0}; ///< Bytes the client has received.
+  std::atomic<std::uint64_t> wireEnds{0};  ///< Frame delimiters among them.
+  std::uint64_t offered{0};                ///< Messages posted, counted here.
   std::uint32_t uid{0x00D000};
 
   bool init(std::uint16_t port) noexcept {
@@ -1041,26 +1054,52 @@ struct TxChain {
         if (N <= 0) {
           break;
         }
+        wireEnds.fetch_add(static_cast<std::uint64_t>(std::count(sink.begin(), sink.begin() + N,
+                                                                 apex::protocols::slip::END)),
+                           std::memory_order_relaxed);
+        wireBytes.fetch_add(static_cast<std::uint64_t>(N), std::memory_order_relaxed);
       }
     });
     return true;
   }
 
-  /// One telemetry tick: post `frames`, drain outboxes, flush wire.
-  void burst(std::size_t frames, const std::uint8_t* payload, std::size_t len) noexcept {
+  /// Posts `frames` messages and counts them as offered.
+  void post(std::size_t frames, const std::uint8_t* payload, std::size_t len) noexcept {
     for (std::size_t i = 0; i < frames; ++i) {
       (void)iface.postInternalTelemetry(uid, static_cast<std::uint16_t>(0x0340 + i),
                                         {payload, len});
     }
+    offered += frames;
+  }
+
+  /// One telemetry tick: post `frames`, drain outboxes, flush wire.
+  void burst(std::size_t frames, const std::uint8_t* payload, std::size_t len) noexcept {
+    post(frames, payload, len);
     iface.drainTelemetryOutboxes();
     iface.pollSockets(0);
+  }
+
+  /// After the runs: every message offered reached the client as a whole frame. A write the
+  /// socket took none or part of loses a delimiter, and a frame missing bytes inside is short
+  /// of its payload. The client gets a bounded time to take what the last flush sent.
+  void expectEveryPostOnTheWire(std::size_t payloadLen) {
+    const std::uint64_t ENDS = offered * ENDS_PER_FRAME;
+    const auto DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (wireEnds.load(std::memory_order_relaxed) < ENDS &&
+           std::chrono::steady_clock::now() < DEADLINE) {
+      iface.pollSockets(1);
+    }
+    EXPECT_NE(offered, 0U);
+    EXPECT_EQ(wireEnds.load(), ENDS) << "a posted message did not reach the client whole";
+    EXPECT_GE(wireBytes.load(), offered * (payloadLen + ENDS_PER_FRAME))
+        << "the client received fewer bytes than the payloads posted";
   }
 
   /// The interface's own counts after the runs: no post was refused for a full outbox or an
   /// empty pool, and the drain framed every message that was posted.
   void expectEveryPostFramed() const {
     const auto& stats = iface.stats();
-    EXPECT_NE(stats.internalTelemetrySent.load(), 0U);
+    EXPECT_EQ(stats.internalTelemetrySent.load(), offered) << "a post was not taken";
     EXPECT_EQ(stats.tlmQueueOverflows.load(), 0U) << "a post found the outbox or the pool full";
     EXPECT_EQ(stats.telemetryFrames.load(), stats.internalTelemetrySent.load())
         << "a posted message was not framed";
@@ -1095,6 +1134,7 @@ PERF_TEST(InterfacePerf, TxChainDrainThroughput32) {
   perf.throughputLoop(fn, "Interface_TxChain_Burst32x128B");
   EXPECT_EQ(chain.iface.txDropCount(), 0U) << "drops while draining every burst";
   chain.expectEveryPostFramed();
+  chain.expectEveryPostOnTheWire(payload.size());
 }
 
 /** @brief Burst absorption: ticks the pipe must hold when the flush is late.
@@ -1108,10 +1148,7 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
 
   auto fn = [&]() {
     for (int tick = 0; tick < 8; ++tick) {
-      for (std::size_t i = 0; i < 32; ++i) {
-        (void)chain.iface.postInternalTelemetry(chain.uid, static_cast<std::uint16_t>(0x0340 + i),
-                                                {payload.data(), payload.size()});
-      }
+      chain.post(32, payload.data(), payload.size());
       chain.iface.drainTelemetryOutboxes(); // outbox -> pipe each tick, no flush
     }
     chain.iface.pollSockets(0); // one late flush for all eight ticks
@@ -1120,6 +1157,7 @@ PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
   EXPECT_EQ(chain.iface.txDropCount(), 0U)
       << "pipe must absorb 8 ticks x 32 frames between flushes";
   chain.expectEveryPostFramed();
+  chain.expectEveryPostOnTheWire(payload.size());
 }
 
 namespace {
