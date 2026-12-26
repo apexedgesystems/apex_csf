@@ -80,7 +80,7 @@ iface.pollSockets(10);  // 10ms timeout
 | Raw TCP/UDP socket management                              | No -- use `protocols/network/tcp` or `udp` directly       |
 | Serial/UART communication                                  | No -- use `protocols/serial/uart`                         |
 
-**Design intent:** External communication component for the executive. Single TCP socket with APROTO protocol, configurable framing (SLIP/COBS), lock-free queue routing to registered components. Runtime posts and drains take no lock and allocate no queue or buffer storage; how long they take depends on queue and pool contention, on the components' command handlers and, for the poll, on socket I/O. The RT-Safety Summary gives each operation's label.
+**Design intent:** External communication component for the executive. Single TCP socket with APROTO protocol, configurable framing (SLIP/COBS), lock-free queue routing to registered components. In its own work, a runtime post or drain takes no lock and allocates no queue or buffer storage. A component's command handler is that component's code, and the interface promises nothing about what it locks, allocates or how long it runs. How long a post or drain takes depends on queue and pool contention, on those handlers and, for the poll, on socket I/O. The RT-Safety Summary gives each operation's label.
 
 ---
 
