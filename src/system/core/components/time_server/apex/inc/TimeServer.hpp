@@ -32,12 +32,22 @@
  * ---------
  *  tick() is called from the executive's frame loop. Its own work is O(1)
  *  with no lock and no allocation, and processEdge() is bounded by the
- *  moving-average filter size. A publish broadcasts the time-at-next-tone
- *  through the internal bus the executive wired in, so a tick or command
- *  that publishes also takes the bus's time: with ApexInterface, one buffer
- *  pool acquire and one queue push per recipient, which depend on
- *  contention from other threads. The broadcast delegate is a second,
- *  optional sink for the same message.
+ *  moving-average filter size. The rest of a call is work TimeServer is
+ *  given, run inline on the caller's thread, and the call is as RT-safe as
+ *  that work:
+ *   - The PPS source. In the PPS modes every tick calls its readCapture().
+ *     The microcontroller sources and MockPps read a latched value;
+ *     LinuxPps makes a PPS_FETCH ioctl, a system call, every tick.
+ *   - The steady-clock, wall-clock and CAN-sync delegates, called each tick
+ *     in the modes that use them. The defaults read a clock; a delegate an
+ *     application supplies must not allocate, block or wait.
+ *   - A publish (the first tick, each edge, each state transition, and the
+ *     commands that say so) broadcasts the time-at-next-tone through the
+ *     internal bus the executive wired in: with ApexInterface, one buffer
+ *     pool acquire and one queue push per recipient, which depend on
+ *     contention from other threads. It then calls the broadcast delegate,
+ *     an optional second sink for the same message, which has the same
+ *     obligation as the other delegates.
  */
 
 #include "src/system/core/components/time_server/apex/inc/TimeServerData.hpp"
@@ -134,7 +144,8 @@ public:
   /**
    * @brief Set the PPS source. Must be initialized by the caller.
    * @param pps Non-owning pointer; must outlive TimeServer.
-   * @note RT-safe: stores pointer.
+   * @note RT-safe: stores pointer. tick() calls the source's readCapture() inline in
+   *       the PPS modes, so tick() is as RT-safe as that call.
    */
   void setPpsSource(apex::hal::IPps* pps) noexcept { pps_ = pps; }
 
@@ -147,7 +158,8 @@ public:
 
   /**
    * @brief Set the TNT broadcast delegate.
-   * @note RT-safe: stores function pointer pair.
+   * @note RT-safe: stores function pointer pair. Every publish calls the delegate
+   *       inline, so it must not allocate, block or wait.
    */
   void setBroadcastDelegate(BroadcastTntDelegate delegate) noexcept { broadcastTnt_ = delegate; }
 
@@ -193,9 +205,13 @@ public:
    * @brief Run one frame. Polls the PPS source, advances state, broadcasts
    *        TNT on edges and on state transitions.
    * @param currentCycle Current scheduler cycle (used for MET).
-   * @note RT-DEPENDS: on the bus when it publishes (the first tick, each edge and each
-   *       state transition): one broadcast through postBroadcastCommand(). Its own work
-   *       is O(driftFilterTaps) per edge and O(1) otherwise, with no lock and no allocation.
+   * @note RT-DEPENDS: on the PPS source's readCapture() in the PPS modes (a system call
+   *       with LinuxPps), on the clock and CAN-sync delegates in the modes that call them,
+   *       and, when it publishes (the first tick, each edge and each state transition), on
+   *       the bus and the broadcast delegate: one broadcast through
+   *       postBroadcastCommand(), whose pool acquire and queue pushes depend on contention
+   *       from other threads. Its own work is O(driftFilterTaps) per edge and O(1)
+   *       otherwise, with no lock and no allocation.
    */
   void tick(std::uint32_t currentCycle) noexcept;
 
@@ -211,8 +227,8 @@ public:
   /**
    * @brief Set absolute UTC immediately, without a PPS reference.
    *        Quality drops to COARSE; valid becomes VALID.
-   * @note RT-DEPENDS: on the bus. It publishes: one broadcast through
-   *       postBroadcastCommand(). Its own work is O(1).
+   * @note RT-DEPENDS: on the bus and the broadcast delegate. It publishes: one broadcast
+   *       through postBroadcastCommand(), then the delegate. Its own work is O(1).
    */
   void handleSetTimeManual(const SetTimeManual& cmd) noexcept;
 
@@ -234,8 +250,9 @@ public:
    * Has no effect outside RELAY mode (caller can still dispatch the
    * opcode; TimeServer just ignores it).
    *
-   * @note RT-DEPENDS: on the bus. In RELAY mode it publishes: one broadcast through
-   *       postBroadcastCommand(). Its own work is O(1).
+   * @note RT-DEPENDS: on the bus and the broadcast delegate. In RELAY mode it publishes:
+   *       one broadcast through postBroadcastCommand(), then the delegate. Its own work
+   *       is O(1).
    */
   void handleAcceptRemoteTnt(const TimeAtNextTone& remote) noexcept;
 

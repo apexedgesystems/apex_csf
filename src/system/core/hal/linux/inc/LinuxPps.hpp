@@ -26,6 +26,11 @@
  *  configuration; this class assumes the conventional GPS receiver
  *  arrangement (rising = top of second = assert).
  *
+ * RT-safety:
+ *  readCapture() is NOT RT-safe: each call is one PPS_FETCH ioctl with a zero timeout,
+ *  which does not wait, and on a new edge one clock_gettime. A frame loop that polls it
+ *  pays a system call every frame.
+ *
  * Test seams:
  *  Subclass and override sysOpen / sysClose / sysIoctl / sysClockGettime
  *  to substitute fake implementations for unit tests. The seams are

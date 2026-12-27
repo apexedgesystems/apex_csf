@@ -27,7 +27,7 @@ entry that begins with **Breaking:**.
   request only. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `apex::compat::atom::parkIfEq()` blocks while a 32-bit atomic holds an
   expected value, with `unparkOne()` and `unparkAll()` as its wakes. It can
-  return early, and where there is no futex it spins.
+  return early, and where there is no futex it is `waitEq()`.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `MnaSystemSparse` assembles through declared matrix entries and from held
   stamps and can leave the pivot-growth measurement to the solution that is
@@ -463,10 +463,12 @@ entry that begins with **Breaking:**.
   names. ([#1](https://github.com/apexedgesystems/apex_csf/pull/1))
 - Real-time labels are corrected in headers and READMEs:
   `Semaphore::release()`, `SpinLock::lock()` and `tryLock()`, the interface's
-  component-queue posts, its three drains and `popRxMessage()` are RT-DEPENDS,
-  and `Latch::countDown()`, `Barrier::arriveAndDrop()`,
-  `InterfaceBase::pollSockets()` and `SystemMonitor::telemetry()` are NOT
-  RT-safe. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+  component-queue posts, its three drains, `popRxMessage()` and
+  `TimeServer::tick()` are RT-DEPENDS, and `Latch::countDown()`,
+  `Barrier::arriveAndDrop()`, `InterfaceBase::pollSockets()`,
+  `SystemMonitor::telemetry()`, `LinuxPps::readCapture()` and
+  `TcpSocketServer`'s `read()`, `write()` and `stop()` are NOT RT-safe.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The performance sections of the concurrency, interface and action READMEs
   give figures for a Jetson AGX Thor and a Raspberry Pi 4.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
