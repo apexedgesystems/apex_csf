@@ -181,12 +181,12 @@ How often the client wakes was not measured.
 
 | Operation                                    | Thor    | Thor, lowest and highest run | Thor frames/s | Pi 4    | Pi 4, lowest and highest run |
 | -------------------------------------------- | ------- | ---------------------------- | ------------- | ------- | ---------------------------- |
-| Wire write, one frame a call                 | 3.54 us | 3.46 to 3.66 us              | 283K          | 11.0 us | 10.8 to 11.2 us              |
-| Wire write, 64 frames a call                 | 4.43 us | 4.33 to 4.53 us              | 14M           | 13.7 us | 13.4 to 13.9 us              |
-| Chain drain, 32 frames a tick                | 125 us  | 123 to 128 us                | 256K          | 476 us  | 474 to 477 us                |
-| Burst, 8 ticks of 32 frames before one flush | 982 us  | 973 to 992 us                | n/a           | 3.76 ms | 3.74 to 3.79 ms              |
+| Wire write, one frame a call                 | 3.64 us | 3.57 to 3.67 us              | 275K          | 11.2 us | 11.1 to 11.2 us              |
+| Wire write, 64 frames a call                 | 4.47 us | 4.35 to 4.73 us              | 14M           | 13.8 us | 13.7 to 14.0 us              |
+| Chain drain, 32 frames a tick                | 126 us  | 121 to 130 us                | 255K          | 475 us  | 448 to 484 us                |
+| Burst, 8 ticks of 32 frames before one flush | 993 us  | 969 to 1007 us               | n/a           | 3.75 ms | 3.56 to 3.82 ms              |
 
-These four rows were measured 2026-12-26, eight runs on the Thor and five
+These four rows were measured 2026-12-27, eight runs on the Thor and five
 on the Pi. Before its runs each of the four cases requires the placement
 (a refused affinity call fails the case, and with one CPU allowed the
 case is skipped, since the row would not be this one), and after them it
@@ -197,9 +197,9 @@ that the interface counted no dropped frame; a run that loses a frame
 fails and publishes no figure for delivered work.
 
 A chain tick of 32 frames (post, outbox drain, pipe, flush, SLIP, one
-`send()` for each frame) is 14.9 us per frame on the Pi and 3.9 us on the
+`send()` for each frame) is 14.8 us per frame on the Pi and 3.9 us on the
 Thor. The wire rows are another benchmark body, a bare `send()` loop:
-11.0 us and 3.5 us for one frame a call, and 0.21 us and 0.07 us per
+11.2 us and 3.6 us for one frame a call, and 0.22 us and 0.07 us per
 frame at 64 frames a call. The two bodies differ in more than the system
 call, so the difference between them is not the cost of the rest of the
 chain; what the pair shows is that a bare `send()` per frame is already

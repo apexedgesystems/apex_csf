@@ -201,17 +201,17 @@ of the registered statistics block included) is not synchronized.
 
 ### Index Rebuild Functions
 
-| Function                        | When to Call                        | Cost            |
-| ------------------------------- | ----------------------------------- | --------------- |
-| `rebuildWatchpointIndex(iface)` | After WP activate/deactivate        | 129 ns (32 WPs) |
-| `rebuildEventIndex(iface)`      | After notification/sequence changes | O(tables)       |
+| Function                        | When to Call                        | Cost                                            |
+| ------------------------------- | ----------------------------------- | ----------------------------------------------- |
+| `rebuildWatchpointIndex(iface)` | After WP activate/deactivate        | 72 ns on the Thor, 317 ns on the Pi 4 (128 WPs) |
+| `rebuildEventIndex(iface)`      | After notification/sequence changes | O(tables)                                       |
 
 ---
 
 ## 5. Performance
 
 Figures from the module's benchmark on two aarch64 hosts, measured
-2026-12-26 with the GCC 13 release build and glibc's allocator. Each is
+2026-12-27 with the GCC 13 release build and glibc's allocator. Each is
 the median of the runs, with the lowest and the highest run beside it.
 The figures describe those hosts and that build. No figure here is a
 budget.
@@ -230,12 +230,12 @@ default sizes below: 128 watchpoints, 32 groups, 48 sequence slots.
 
 | Scenario                                             | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
 | ---------------------------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
-| Empty cycle                                          | 140 ns  | 140 to 141 ns                | 7.1M/s    | 562 ns  | 509 to 594 ns                |
-| 128 watchpoints armed, none firing                   | 885 ns  | 885 to 886 ns                | 1.1M/s    | 3.64 us | 3.63 to 3.69 us              |
-| 128 watchpoints, 2 groups, 48 sequences, 4 actions   | 1.05 us | 1.05 to 1.05 us              | 953K/s    | 4.48 us | 4.46 to 4.52 us              |
-| Full tables: 128, 32 groups, 48 sequences, 8 actions | 1.13 us | 1.13 to 1.13 us              | 886K/s    | 4.92 us | 4.88 to 5.02 us              |
-| Cascade, reset and fire: 128 WP to 32 grp to 48 seq  | 2.82 us | 2.82 to 2.85 us              | 354K/s    | 12.2 us | 11.9 to 12.5 us              |
-| Computed cascade: 16 RATE, 8 MAGNITUDE, 8 DELTA      | 1.42 us | 1.41 to 1.43 us              | 703K/s    | 6.05 us | 5.99 to 6.49 us              |
+| Empty cycle                                          | 140 ns  | 140 to 141 ns                | 7.1M/s    | 545 ns  | 524 to 619 ns                |
+| 128 watchpoints armed, none firing                   | 796 ns  | 788 to 804 ns                | 1.3M/s    | 3.29 us | 3.23 to 3.41 us              |
+| 128 watchpoints, 2 groups, 48 sequences, 4 actions   | 954 ns  | 948 to 960 ns                | 1.0M/s    | 4.08 us | 4.00 to 4.23 us              |
+| Full tables: 128, 32 groups, 48 sequences, 8 actions | 1.04 us | 1.03 to 1.04 us              | 966K/s    | 4.53 us | 4.49 to 4.73 us              |
+| Cascade, reset and fire: 128 WP to 32 grp to 48 seq  | 2.66 us | 2.65 to 2.76 us              | 376K/s    | 11.4 us | 11.1 to 11.5 us              |
+| Computed cascade: 16 RATE, 8 MAGNITUDE, 8 DELTA      | 1.42 us | 1.40 to 1.45 us              | 706K/s    | 5.99 us | 5.96 to 6.59 us              |
 
 ### Compute Function Cost
 
@@ -245,17 +245,17 @@ computed its value from the datum and that nothing fired.
 
 | Function            | Thor   | Thor, lowest and highest run | Pi 4   | Pi 4, lowest and highest run |
 | ------------------- | ------ | ---------------------------- | ------ | ---------------------------- |
-| NONE                | 146 ns | 146 to 154 ns                | 571 ns | 553 to 646 ns                |
-| DELTA               | 146 ns | 146 to 154 ns                | 555 ns | 549 to 638 ns                |
-| RATE                | 145 ns | 145 to 146 ns                | 550 ns | 544 to 641 ns                |
-| MEAN                | 147 ns | 147 to 155 ns                | 558 ns | 549 to 642 ns                |
-| STALE               | 151 ns | 151 to 151 ns                | 576 ns | 543 to 654 ns                |
-| MAGNITUDE (1-field) | 147 ns | 147 to 147 ns                | 568 ns | 558 to 643 ns                |
-| MAGNITUDE (3-field) | 150 ns | 150 to 158 ns                | 583 ns | 570 to 661 ns                |
-| CUSTOM (delegate)   | 146 ns | 146 to 155 ns                | 555 ns | 549 to 647 ns                |
+| NONE                | 145 ns | 145 to 145 ns                | 573 ns | 539 to 667 ns                |
+| DELTA               | 145 ns | 145 to 154 ns                | 557 ns | 534 to 665 ns                |
+| RATE                | 145 ns | 145 to 146 ns                | 558 ns | 537 to 655 ns                |
+| MEAN                | 146 ns | 146 to 154 ns                | 556 ns | 540 to 674 ns                |
+| STALE               | 151 ns | 151 to 159 ns                | 572 ns | 556 to 692 ns                |
+| MAGNITUDE (1-field) | 147 ns | 147 to 155 ns                | 569 ns | 545 to 674 ns                |
+| MAGNITUDE (3-field) | 150 ns | 150 to 158 ns                | 595 ns | 563 to 685 ns                |
+| CUSTOM (delegate)   | 146 ns | 146 to 154 ns                | 562 ns | 540 to 667 ns                |
 
 Most of each figure is the cycle itself: 140 ns of it on the Thor and
-562 ns on the Pi with no watchpoint at all. The functions lie within
+545 ns on the Pi with no watchpoint at all. The functions lie within
 6 ns of one another on the Thor; on the Pi their differences are
 smaller than the spread between runs.
 
@@ -263,11 +263,11 @@ smaller than the spread between runs.
 
 | Operation                                  | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
 | ------------------------------------------ | ------- | ---------------------------- | ------- | ---------------------------- |
-| Catalog lookup (200 entries)               | 8.9 ns  | 8.9 to 9.1 ns                | 37.3 ns | 37.3 to 37.8 ns              |
-| RTS trigger path (200 catalog, 48 running) | 491 ns  | 490 to 516 ns                | 2.58 us | 2.56 to 3.58 us              |
-| Abort dispatch (8 pending)                 | 61.6 ns | 61.6 to 65.7 ns              | 212 ns  | 211 to 214 ns                |
-| Activate 32 watchpoints                    | 4.50 us | 4.47 to 4.78 us              | 15.3 us | 14.8 to 16.0 us              |
-| Deactivate + reactivate 1 WP               | 117 ns  | 116 to 117 ns                | 462 ns  | 420 to 479 ns                |
+| Catalog lookup (200 entries)               | 9.2 ns  | 8.9 to 9.6 ns                | 37.8 ns | 37.3 to 37.8 ns              |
+| RTS trigger path (200 catalog, 48 running) | 490 ns  | 490 to 492 ns                | 2.55 us | 2.54 to 3.55 us              |
+| Abort dispatch (8 pending)                 | 61.6 ns | 61.6 to 61.6 ns              | 206 ns  | 203 to 227 ns                |
+| Activate 32 watchpoints                    | 4.64 us | 4.47 to 4.79 us              | 14.9 us | 14.8 to 18.9 us              |
+| Deactivate + reactivate 1 WP               | 117 ns  | 117 to 122 ns                | 433 ns  | 419 to 627 ns                |
 
 ### Memory Footprint
 
