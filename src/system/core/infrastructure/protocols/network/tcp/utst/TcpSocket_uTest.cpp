@@ -59,7 +59,10 @@ thread_local std::size_t allocationsCounted = 0;
 
 #if TCP_TEST_ALLOCATION_COUNT
 
-void* operator new(std::size_t size) {
+// All three out of line: inlined beside the call it pairs with, either body reads to the
+// compiler as std::malloc() or std::free() matched with the other operator
+// (-Wmismatched-new-delete).
+[[gnu::noinline]] void* operator new(std::size_t size) {
   if (countingAllocations) {
     ++allocationsCounted;
   }
@@ -69,8 +72,6 @@ void* operator new(std::size_t size) {
   throw std::bad_alloc();
 }
 
-// Out of line: inlined beside the operator new call it pairs with, the body reads to the
-// compiler as std::free() of a block from operator new (-Wmismatched-new-delete).
 [[gnu::noinline]] void operator delete(void* block) noexcept { std::free(block); }
 [[gnu::noinline]] void operator delete(void* block, std::size_t /*size*/) noexcept {
   std::free(block);
