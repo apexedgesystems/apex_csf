@@ -648,6 +648,178 @@ TEST(ActionInterface, ShortDatumIsNotTheStaleBaselineForAnUnchangedValue) {
   EXPECT_EQ(wp.fireCount, 1U);
 }
 
+/* ----------------------------- Watchpoint Length Changes ----------------------------- */
+
+/// One readable sample of the whole block: its length and its two 32-bit words.
+struct BlockSample {
+  std::size_t bytes;
+  std::uint32_t first;
+  std::uint32_t second;
+};
+
+/// Resolves the block as the sample and evaluates once; returns the number of events collected.
+std::uint8_t evaluateSample(ActionInterface& iface, TestBlock& block, ResolverCtx& rctx,
+                            const BlockSample& sample) {
+  std::memcpy(block.bytes.data(), &sample.first, sizeof(sample.first));
+  std::memcpy(block.bytes.data() + sizeof(sample.first), &sample.second, sizeof(sample.second));
+  rctx.blockSize = sample.bytes;
+  return evaluateOnce(iface);
+}
+
+/// A stale-for-one-tick watchpoint on the whole block, read as 32-bit words.
+system_core::data::DataWatchpoint& armStaleOnTheWholeBlock(ActionInterface& iface) {
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT32, WatchPredicate::GE);
+  wp.function = WatchFunction::STALE;
+  const double THRESHOLD = 1.0;
+  std::memcpy(wp.threshold.data(), &THRESHOLD, sizeof(THRESHOLD));
+  return wp;
+}
+
+/** @test A stale count compares a sample with the last one, not with bytes two samples left
+ * behind: after 8 bytes, then 4, the same 8 bytes again are a sample of another length. */
+TEST(ActionInterface, StaleCountRestartsWhenTheDatumGrowsBackOverItsOldTail) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armStaleOnTheWholeBlock(iface);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 1, 9}), 0U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 2, 9}), 0U);
+  EXPECT_EQ(wp.staleTicks, 0U);
+
+  // The first word matches the 4-byte sample and the second the 8-byte one before it.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 9}), 0U);
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+
+  // The same 8 bytes once more are a tick without a change.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 9}), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+}
+
+/** @test A datum that shrinks to its own first bytes is a sample of another length. */
+TEST(ActionInterface, StaleCountRestartsWhenTheDatumShrinks) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armStaleOnTheWholeBlock(iface);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 1, 9}), 0U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 1, 9}), 0U);
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 1, 9}), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+}
+
+/** @test A datum that grows by zeros is a sample of another length, though the bytes kept
+ * behind a shorter sample are zeros too. */
+TEST(ActionInterface, StaleCountRestartsWhenTheDatumGrowsByZeros) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armStaleOnTheWholeBlock(iface);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 2, 0}), 0U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 0}), 0U);
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(wp.fireCount, 0U);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 0}), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+}
+
+/** @test The first sample is compared with an empty baseline: zeros are a tick without a
+ * change, at any length. */
+TEST(ActionInterface, StaleCountTakesTheFirstSampleAgainstAnEmptyBaseline) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armStaleOnTheWholeBlock(iface);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 0, 0}), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+}
+
+/** @test CHANGED is true for a sample of another length, on the edge rule: once per run of
+ * changes, and again after a sample that did not change. */
+TEST(ActionInterface, ChangedHoldsForASampleOfAnotherLength) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT32, WatchPredicate::CHANGED);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 1, 9}), 1U); // Differs from the empty baseline.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 2, 9}), 0U); // Still changing: no new edge.
+  EXPECT_TRUE(wp.lastResult);
+
+  // Grown back over its old tail: another length, so a change.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 9}), 0U);
+  EXPECT_TRUE(wp.lastResult);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 9}), 0U); // The same sample: no change.
+  EXPECT_FALSE(wp.lastResult);
+
+  // Shrunk to its own first bytes, then grown by zeros: each a change, each a new edge.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 2, 9}), 1U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 2, 0}), 0U);
+  EXPECT_FALSE(wp.lastResult);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 2, 0}), 1U);
+  EXPECT_EQ(wp.fireCount, 3U);
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+}
+
+/** @test A debounced CHANGED counts a sample of another length as one held evaluation. */
+TEST(ActionInterface, ChangedOfAnotherLengthCountsTowardADebounce) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT32, WatchPredicate::CHANGED);
+  wp.minFireCount = 2;
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 0, 0}), 0U); // The empty baseline: no change.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {4, 0, 0}), 0U); // Another length: held once.
+  EXPECT_EQ(wp.heldCount, 1U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 0, 0}), 1U); // And again: held twice.
+  EXPECT_EQ(wp.fireCount, 1U);
+}
+
+/** @test Bytes past the eight a sample keeps do not make it a sample of another length. */
+TEST(ActionInterface, LengthsPastTheKeptBytesAreOneLength) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armStaleOnTheWholeBlock(iface);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 1, 9}), 0U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {12, 1, 9}), 1U);
+  EXPECT_EQ(wp.staleTicks, 1U);
+}
+
+/** @test A datum that is not read leaves the kept sample and its length as they were. */
+TEST(ActionInterface, ShortDatumKeepsTheLengthOfTheStaleBaseline) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armStaleOnTheWholeBlock(iface);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 1, 9}), 0U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {2, 7, 7}), 0U); // Narrower than the type: no value.
+  EXPECT_EQ(wp.staleTicks, 0U);
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 1, 9}), 1U); // The full sample again: stale.
+  EXPECT_EQ(wp.staleTicks, 1U);
+}
+
 /* ----------------------------- Watchpoint Cadence ----------------------------- */
 
 /** @test Watchpoint with cadenceTicks only evaluates on matching ticks. */

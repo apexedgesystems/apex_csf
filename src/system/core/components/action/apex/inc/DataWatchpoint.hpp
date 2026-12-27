@@ -296,6 +296,7 @@ struct DataWatchpoint {
   std::array<std::uint8_t, WATCH_VALUE_SIZE> threshold{}; ///< Comparison value.
   std::array<std::uint8_t, WATCH_VALUE_SIZE>
       lastValue{};                      ///< Last readable datum (for CHANGED and STALE).
+  std::uint8_t lastLen{0};              ///< Bytes of it kept in lastValue (0 = none yet).
   WatchAssessDelegate customAssess{};   ///< Custom predicate (CUSTOM mode).
   WatchComputeDelegate customCompute{}; ///< Custom compute (WatchFunction::CUSTOM).
   bool armed{false};                    ///< Active flag.
@@ -390,6 +391,28 @@ template <typename T>
     return 0;
   }
   return (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
+}
+
+/**
+ * @brief Whether a datum is the sample a watchpoint kept last.
+ * @param wp Watchpoint holding the kept sample and its length.
+ * @param data Pointer to the datum.
+ * @param bytes The read's length, from byteReadLen(); not 0.
+ * @return True if the datum has the kept sample's length and bytes.
+ * @note RT-safe: O(bytes).
+ *
+ * A sample is its bytes and how many there are. A whole-block target reads
+ * a datum at whatever length it resolves to, so two samples can differ in
+ * length; one of another length than the kept one is another sample,
+ * whatever its bytes. Before any sample is kept the comparison is with
+ * zeros of the datum's own length.
+ */
+[[nodiscard]] inline bool isLastValue(const DataWatchpoint& wp, const std::uint8_t* data,
+                                      std::size_t bytes) noexcept {
+  if (wp.lastLen != 0 && wp.lastLen != bytes) {
+    return false;
+  }
+  return std::memcmp(data, wp.lastValue.data(), bytes) == 0;
 }
 
 } // namespace detail
@@ -494,8 +517,8 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
   }
 
   case WatchFunction::STALE: {
-    // Compare current bytes against lastValue
-    if (std::memcmp(data, wp.lastValue.data(), detail::byteReadLen(wp.target, dataLen)) == 0) {
+    // A tick without a change is a datum that is the kept sample, length and bytes.
+    if (detail::isLastValue(wp, data, detail::byteReadLen(wp.target, dataLen))) {
       ++wp.staleTicks;
     } else {
       wp.staleTicks = 0;
@@ -640,9 +663,9 @@ template <typename T>
     return true;
   }
 
-  // CHANGED: value differs from lastValue
+  // CHANGED: the datum is not the kept sample, by its bytes or by its length.
   if (PRED == WatchPredicate::CHANGED) {
-    return std::memcmp(data, wp.lastValue.data(), BYTES) != 0;
+    return !detail::isLastValue(wp, data, BYTES);
   }
 
   // Typed comparison (GT, LT, GE, LE, EQ, NE). It reads the type's width:
@@ -690,7 +713,7 @@ template <typename T>
 /**
  * @brief Evaluate a watchpoint with edge detection and state update.
  * @param wp Watchpoint to evaluate (modified: lastResult, lastValue,
- *        heldCount, latched, fireCount).
+ *        lastLen, heldCount, latched, fireCount).
  * @param data Pointer to the watched bytes (already offset-adjusted).
  * @param dataLen Number of bytes available at data pointer.
  * @return True if the watchpoint should dispatch its eventId.
@@ -711,7 +734,15 @@ template <typename T>
  * for the byte predicates and STALE the target's bytes. Nothing dispatches,
  * a debounced run starts over as it does on any false evaluation, and what
  * the next evaluation compares against (previous value, running sum, stale
- * count, kept last value) stays as the last readable datum left it.
+ * count, kept last value and its length) stays as the last readable datum
+ * left it.
+ *
+ * CHANGED and STALE compare a datum with the last readable one as a whole:
+ * its bytes, up to WATCH_VALUE_SIZE of them, and how many there are. A
+ * readable datum of another length than the last is a change: CHANGED is
+ * true, under the same edge and debounce rules as any other change, and
+ * the stale count starts over. The typed comparisons and the other watch
+ * functions read the data type's width and take no part in this.
  */
 inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
                          std::size_t dataLen) noexcept {
@@ -747,11 +778,15 @@ inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
     ++wp.heldCount;
   }
 
-  // Keep the datum as the last value for the CHANGED predicate and the STALE
-  // function, when it was one they could read.
+  // Keep the datum, bytes and length, as the last value for the CHANGED
+  // predicate and the STALE function, when it was one they could read.
   if (READABLE &&
       (wp.predicate == WatchPredicate::CHANGED || wp.function == WatchFunction::STALE)) {
-    std::memcpy(wp.lastValue.data(), data, detail::byteReadLen(wp.target, dataLen));
+    const std::size_t KEPT = detail::byteReadLen(wp.target, dataLen);
+    if (KEPT != 0) {
+      std::memcpy(wp.lastValue.data(), data, KEPT);
+      wp.lastLen = static_cast<std::uint8_t>(KEPT);
+    }
   }
 
   // Without a debounce the edge is the dispatch; with one, the first

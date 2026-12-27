@@ -1180,8 +1180,14 @@ TEST(DataWatchpoint, BytePredicateRefusesATargetLongerThanTheDatum) {
     EXPECT_FALSE(evaluatePredicate(wp, BYTES.data(), 1));
     EXPECT_FALSE(evaluateEdge(wp, BYTES.data(), 1));
     EXPECT_EQ(wp.lastValue[1], 0U);
+    EXPECT_EQ(wp.lastLen, 0U);
     EXPECT_TRUE(evaluateEdge(wp, BYTES.data(), 8));
     EXPECT_EQ(wp.lastValue[1], 0x01U);
+    EXPECT_EQ(wp.lastLen, 8U);
+
+    // Refused again: the kept sample keeps its length too.
+    EXPECT_FALSE(evaluateEdge(wp, BYTES.data(), 1));
+    EXPECT_EQ(wp.lastLen, 8U);
   }
 
   // BIT_SET and RAW EQ: the mask and the pattern match all eight bytes.

@@ -641,8 +641,11 @@ entry that begins with **Breaking:**.
   reads nothing past it and fires nothing, through a watch function as well as
   directly. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - A datum a watchpoint cannot read is no longer kept as the value its next
-  `STALE` or `CHANGED` evaluation compares against, and a byte predicate or
-  `STALE` on a target longer than its datum reads nothing and is false.
+  `STALE` or `CHANGED` evaluation compares against, a byte predicate or `STALE`
+  on a target longer than its datum reads nothing and is false, and a readable
+  datum of another length than the last one is a change for both.
+  `DataWatchpoint` keeps that length in `lastLen`, a byte that was padding:
+  rebuild code that constructs a watchpoint.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The on-board parameter constraint check refuses a constraint entry whose size
   its kind cannot have, where it read or wrote past the field.

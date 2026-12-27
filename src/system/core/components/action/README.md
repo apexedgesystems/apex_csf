@@ -81,6 +81,14 @@ Pre-process raw telemetry before predicate evaluation:
 | STALE     | Ticks since value last changed     | Stale data detection           |
 | CUSTOM    | User delegate returns double       | Arbitrary computation          |
 
+`STALE` and the `CHANGED` predicate compare a datum with the last one the
+watchpoint could read: its first bytes, up to eight, and how many there
+are. A target with `byteLen` 0 watches a whole block at whatever length it
+resolves to, and a block that resolves to another length than last time
+is a change, whatever its bytes: `CHANGED` is true and the stale count
+starts over. A datum too short for the watchpoint's data type is not a
+sample at all: nothing fires and the kept sample stays.
+
 ```cpp
 // Monitor rate of temperature change > 5 deg/s
 auto& wp = iface.watchpoints[0];
