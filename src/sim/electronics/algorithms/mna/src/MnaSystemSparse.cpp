@@ -110,6 +110,7 @@ MnaSystemSparse::EntryId MnaSystemSparse::declareEntry(NetID row, NetID col) {
 }
 
 MnaSystemSparse::ConductanceEntries MnaSystemSparse::declareConductance(NetID a, NetID b) {
+  assert(a < netCount_ && b < netCount_);
   if (a == b) {
     // A conductance from a net to itself stamps nothing: its four entries
     // are the one that takes stamps and discards them.
