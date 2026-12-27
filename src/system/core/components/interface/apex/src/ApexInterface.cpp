@@ -1039,6 +1039,11 @@ void ApexInterface::logStatsSummary() noexcept {
   } else {
     log->info(label(), "  TX frames dropped at wire boundary: 0");
   }
+  if (txPartialFrameCloses() > 0) {
+    log->warning(
+        label(), static_cast<std::uint8_t>(1),
+        fmt::format("  TCP clients closed for a part-written frame: {}", txPartialFrameCloses()));
+  }
   log->info(label(), fmt::format("  Completion drops: {}",
                                  stats_.completionDrops.load(std::memory_order_relaxed)));
   log->info(label(), "=============================");

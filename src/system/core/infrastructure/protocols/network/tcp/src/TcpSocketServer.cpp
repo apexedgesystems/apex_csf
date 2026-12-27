@@ -215,7 +215,8 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
   return -1;
 }
 
-std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
+std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes,
+                                      IncompleteWrite onIncomplete) {
   // The clients are listed under the mutex and sent to without it. The list
   // is on the stack, so the call allocates nothing; a set too large for it
   // is listed in a vector for that call.
@@ -239,9 +240,15 @@ std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
     const ssize_t TAKEN = write(fds[i], bytes, errOpt); // nonblocking; may request EPOLLOUT
     if (TAKEN < 0 || static_cast<std::size_t>(TAKEN) < bytes.size()) {
       ++incomplete;
+      onIncomplete(fds[i], TAKEN); // May close the client: the list is this call's own copy.
     }
   }
   return incomplete;
+}
+
+bool TcpSocketServer::isClient(int clientfd) const {
+  std::lock_guard<std::mutex> lock(clientsMutex_);
+  return clientsSockfds_.find(clientfd) != clientsSockfds_.end();
 }
 
 void TcpSocketServer::closeConnection(int clientfd) {
@@ -397,13 +404,16 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
       // Edge-triggered: callback should drain; nothing to do here
     }
 
-    if (EV & EPOLLOUT) {
+    // A readable callback may have closed the client; then there is nobody to tell.
+    if ((EV & EPOLLOUT) && isClient(FD)) {
+      // One writable event answers one short write. The interest is dropped before the
+      // callback, not after it: a write the callback makes and the socket takes part of asks
+      // for the next event, and a callback that closes the client leaves no descriptor to
+      // change.
+      (void)apex::helpers::net::epollMod(epfd_.get(), FD, EPOLLIN | EPOLLRDHUP | EPOLLET);
       if (onClientWritable_) {
         onClientWritable_(FD);
       }
-      // After giving writable chance, drop EPOLLOUT to avoid busy loops.
-      // Caller write() will re-enable if still needed.
-      (void)apex::helpers::net::epollMod(epfd_.get(), FD, EPOLLIN | EPOLLRDHUP | EPOLLET);
     }
   }
 }

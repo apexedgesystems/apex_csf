@@ -68,10 +68,6 @@ public:
   /// Maximum size of the shared I/O buffer (bytes). Configurable via tunables.
   static constexpr std::size_t GLOBAL_BUFFER_MAX = 4096;
 
-  /// Per-event TX burst cap: how many messages we attempt to serialize/write in one readable
-  /// callback. Keeps latency low without spinning; tweakable for workloads.
-  static constexpr std::size_t TX_BURST_MAX = 4;
-
   /// Interface log filename.
   static constexpr const char* INTERFACE_LOG_FN = "interface.log";
 
@@ -127,8 +123,11 @@ public:
 
   /**
    * @brief Advance all servers' event loops once.
-   *        This handles accepting new TCP connections, readable/writable I/O, and will invoke the
-   *        derived hooks (processBytesRx/Tx) via registered callbacks.
+   *        Each server accepts new TCP connections and reads what its clients sent
+   *        (processBytesRx), then a TCP server sends every frame waiting in its transmit pipe
+   *        (processBytesTx) to every client. A client whose socket takes none of a frame
+   *        misses that frame, which txDropCount() counts; one whose socket takes part of a
+   *        frame is closed, which txPartialFrameCloses() counts.
    * @param timeoutMs Poll timeout per server tick (ms).
    * @note NOT RT-safe: socket system calls. Each server waits up to timeoutMs for events,
    *       then reads and writes without blocking, and a TCP server takes its client lock to
@@ -177,11 +176,26 @@ public:
   /// client's socket not taking the frame whole), summed across servers.
   /// A frame written to several clients counts once for each client that
   /// did not take it. A nonzero value means telemetry or responses
-  /// vanished after their producer saw success.
+  /// vanished after their producer saw success. It is not the number of
+  /// frames a client is short of: a client closed for a part-written frame
+  /// (txPartialFrameCloses()) receives nothing after it and counts once.
   [[nodiscard]] std::uint64_t txDropCount() const noexcept {
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < numServers_; ++i) {
       total += servers_[i].txPoolExhausted + servers_[i].txPipeFull + servers_[i].txSocketShort;
+    }
+    return total;
+  }
+
+  /// TCP clients closed because their socket took part of a frame, summed
+  /// across servers. The part is in that client's stream, where a frame
+  /// written after it would be read as the rest of the cut one; the close
+  /// ends the stream at the cut. A client whose socket takes none of a
+  /// frame stays connected and misses that frame whole.
+  [[nodiscard]] std::uint32_t txPartialFrameCloses() const noexcept {
+    std::uint32_t total = 0;
+    for (std::size_t i = 0; i < numServers_; ++i) {
+      total += servers_[i].txPartialFrameCloses;
     }
     return total;
   }
@@ -235,7 +249,7 @@ private:
   using ServerHandle = std::variant<std::unique_ptr<apex::protocols::tcp::TcpSocketServer>,
                                     std::unique_ptr<apex::protocols::udp::UdpSocketServer>>;
 
-  /// Context for RT-safe TCP readable callback (used by Delegate).
+  /// Context for the TCP callbacks (used by Delegate).
   struct TcpCallbackCtx {
     InterfaceBase* iface{nullptr};
     apex::protocols::tcp::TcpSocketServer* srv{nullptr};
@@ -244,6 +258,10 @@ private:
 
   /// Static callback for TCP client readable events (Delegate-compatible).
   static void tcpClientReadableCallback(void* ctx, int clientfd) noexcept;
+
+  /// Static callback for a client that did not take a whole frame: closes
+  /// the client when its socket took part of it (Delegate-compatible).
+  static void tcpClientIncompleteFrameCallback(void* ctx, int clientfd, ssize_t taken) noexcept;
 
   /// Flush pending TX messages to all connected TCP clients.
   void flushTxToClients(std::uint8_t serverId, apex::protocols::tcp::TcpSocketServer* srv) noexcept;
@@ -255,16 +273,17 @@ private:
     std::uint8_t serverId{0};
     SocketTransport transport{SocketTransport::TCP};
     ServerHandle handle{};     ///< Active server.
-    TcpCallbackCtx tcpCbCtx{}; ///< Context for TCP readable callback.
+    TcpCallbackCtx tcpCbCtx{}; ///< Context for the TCP callbacks.
     std::unique_ptr<apex::concurrency::SPSCQueue<std::vector<std::uint8_t>>>
         rxPipe; ///< Lock-free RX.
     std::unique_ptr<apex::concurrency::SPSCQueue<MessageBuffer*>>
         txPipe; ///< Lock-free TX (pointer push, zero-alloc hot path).
     std::uint32_t rxErrorCount{0};
     std::uint32_t txErrorCount{0};
-    std::uint32_t txPoolExhausted{0}; ///< Frames dropped: TX buffer pool empty.
-    std::uint32_t txPipeFull{0};      ///< Frames dropped: TX pipe at capacity.
-    std::uint64_t txSocketShort{0};   ///< Frames a client's socket took none or part of.
+    std::uint32_t txPoolExhausted{0};      ///< Frames dropped: TX buffer pool empty.
+    std::uint32_t txPipeFull{0};           ///< Frames dropped: TX pipe at capacity.
+    std::uint64_t txSocketShort{0};        ///< Frames a client's socket took none or part of.
+    std::uint32_t txPartialFrameCloses{0}; ///< Clients closed for a part-written frame.
   };
 
   Status status_{Status::SUCCESS};

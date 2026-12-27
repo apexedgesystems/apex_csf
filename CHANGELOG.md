@@ -323,6 +323,12 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** `TcpSocketServer::writeAll()` returns `std::size_t`, the number
+  of clients that did not take the whole buffer, where it returned nothing, and
+  takes an optional callback that is told each of them. Code that names the
+  function's type, such as a `void (TcpSocketServer::*)(bytes_span)` member
+  pointer, takes the new type or deduces it; rebuild dependents.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
   out has one consumer, the interface's own drain. Post through the pointer and
   read its state; do not pop from it.
@@ -569,6 +575,9 @@ entry that begins with **Breaking:**.
 
 ### Removed
 
+- **Breaking:** `InterfaceBase::TX_BURST_MAX`, with the send it bounded (see
+  Fixed). Delete uses of the constant.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** `PoolStatus::EXCEPTION_STD`, `EXCEPTION_UNKNOWN` and
   `TASK_FAILED`, `TaskError::status` and `applyPoolConfig()`; `PoolConfig` is an
   alias of `ThreadConfig`. Pool tasks are `noexcept` delegates that report
@@ -629,10 +638,22 @@ entry that begins with **Breaking:**.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `TcpSocketServer::writeAll()` allocates only above 64 clients.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- The interface closes a TCP client whose socket took part of a frame, where
+  it wrote the next frame after the part and the client read the two as one;
+  `InterfaceBase::txPartialFrameCloses()` counts them. Such a client sees its
+  connection end and connects again.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A frame waiting when one TCP client sends something goes to every client,
+  where up to four went to that client alone, and `InterfaceBase::pollSocket()`
+  sends what waits as `pollSockets()` does.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A write that `TcpSocketServer`'s writable callback makes and the socket takes
+  in part is answered with the next call of the callback; the request was
+  dropped and the callback did not run again.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - A frame that a TCP client's socket has no room for is counted in
   `InterfaceBase::txDropCount()` and in the interface's statistics summary; it
-  was lost without a count. `TcpSocketServer::writeAll()` returns how many
-  clients did not take the whole buffer.
+  was lost without a count.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `InertiaTensor::solve()` returns NaN in every component for a tensor its
   inverse refuses as singular, where it returned uninitialized values.

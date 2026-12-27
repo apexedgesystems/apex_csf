@@ -202,9 +202,13 @@ filled the socket and lost frames.
 
 Wire throughput scales as external-I/O poll cadence x TX pipe depth (1 ms
 x 256 messages by default). A frame is dropped when no buffer is free,
-when the TX pipe is full, or when a client's socket takes none or part
-of it; each is counted per server, summed by `txDropCount()` and
-reported in the statistics summary.
+when the TX pipe is full, or when a client's socket takes none of it;
+each is counted per server, summed by `txDropCount()` and reported in
+the statistics summary. A client whose socket takes part of a frame is
+closed at that frame and counted by `txPartialFrameCloses()`: the part
+is in its stream, and a frame written after it would be read as its
+rest. The client sees its connection end and connects again; nothing is
+kept to send it later.
 
 A live run recorded on 2026-09-11 (Raspberry Pi 4, aarch64, SCHED_FIFO)
 sustained 32,000 telemetry frames/s at 0.999 delivery (32 channels x
@@ -373,7 +377,9 @@ and each message ends in a `BufferPool::release()`, whose bound is the
 target's bound on one atomic update (`BufferPool.hpp`, Atomic updates). The
 command drain also runs each component's `handleCommand()`, which may grow
 its response on the heap. `pollSockets()` waits for socket events up to its
-timeout, then reads and writes without blocking.
+timeout, reads what clients sent, then sends every frame waiting in the
+transmit pipe to every TCP client, without blocking; `pollSocket()` does
+the same for one server.
 
 ### Dedicated Component Log
 

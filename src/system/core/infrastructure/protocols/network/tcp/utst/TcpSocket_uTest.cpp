@@ -18,10 +18,12 @@
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using apex::protocols::tcp::TCP_CLIENT_SUCCESS;
@@ -484,6 +486,241 @@ TEST(TcpSocketServerTest, WriteAllCountsTheClientsThatDidNotTakeTheBuffer) {
 
   // Full sockets stay full while nobody reads: every further call falls short for both.
   EXPECT_EQ(net.server.writeAll(BYTES), 2U);
+}
+
+/// More than a loopback connection holds unread, so one write of it is taken in part.
+constexpr std::size_t MORE_THAN_A_SOCKET_HOLDS = std::size_t{1} << 25;
+
+/// What writeAll() told its caller, and whether the caller closes a client that took a part.
+struct IncompleteClients {
+  static void note(void* ctx, int clientfd, ssize_t taken) noexcept {
+    auto* self = static_cast<IncompleteClients*>(ctx);
+    if (self->count < self->clients.size()) {
+      self->clients[self->count] = clientfd;
+      self->taken[self->count] = taken;
+    }
+    ++self->count;
+    if (self->closePartial && taken > 0) {
+      self->server->closeConnection(clientfd);
+    }
+  }
+
+  TcpSocketServer* server{nullptr};
+  bool closePartial{false};
+  std::size_t count{0};
+  std::array<int, 4> clients{};
+  std::array<ssize_t, 4> taken{};
+};
+
+/**
+ * @test TcpSocketServerTest.WriteAllTellsOfEachClientThatDidNotTakeTheBuffer
+ * @brief Verifies writeAll's callback is told nobody for a buffer every client takes, and each
+ *        client and its part for a buffer larger than the sockets hold.
+ */
+TEST(TcpSocketServerTest, WriteAllTellsOfEachClientThatDidNotTakeTheBuffer) {
+  Broadcast net("9106", 2);
+  ASSERT_TRUE(net.ready) << net.server.connectionCount() << " of 2 clients connected";
+  IncompleteClients told{&net.server};
+
+  const std::array<uint8_t, 3> SMALL{0xAA, 0xBB, 0xCC};
+  EXPECT_EQ(net.server.writeAll(apex::compat::bytes_span(SMALL.data(), SMALL.size()),
+                                {IncompleteClients::note, &told}),
+            0U);
+  EXPECT_EQ(told.count, 0U);
+
+  const std::vector<uint8_t> BLOCK(MORE_THAN_A_SOCKET_HOLDS, 0x5A);
+  EXPECT_EQ(net.server.writeAll(apex::compat::bytes_span(BLOCK.data(), BLOCK.size()),
+                                {IncompleteClients::note, &told}),
+            2U);
+  ASSERT_EQ(told.count, 2U);
+  EXPECT_NE(told.clients[0], told.clients[1]);
+  std::lock_guard<std::mutex> lock(net.server.getMutex());
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(net.server.getClientFds().count(told.clients[i]), 1U);
+    EXPECT_GT(told.taken[i], 0);
+    EXPECT_LT(told.taken[i], static_cast<ssize_t>(BLOCK.size()));
+  }
+}
+
+/// A server whose events the test processes itself, with clients connected: between two
+/// steps of a test nothing runs but what the test calls.
+struct Stepped {
+  explicit Stepped(std::string portNumber)
+      : port(std::move(portNumber)), server("127.0.0.1", port) {}
+
+  /// Called after the test has set the server's callbacks.
+  [[nodiscard]] bool connect(std::size_t count = 1) {
+    std::string err;
+    if (server.init(err) != TCP_SERVER_SUCCESS) {
+      return false;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      clients.push_back(std::make_unique<TcpSocketClient>("127.0.0.1", port));
+      if (clients.back()->init(1000, err) != TCP_CLIENT_SUCCESS) {
+        return false;
+      }
+    }
+    for (int i = 0; i < 100 && server.connectionCount() != count; ++i) {
+      server.processEvents(10);
+    }
+    std::lock_guard<std::mutex> lock(server.getMutex());
+    if (server.getClientFds().size() != count) {
+      return false;
+    }
+    fd = *server.getClientFds().begin();
+    return true;
+  }
+
+  /// The client reads all that is on its way to it.
+  void drainClient() {
+    std::vector<uint8_t> sink(std::size_t{1} << 20);
+    while (clients[0]->read(apex::compat::mutable_bytes_span{sink.data(), sink.size()}, 20) > 0) {
+    }
+  }
+
+  /// The client drains and the server processes events until `done` or five seconds.
+  template <typename Done> void runUntil(Done done) {
+    const auto DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done() && std::chrono::steady_clock::now() < DEADLINE) {
+      drainClient();
+      server.processEvents(20);
+    }
+  }
+
+  const std::string port;
+  TcpSocketServer server;
+  std::vector<std::unique_ptr<TcpSocketClient>> clients;
+  int fd{-1}; ///< One of the clients, as the server names it.
+};
+
+/**
+ * @test TcpSocketServerTest.WriteAllsCallerMayCloseAClientThatTookAPart
+ * @brief Verifies the callback may close the client it is told of: both clients are gone
+ *        after the call, a later call has nobody to send to, and a client reads to the end
+ *        of its stream.
+ */
+TEST(TcpSocketServerTest, WriteAllsCallerMayCloseAClientThatTookAPart) {
+  Stepped net("9107");
+  ASSERT_TRUE(net.connect(2));
+  IncompleteClients told{&net.server, true};
+
+  const std::vector<uint8_t> BLOCK(MORE_THAN_A_SOCKET_HOLDS, 0x5A);
+  const apex::compat::bytes_span BYTES(BLOCK.data(), BLOCK.size());
+  EXPECT_EQ(net.server.writeAll(BYTES, {IncompleteClients::note, &told}), 2U);
+  EXPECT_EQ(told.count, 2U);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+  EXPECT_EQ(net.server.writeAll(BYTES, {IncompleteClients::note, &told}), 0U);
+  EXPECT_EQ(told.count, 2U);
+
+  // The part the socket took arrives, then the end of the stream: a read of nothing that is
+  // no timeout.
+  std::vector<uint8_t> sink(std::size_t{1} << 16);
+  std::size_t received = 0;
+  bool ended = false;
+  const auto DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!ended && std::chrono::steady_clock::now() < DEADLINE) {
+    std::string err;
+    const ssize_t READ =
+        net.clients[0]->read(apex::compat::mutable_bytes_span{sink.data(), sink.size()}, 200, err);
+    ASSERT_GE(READ, 0) << err;
+    received += static_cast<std::size_t>(READ);
+    ended = READ == 0 && err.empty();
+  }
+  EXPECT_TRUE(ended);
+  EXPECT_GT(received, 0U);
+  EXPECT_LT(received, BLOCK.size());
+}
+
+/// The callbacks of a server under Stepped, counted, with what each is to do.
+struct SteppedCalls {
+  static void writable(void* ctx, int clientfd) noexcept {
+    auto* self = static_cast<SteppedCalls*>(ctx);
+    ++self->writableCalls;
+    if (self->writableCalls >= self->closeAtWritableCall) {
+      self->server->closeConnection(clientfd);
+    } else {
+      self->lastTaken = self->server->write(
+          clientfd, apex::compat::bytes_span(self->block->data(), self->block->size()));
+    }
+  }
+  static void readable(void* ctx, int clientfd) noexcept {
+    auto* self = static_cast<SteppedCalls*>(ctx);
+    ++self->readableCalls;
+    self->server->closeConnection(clientfd);
+  }
+
+  TcpSocketServer* server{nullptr};
+  const std::vector<uint8_t>* block{nullptr};
+  int closeAtWritableCall{3};
+  int writableCalls{0};
+  int readableCalls{0};
+  ssize_t lastTaken{-1};
+};
+
+/**
+ * @test TcpSocketServerTest.AShortWriteInTheWritableCallbackAsksForTheNextCall
+ * @brief Verifies a write made inside the writable callback that the socket again takes in
+ *        part is answered with another call once the client has read, and that the callback
+ *        may close its client.
+ */
+TEST(TcpSocketServerTest, AShortWriteInTheWritableCallbackAsksForTheNextCall) {
+  const std::vector<uint8_t> BLOCK(MORE_THAN_A_SOCKET_HOLDS, 0x5A);
+  Stepped net("9108");
+  SteppedCalls calls{&net.server, &BLOCK};
+  net.server.setOnClientWritable({SteppedCalls::writable, &calls});
+  ASSERT_TRUE(net.connect());
+
+  const ssize_t FIRST =
+      net.server.write(net.fd, apex::compat::bytes_span(BLOCK.data(), BLOCK.size()));
+  ASSERT_GT(FIRST, 0);
+  ASSERT_LT(FIRST, static_cast<ssize_t>(BLOCK.size()));
+
+  // The first call writes again and is taken in part again; that write is what asks for the
+  // second call.
+  net.runUntil([&calls] { return calls.writableCalls >= 1; });
+  ASSERT_EQ(calls.writableCalls, 1);
+  ASSERT_GT(calls.lastTaken, 0);
+  ASSERT_LT(calls.lastTaken, static_cast<ssize_t>(BLOCK.size()));
+
+  net.runUntil([&calls] { return calls.writableCalls >= 2; });
+  EXPECT_EQ(calls.writableCalls, 2);
+
+  // The third call closes the client; the server goes on without it.
+  net.runUntil([&calls] { return calls.writableCalls >= 3; });
+  EXPECT_EQ(calls.writableCalls, 3);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+  net.server.processEvents(20);
+  EXPECT_EQ(calls.writableCalls, 3);
+}
+
+/**
+ * @test TcpSocketServerTest.AClientClosedByTheReadableCallbackGetsNoWritableCall
+ * @brief Verifies a client that is readable and writable in one pass, and that the readable
+ *        callback closes, is not handed to the writable callback afterwards.
+ */
+TEST(TcpSocketServerTest, AClientClosedByTheReadableCallbackGetsNoWritableCall) {
+  const std::vector<uint8_t> BLOCK(MORE_THAN_A_SOCKET_HOLDS, 0x5A);
+  Stepped net("9109");
+  SteppedCalls calls{&net.server, &BLOCK};
+  net.server.setOnClientReadable({SteppedCalls::readable, &calls});
+  net.server.setOnClientWritable({SteppedCalls::writable, &calls});
+  ASSERT_TRUE(net.connect());
+
+  // A write taken in part asks for a writable event; the client then reads it all and sends
+  // a byte of its own, so the next pass finds the client both writable and readable.
+  const ssize_t FIRST =
+      net.server.write(net.fd, apex::compat::bytes_span(BLOCK.data(), BLOCK.size()));
+  ASSERT_GT(FIRST, 0);
+  ASSERT_LT(FIRST, static_cast<ssize_t>(BLOCK.size()));
+  net.drainClient();
+  const std::array<uint8_t, 1> BYTE{0x01};
+  ASSERT_EQ(net.clients[0]->write(apex::compat::bytes_span(BYTE.data(), BYTE.size()), 100), 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  net.server.processEvents(50);
+  EXPECT_EQ(calls.readableCalls, 1);
+  EXPECT_EQ(calls.writableCalls, 0);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
 }
 
 /**

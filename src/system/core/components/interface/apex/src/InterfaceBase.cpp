@@ -63,17 +63,18 @@ void InterfaceBase::tcpClientReadableCallback(void* ctx, int clientfd) noexcept 
     }
   }
 
-  // TX: burst a few messages per readable event
-  std::array<std::uint8_t, GLOBAL_BUFFER_MAX> tbuf{};
-  const std::size_t OUT_CAP = std::min(iface->maxBufferSize_, tbuf.size());
-  for (std::size_t iter = 0; iter < TX_BURST_MAX; ++iter) {
-    const std::size_t PRODUCED =
-        iface->processBytesTx(SID, apex::compat::mutable_bytes_span{tbuf.data(), OUT_CAP});
-    if (PRODUCED == 0U) {
-      break;
-    }
-    std::string werr;
-    (void)srv->write(clientfd, apex::compat::bytes_span{tbuf.data(), PRODUCED}, werr);
+  // Nothing is sent from here. What waits in the transmit pipe is for every client, and
+  // pollSockets() flushes it to all of them right after the events of this pass.
+}
+
+void InterfaceBase::tcpClientIncompleteFrameCallback(void* ctx, int clientfd,
+                                                     ssize_t taken) noexcept {
+  // Part of a frame is in the client's stream, and the next frame written after it would be
+  // read as its rest. Nothing is kept to finish the frame with, so the stream ends here.
+  if (taken > 0) {
+    auto* cbCtx = static_cast<TcpCallbackCtx*>(ctx);
+    cbCtx->srv->closeConnection(clientfd);
+    ++cbCtx->iface->servers_[cbCtx->serverId].txPartialFrameCloses;
   }
 }
 
@@ -277,8 +278,10 @@ void InterfaceBase::flushTxToClients(std::uint8_t serverId,
     }
     // Write to ALL connected clients (broadcast pattern for now). The write does not wait
     // and nothing is kept to send again, so a frame a client's socket has no room for is
-    // lost to that client; it is counted with the other TX drops.
-    s.txSocketShort += srv->writeAll(apex::compat::bytes_span{tbuf.data(), PRODUCED});
+    // lost to that client; it is counted with the other TX drops. A client whose socket
+    // took part of the frame is closed before the next frame is written.
+    s.txSocketShort += srv->writeAll(apex::compat::bytes_span{tbuf.data(), PRODUCED},
+                                     {tcpClientIncompleteFrameCallback, &s.tcpCbCtx});
   }
 }
 
@@ -286,26 +289,9 @@ void InterfaceBase::flushTxToClients(std::uint8_t serverId,
 
 COMPAT_HOT
 void InterfaceBase::pollSockets(int timeoutMs) noexcept {
-  if (COMPAT_UNLIKELY(!isInitialized_)) {
-    return;
-  }
   const std::size_t N = numServers_;
   for (std::size_t i = 0; i < N; ++i) {
-    auto& s = servers_[i];
-    if (s.transport == SocketTransport::TCP) {
-      auto* p = std::get_if<std::unique_ptr<apex::protocols::tcp::TcpSocketServer>>(&s.handle);
-      if (p != nullptr && p->get() != nullptr) {
-        (*p)->processEvents(timeoutMs);
-        // Flush pending TX to all connected clients after processing events.
-        // This ensures responses are sent even without new RX data.
-        flushTxToClients(static_cast<std::uint8_t>(i), p->get());
-      }
-    } else {
-      auto* p = std::get_if<std::unique_ptr<apex::protocols::udp::UdpSocketServer>>(&s.handle);
-      if (p != nullptr && p->get() != nullptr) {
-        (*p)->processEvents(timeoutMs);
-      }
-    }
+    pollSocket(static_cast<std::uint8_t>(i), timeoutMs);
   }
 }
 
@@ -319,6 +305,9 @@ void InterfaceBase::pollSocket(std::uint8_t serverId, int timeoutMs) noexcept {
     auto* p = std::get_if<std::unique_ptr<apex::protocols::tcp::TcpSocketServer>>(&s.handle);
     if (p != nullptr && p->get() != nullptr) {
       (*p)->processEvents(timeoutMs);
+      // Everything waiting in the transmit pipe goes to every connected client, whether or
+      // not this pass had anything to read.
+      flushTxToClients(serverId, p->get());
     }
   } else {
     auto* p = std::get_if<std::unique_ptr<apex::protocols::udp::UdpSocketServer>>(&s.handle);

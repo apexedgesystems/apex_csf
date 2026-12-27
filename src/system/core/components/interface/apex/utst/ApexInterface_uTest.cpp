@@ -23,11 +23,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cerrno>
 
 using namespace std::chrono_literals;
 using system_core::interface::ApexInterface;
@@ -712,75 +719,312 @@ TEST(ApexInterfaceTest, TxBoundaryDropsAreCounted) {
   EXPECT_EQ(iface.shutdown(), Status::SUCCESS);
 }
 
-/** @test A frame a client's socket has no room for is counted, never silent. With a client that
- * does not read, the flush's sends are refused once the socket buffers are full: every frame the
- * client then turns out to be short of is in txDropCount(), and no frame it received is. */
-TEST(ApexInterfaceTest, FrameAClientsSocketDoesNotTakeIsCounted) {
-  ApexInterface iface;
+/* ----------------------------- What A Client Receives ----------------------------- */
 
-  ApexInterfaceTunables tun{};
-  std::snprintf(tun.host.data(), tun.host.size(), "127.0.0.1");
-  tun.port = 6206;
-  tun.framing = FramingType::SLIP;
-  ASSERT_EQ(iface.configure(tun), Status::SUCCESS);
+namespace {
 
-  constexpr std::uint32_t SRC_UID = 0x00CB00;
-  ASSERT_NE(iface.allocateQueues(SRC_UID), nullptr);
-  iface.freezeQueues();
+/// What chosen calls of send() in this process do, for the cases that need a client's socket
+/// to fall short at a chosen frame. The kernel decides that by its own buffers; this decides
+/// it by the call's number, counted from 1 at arm().
+struct SendFault {
+  enum class Kind : std::uint8_t {
+    NONE,   ///< Every send goes to the kernel as it is.
+    REFUSE, ///< The socket takes nothing: the call would block.
+    PART,   ///< The socket takes the first half.
+    FAIL    ///< The send fails.
+  };
 
-  TcpSocketClient cli("127.0.0.1", std::to_string(tun.port));
-  std::string err;
-  ASSERT_EQ(cli.init(1000, err), TCP_CLIENT_SUCCESS) << err;
-  for (int i = 0; i < 20; ++i) {
-    iface.pollSockets(5); // Let the server accept.
+  static void arm(Kind what, long firstCall, long lastCall) noexcept {
+    kind = what;
+    first = firstCall;
+    last = lastCall;
+    calls = 0;
   }
 
-  // One telemetry tick as the executive runs it: post, drain the outboxes, flush to the socket.
-  // SLIP escapes its delimiter inside a packet, so each frame on the wire carries exactly two.
-  constexpr std::size_t TICK_FRAMES = 32;
-  constexpr std::uint64_t MOST_FRAMES = 400'000; // 200 MB: far past what loopback buffers hold.
-  std::array<std::uint8_t, 512> payload{};
-  payload.fill(0x55);
-  std::uint64_t offered = 0;
-  const auto TICK = [&]() {
-    for (std::size_t i = 0; i < TICK_FRAMES; ++i) {
+  static inline std::atomic<Kind> kind{Kind::NONE};
+  static inline std::atomic<long> first{0};
+  static inline std::atomic<long> last{0};
+  static inline std::atomic<long> calls{0};
+};
+
+/// An interface with one SLIP server on loopback and a source that posts telemetry: the
+/// transmit path as the executive runs it, for the cases that watch what a client receives.
+struct TelemetryToClients {
+  static constexpr std::uint32_t SRC_UID = 0x00CB00;
+  static constexpr std::size_t TICK_FRAMES = 32;
+
+  explicit TelemetryToClients(std::uint16_t port) {
+    payload.fill(0x55);
+    std::snprintf(tun.host.data(), tun.host.size(), "127.0.0.1");
+    tun.port = port;
+    tun.framing = FramingType::SLIP;
+  }
+
+  /// Configures the interface and connects `count` clients to it.
+  [[nodiscard]] bool start(std::size_t count) {
+    if (iface.configure(tun) != Status::SUCCESS || iface.allocateQueues(SRC_UID) == nullptr) {
+      return false;
+    }
+    iface.freezeQueues();
+    for (std::size_t i = 0; i < count; ++i) {
+      clients.push_back(std::make_unique<TcpSocketClient>("127.0.0.1", std::to_string(tun.port)));
+      std::string err;
+      if (clients.back()->init(1000, err) != TCP_CLIENT_SUCCESS) {
+        return false;
+      }
+    }
+    for (int i = 0; i < 20; ++i) {
+      iface.pollSockets(5); // Let the server accept.
+    }
+    return true;
+  }
+
+  /// Posts `frames` and moves them from the outboxes to the transmit pipe, without a flush.
+  void post(std::size_t frames) {
+    for (std::size_t i = 0; i < frames; ++i) {
       if (iface.postInternalTelemetry(SRC_UID, static_cast<std::uint16_t>(0x0350),
                                       {payload.data(), payload.size()})) {
         ++offered;
       }
     }
     iface.drainTelemetryOutboxes();
-    iface.pollSockets(0);
-  };
-
-  TICK();
-  ASSERT_EQ(offered, TICK_FRAMES);
-  EXPECT_EQ(iface.txDropCount(), 0U) << "an empty socket takes the first frames";
-
-  while (iface.txDropCount() == 0U && offered < MOST_FRAMES) {
-    TICK();
   }
-  const std::uint64_t DROPPED = iface.txDropCount();
-  ASSERT_GT(DROPPED, 0U) << "no frame was counted as dropped in " << offered << " frames";
-  EXPECT_EQ(iface.stats().tlmQueueOverflows.load(), 0U);
 
-  // The client now takes all the sockets hold. Nothing more is posted, so what it receives
-  // is what the kernel accepted. A refused frame is short two delimiters and a frame taken in
-  // part at least one; each is one drop.
-  std::uint64_t delimiters = 0;
-  std::vector<std::uint8_t> sink(std::size_t{1} << 16);
-  for (;;) {
-    const ssize_t READ = cli.read(apex::compat::mutable_bytes_span{sink.data(), sink.size()}, 200);
-    if (READ <= 0) {
+  /// One telemetry tick: post, drain the outboxes, flush to the sockets.
+  void tick() {
+    post(TICK_FRAMES);
+    iface.pollSockets(0);
+  }
+
+  /// Appends to `stream` all a client receives until nothing arrives for 200 ms.
+  /// @return True if the client read to the end of its stream: the server closed it.
+  bool receive(std::size_t client, std::vector<std::uint8_t>& stream, std::size_t mostBytes) {
+    std::vector<std::uint8_t> sink(std::size_t{1} << 16);
+    const std::size_t START = stream.size();
+    while (stream.size() - START < mostBytes) {
+      std::string err;
+      const ssize_t READ = clients[client]->read(
+          apex::compat::mutable_bytes_span{sink.data(), sink.size()}, 200, err);
+      if (READ <= 0) {
+        return READ == 0 && err.empty(); // Nothing and no timeout: the end of the stream.
+      }
+      stream.insert(stream.end(), sink.begin(), sink.begin() + READ);
+    }
+    return false;
+  }
+
+  ApexInterface iface;
+  ApexInterfaceTunables tun{};
+  std::array<std::uint8_t, 512> payload{};
+  std::vector<std::unique_ptr<TcpSocketClient>> clients;
+  std::uint64_t offered{0};
+};
+
+/// What a client received, walked delimiter to delimiter. A whole frame is the bytes between
+/// two delimiters; every frame of these cases carries the same payload, so the same count of
+/// bytes once the escapes are undone. Fewer between two delimiters is a part of a frame with
+/// more of the stream behind it, which a receiver reads as one frame.
+struct ReceivedStream {
+  explicit ReceivedStream(const std::vector<std::uint8_t>& stream) {
+    std::size_t wholeBytes = 0;
+    for (const std::uint8_t BYTE : stream) {
+      if (BYTE != apex::protocols::slip::END) {
+        unfinishedBytes += (BYTE == apex::protocols::slip::ESC) ? 0U : 1U;
+        continue;
+      }
+      if (unfinishedBytes != 0U) {
+        wholeBytes = (wholeBytes == 0U) ? unfinishedBytes : wholeBytes; // The first is whole.
+        (unfinishedBytes == wholeBytes) ? ++wholeFrames : ++partsFollowed;
+      }
+      unfinishedBytes = 0;
+    }
+  }
+
+  std::size_t wholeFrames{0};     ///< Frames that arrived whole.
+  std::size_t partsFollowed{0};   ///< Parts of a frame with a delimiter behind them.
+  std::size_t unfinishedBytes{0}; ///< Bytes after the last delimiter: a part the stream ends in.
+};
+
+} // namespace
+
+/// Every send() of this process, the servers' among them: the kernel's, unless SendFault has
+/// armed this call.
+extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
+  const long CALL = SendFault::calls.fetch_add(1) + 1;
+  if (CALL >= SendFault::first.load() && CALL <= SendFault::last.load()) {
+    switch (SendFault::kind.load()) {
+    case SendFault::Kind::REFUSE:
+      errno = EAGAIN;
+      return -1;
+    case SendFault::Kind::FAIL:
+      errno = EPIPE;
+      return -1;
+    case SendFault::Kind::PART:
+      len /= 2;
+      break;
+    case SendFault::Kind::NONE:
       break;
     }
-    delimiters += static_cast<std::uint64_t>(
-        std::count(sink.begin(), sink.begin() + READ, apex::protocols::slip::END));
   }
-  EXPECT_GE(delimiters, 2U * (offered - DROPPED)) << "a frame the client is short of is uncounted";
-  EXPECT_LE(delimiters, 2U * offered - DROPPED) << "a frame the client received is counted";
+  return static_cast<ssize_t>(::syscall(SYS_sendto, fd, buf, len, flags, nullptr, 0));
+}
 
-  EXPECT_EQ(iface.shutdown(), Status::SUCCESS);
+/** @test A frame a client's socket takes none of is counted and lost to that client whole: the
+ * client stays, and what it receives before and after is whole frames. */
+TEST(ApexInterfaceTest, FrameAClientsSocketRefusesIsCountedAndTheClientStays) {
+  TelemetryToClients net(6206);
+  ASSERT_TRUE(net.start(1));
+
+  // One client, so one send for each frame: the tick's frames 5, 6 and 7 are refused.
+  SendFault::arm(SendFault::Kind::REFUSE, 5, 7);
+  net.tick();
+  SendFault::arm(SendFault::Kind::NONE, 0, 0);
+  net.tick();
+  ASSERT_EQ(net.offered, 2 * TelemetryToClients::TICK_FRAMES);
+  EXPECT_EQ(net.iface.txDropCount(), 3U);
+  EXPECT_EQ(net.iface.txPartialFrameCloses(), 0U);
+
+  std::vector<std::uint8_t> stream;
+  EXPECT_FALSE(net.receive(0, stream, SIZE_MAX)) << "the client was closed";
+  const ReceivedStream GOT(stream);
+  EXPECT_EQ(GOT.wholeFrames, net.offered - 3U);
+  EXPECT_EQ(GOT.partsFollowed, 0U);
+  EXPECT_EQ(GOT.unfinishedBytes, 0U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test A client whose socket takes part of a frame is closed there: its stream ends in that
+ * part with no frame behind it, it counts as one drop, and the other client receives every
+ * frame. */
+TEST(ApexInterfaceTest, ClientWhoseSocketTookPartOfAFrameIsClosedAtThatFrame) {
+  TelemetryToClients net(6207);
+  ASSERT_TRUE(net.start(2));
+
+  // Two clients, so two sends for each frame: the ninth is the tick's frame 5 to one of them.
+  SendFault::arm(SendFault::Kind::PART, 9, 9);
+  net.tick();
+  SendFault::arm(SendFault::Kind::NONE, 0, 0);
+  net.tick();
+  ASSERT_EQ(net.offered, 2 * TelemetryToClients::TICK_FRAMES);
+  EXPECT_EQ(net.iface.txDropCount(), 1U);
+  EXPECT_EQ(net.iface.txPartialFrameCloses(), 1U);
+
+  std::size_t closedClients = 0;
+  for (std::size_t client = 0; client < 2; ++client) {
+    std::vector<std::uint8_t> stream;
+    const bool ENDED = net.receive(client, stream, SIZE_MAX);
+    const ReceivedStream GOT(stream);
+    EXPECT_EQ(GOT.partsFollowed, 0U) << "client " << client;
+    if (ENDED) {
+      ++closedClients;
+      EXPECT_EQ(GOT.wholeFrames, 4U);
+      EXPECT_GT(GOT.unfinishedBytes, 0U);
+    } else {
+      EXPECT_EQ(GOT.wholeFrames, net.offered);
+      EXPECT_EQ(GOT.unfinishedBytes, 0U);
+    }
+  }
+  EXPECT_EQ(closedClients, 1U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test A send that fails is counted and its client is left to the server's event loop, which
+ * closes a connection that is broken: the flush closes nothing for it. */
+TEST(ApexInterfaceTest, FrameWhoseSendFailsIsCountedAndTheFlushClosesNothing) {
+  TelemetryToClients net(6210);
+  ASSERT_TRUE(net.start(1));
+
+  SendFault::arm(SendFault::Kind::FAIL, 5, 5);
+  net.tick();
+  SendFault::arm(SendFault::Kind::NONE, 0, 0);
+  net.tick();
+  EXPECT_EQ(net.iface.txDropCount(), 1U);
+  EXPECT_EQ(net.iface.txPartialFrameCloses(), 0U);
+
+  std::vector<std::uint8_t> stream;
+  EXPECT_FALSE(net.receive(0, stream, SIZE_MAX)) << "the client was closed";
+  const ReceivedStream GOT(stream);
+  EXPECT_EQ(GOT.wholeFrames, net.offered - 1U);
+  EXPECT_EQ(GOT.partsFollowed, 0U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test The same with the kernel deciding. A client falls behind until its socket takes less
+ * than a frame, then reads, and the telemetry goes on: nowhere in what the client received
+ * does a frame follow a part of one. A socket that took part of a frame closed the client; one
+ * that only ever refused whole frames left it connected. */
+TEST(ApexInterfaceTest, NoFrameFollowsAPartOfOneInAClientsStream) {
+  TelemetryToClients net(6211);
+  ASSERT_TRUE(net.start(1));
+
+  constexpr std::uint64_t MOST_FRAMES = 400'000; // 200 MB: far past what loopback buffers hold.
+  while (net.iface.txDropCount() == 0U && net.offered < MOST_FRAMES) {
+    net.tick();
+  }
+  ASSERT_GT(net.iface.txDropCount(), 0U);
+  EXPECT_EQ(net.iface.stats().tlmQueueOverflows.load(), 0U);
+
+  // The client makes room, and 64 more ticks are sent into it.
+  std::vector<std::uint8_t> stream;
+  bool ended = net.receive(0, stream, std::size_t{4} << 20);
+  for (int i = 0; i < 64; ++i) {
+    net.tick();
+  }
+  ended = net.receive(0, stream, SIZE_MAX) || ended;
+
+  const ReceivedStream GOT(stream);
+  EXPECT_GT(GOT.wholeFrames, 0U);
+  EXPECT_EQ(GOT.partsFollowed, 0U) << "of " << GOT.wholeFrames << " whole frames";
+  if (net.iface.txPartialFrameCloses() == 0U) {
+    EXPECT_FALSE(ended);
+    EXPECT_EQ(GOT.unfinishedBytes, 0U);
+  } else {
+    EXPECT_EQ(net.iface.txPartialFrameCloses(), 1U);
+    EXPECT_TRUE(ended) << "the client was closed and did not read to the end of its stream";
+  }
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test A frame waiting to be sent when one client sends something reaches every client: the
+ * event of one client's bytes arriving is no reason to send the waiting frames to it alone. */
+TEST(ApexInterfaceTest, AFrameWaitingWhenOneClientSendsReachesEveryClient) {
+  TelemetryToClients net(6208);
+  ASSERT_TRUE(net.start(2));
+
+  // Eight frames wait in the transmit pipe, and the first client's bytes wait at the server.
+  constexpr std::size_t WAITING = 8;
+  net.post(WAITING);
+  ASSERT_EQ(net.offered, WAITING);
+  const std::array<std::uint8_t, 1> EMPTY_FRAME{apex::protocols::slip::END};
+  ASSERT_EQ(
+      net.clients[0]->write(apex::compat::bytes_span(EMPTY_FRAME.data(), EMPTY_FRAME.size()), 100),
+      1);
+  std::this_thread::sleep_for(50ms);
+  net.iface.pollSockets(50);
+
+  for (std::size_t client = 0; client < 2; ++client) {
+    std::vector<std::uint8_t> stream;
+    EXPECT_FALSE(net.receive(client, stream, SIZE_MAX));
+    EXPECT_EQ(ReceivedStream(stream).wholeFrames, WAITING) << "client " << client;
+  }
+  EXPECT_EQ(net.iface.txDropCount(), 0U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test A poll of one server sends what waits for its clients, as a poll of all of them does. */
+TEST(ApexInterfaceTest, PollOfOneServerSendsWhatWaits) {
+  TelemetryToClients net(6209);
+  ASSERT_TRUE(net.start(1));
+
+  constexpr std::size_t WAITING = 8;
+  net.post(WAITING);
+  ASSERT_EQ(net.offered, WAITING);
+  net.iface.pollSocket(0, 0);
+
+  std::vector<std::uint8_t> stream;
+  EXPECT_FALSE(net.receive(0, stream, SIZE_MAX));
+  EXPECT_EQ(ReceivedStream(stream).wholeFrames, WAITING);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
 }
 
 /** @test A multicast gives up the reference of every recipient it could not reach. One of two

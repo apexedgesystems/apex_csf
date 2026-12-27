@@ -12,7 +12,7 @@
  * RT-safety:
  *  - init(): NOT RT-safe (syscalls, memory allocation)
  *  - processEvents(): NOT RT-safe (epoll_wait syscall)
- *  - read/write: RT-safe (nonblocking syscalls, no allocation)
+ *  - read/write: NOT RT-safe (wait in epoll_wait up to their timeout)
  *  - Callbacks use Delegate (no heap allocation)
  */
 
