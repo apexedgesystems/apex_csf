@@ -32,7 +32,8 @@ entry that begins with **Breaking:**.
   [#199](https://github.com/apexedgesystems/apex_csf/pull/199),
   [#200](https://github.com/apexedgesystems/apex_csf/pull/200),
   [#204](https://github.com/apexedgesystems/apex_csf/pull/204),
-  [#216](https://github.com/apexedgesystems/apex_csf/pull/216))
+  [#216](https://github.com/apexedgesystems/apex_csf/pull/216),
+  [#233](https://github.com/apexedgesystems/apex_csf/pull/233))
 - `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
   network of on/off transistors by events, with no matrix and no time step.
   ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
