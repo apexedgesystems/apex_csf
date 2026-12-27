@@ -31,6 +31,7 @@
 #include "src/utilities/concurrency/inc/SPSCQueue.hpp"
 #include "src/utilities/concurrency/ptst/support/Contended.hpp"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
@@ -862,18 +863,37 @@ namespace {
 /// it preempts the sender at every wake, which is cheaper than a wake on another core, or it
 /// waits while the sender goes on writing, until the socket is full and a nonblocking write is
 /// refused. Which of the two a run gets is the scheduler's choice, so a row read at two levels
-/// from run to run and a chain case now and then lost frames. A deployed client is another
-/// process, and the wake across cores is the cost the rows are meant to carry.
+/// from run to run and a chain case now and then lost frames. The rows are measured with the
+/// two threads on different cores, which is one arrangement a deployment can have.
 ///
 /// The constructing thread gives up the highest core it may run on and the client binds itself
-/// to that core; the destructor gives the core back. With one core allowed nothing changes and
-/// apart() is false.
+/// to that core; the destructor gives the core back and fails the running test if it cannot.
+/// A thread allowed one CPU has none to give up: the placement is SHARED, and a case skips
+/// instead of publishing a row that reads like one measured apart, since the harness names a
+/// row by its case alone. An affinity call that is refused is no placement at all.
 class ClientCore {
 public:
-  ClientCore() noexcept {
+  /// Where the two threads of a fixture run.
+  enum class Placement : std::uint8_t {
+    APART,  ///< The client has a core the sender may not run on.
+    SHARED, ///< One CPU is allowed, so the client and the sender share it.
+    FAILED  ///< An affinity call was refused: nothing is known of where they run.
+  };
+
+  using ReadCpus = int (*)(pid_t, std::size_t, cpu_set_t*);
+  using WriteCpus = int (*)(pid_t, std::size_t, const cpu_set_t*);
+
+  /// The two calls are parameters so that a check can refuse either.
+  explicit ClientCore(ReadCpus readCpus = ::sched_getaffinity,
+                      WriteCpus writeCpus = ::sched_setaffinity) noexcept
+      : readCpus_(readCpus), writeCpus_(writeCpus) {
     CPU_ZERO(&callerSet_);
-    if (::sched_getaffinity(0, sizeof(callerSet_), &callerSet_) != 0 ||
-        CPU_COUNT(&callerSet_) < 2) {
+    if (readCpus_(0, sizeof(callerSet_), &callerSet_) != 0 || CPU_COUNT(&callerSet_) < 1) {
+      refused_ = "reading the CPUs the sender may run on";
+      return;
+    }
+    if (CPU_COUNT(&callerSet_) == 1) {
+      placement_ = Placement::SHARED;
       return;
     }
     int highest = -1;
@@ -884,14 +904,23 @@ public:
     }
     cpu_set_t rest = callerSet_;
     CPU_CLR(highest, &rest);
-    if (::sched_setaffinity(0, sizeof(rest), &rest) == 0) {
-      core_ = highest;
+    if (writeCpus_(0, sizeof(rest), &rest) != 0) {
+      refused_ = "taking the sender off the client's core";
+      return;
     }
+    core_ = highest;
+    placement_ = Placement::APART;
   }
 
   ~ClientCore() {
-    if (core_ >= 0) {
-      (void)::sched_setaffinity(0, sizeof(callerSet_), &callerSet_);
+    if (placement_ != Placement::APART) {
+      return;
+    }
+    cpu_set_t now;
+    CPU_ZERO(&now);
+    if (writeCpus_(0, sizeof(callerSet_), &callerSet_) != 0 ||
+        readCpus_(0, sizeof(now), &now) != 0 || !CPU_EQUAL(&now, &callerSet_)) {
+      ADD_FAILURE() << "the sender did not get its CPUs back";
     }
   }
 
@@ -900,34 +929,60 @@ public:
 
   /// Called by the client thread before it reads.
   void bindCallingThread() noexcept {
-    if (core_ >= 0) {
-      cpu_set_t one;
-      CPU_ZERO(&one);
-      CPU_SET(core_, &one);
-      (void)::sched_setaffinity(0, sizeof(one), &one);
+    if (placement_ != Placement::APART) {
+      return;
     }
-    clientCpu_.store(::sched_getcpu(), std::memory_order_release);
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(core_, &one);
+    cpu_set_t now;
+    CPU_ZERO(&now);
+    clientBound_.store(writeCpus_(0, sizeof(one), &one) == 0 &&
+                           readCpus_(0, sizeof(now), &now) == 0 && CPU_EQUAL(&now, &one),
+                       std::memory_order_release);
   }
 
-  /// True when a core was set aside.
-  [[nodiscard]] bool apart() const noexcept { return core_ >= 0; }
+  [[nodiscard]] Placement placement() const noexcept { return placement_; }
 
-  /// Called by the constructing thread: the client ran on the core set aside and this thread
-  /// may not run there. True as well when no core could be set aside.
-  [[nodiscard]] bool held() const noexcept {
-    if (core_ < 0) {
-      return true;
+  /// Why a case skips on a SHARED placement.
+  static constexpr const char* SHARED_SKIP =
+      "one CPU allowed: the client and the sender would share it, which is not the arrangement "
+      "this row is measured in";
+
+  /// Before the runs: no affinity call was refused, so the placement is APART or SHARED.
+  [[nodiscard]] ::testing::AssertionResult placed() const {
+    if (placement_ == Placement::FAILED) {
+      return ::testing::AssertionFailure() << refused_ << " was refused";
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  /// After the runs, called by the constructing thread: the client is bound to the core set
+  /// aside and nowhere else, and this thread may not run there. A SHARED placement holds as it
+  /// is.
+  [[nodiscard]] ::testing::AssertionResult held() const {
+    if (placement_ != Placement::APART) {
+      return placed();
+    }
+    if (!clientBound_.load(std::memory_order_acquire)) {
+      return ::testing::AssertionFailure() << "the client is not bound to CPU " << core_;
     }
     cpu_set_t now;
     CPU_ZERO(&now);
-    return ::sched_getaffinity(0, sizeof(now), &now) == 0 && !CPU_ISSET(core_, &now) &&
-           clientCpu_.load(std::memory_order_acquire) == core_;
+    if (readCpus_(0, sizeof(now), &now) != 0 || CPU_ISSET(core_, &now)) {
+      return ::testing::AssertionFailure() << "the sender may run on the client's CPU " << core_;
+    }
+    return ::testing::AssertionSuccess();
   }
 
 private:
+  ReadCpus readCpus_;
+  WriteCpus writeCpus_;
   cpu_set_t callerSet_{};
   int core_{-1};
-  std::atomic<int> clientCpu_{-1};
+  Placement placement_{Placement::FAILED};
+  const char* refused_{""};
+  std::atomic<bool> clientBound_{false};
 };
 
 /// Loopback TCP pair with a discard reader: the syscall boundary the
@@ -1029,6 +1084,10 @@ std::vector<std::uint8_t> makeWireFrame() {
 PERF_TEST(InterfacePerf, TxWirePerFrameWrite) {
   UB_PERF_GUARD(perf);
   LoopbackTx wire;
+  ASSERT_TRUE(wire.clientCore.placed());
+  if (wire.clientCore.placement() == ClientCore::Placement::SHARED) {
+    GTEST_SKIP() << ClientCore::SHARED_SKIP;
+  }
   ASSERT_TRUE(wire.init());
   const std::vector<std::uint8_t> FRAME = makeWireFrame();
 
@@ -1043,13 +1102,17 @@ PERF_TEST(InterfacePerf, TxWirePerFrameWrite) {
   perf.throughputLoop(fn, "Interface_TxWire_PerFrameWrite_128B");
 
   EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole frame";
-  EXPECT_TRUE(wire.clientCore.held()) << "the client did not keep a core of its own";
+  EXPECT_TRUE(wire.clientCore.held());
 }
 
 /** @brief The batched alternative: 64 frames coalesced into one write(). */
 PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
   UB_PERF_GUARD(perf);
   LoopbackTx wire;
+  ASSERT_TRUE(wire.clientCore.placed());
+  if (wire.clientCore.placement() == ClientCore::Placement::SHARED) {
+    GTEST_SKIP() << ClientCore::SHARED_SKIP;
+  }
   ASSERT_TRUE(wire.init());
   const std::vector<std::uint8_t> FRAME = makeWireFrame();
   std::vector<std::uint8_t> batch;
@@ -1070,7 +1133,137 @@ PERF_TEST(InterfacePerf, TxWireBatchedWrite64) {
   perf.throughputLoop(fn, "Interface_TxWire_BatchedWrite_64x128B");
 
   EXPECT_EQ(shortWrites, 0U) << "a write did not take the whole batch";
-  EXPECT_TRUE(wire.clientCore.held()) << "the client did not keep a core of its own";
+  EXPECT_TRUE(wire.clientCore.held());
+}
+
+/* ----------------------------- Client Core Placement ----------------------------- */
+
+namespace {
+
+/// Affinity calls a check hands to a ClientCore: the real ones, with one write refused.
+struct RefusingCpus {
+  static inline int writes = 0;       ///< Writes made since arm().
+  static inline int refusedWrite = 0; ///< Which write is refused, counted from 1; 0 for none.
+
+  static void arm(int refused) noexcept {
+    writes = 0;
+    refusedWrite = refused;
+  }
+  static int read(pid_t, std::size_t, cpu_set_t*) { return -1; }
+  static int write(pid_t pid, std::size_t size, const cpu_set_t* set) {
+    return (++writes == refusedWrite) ? -1 : ::sched_setaffinity(pid, size, set);
+  }
+};
+
+/// The CPUs the calling thread may run on.
+cpu_set_t allowedCpus() {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  EXPECT_EQ(::sched_getaffinity(0, sizeof(set), &set), 0);
+  return set;
+}
+
+/// Runs a check on a thread of its own, so the CPUs it leaves the thread with end with it.
+template <typename Check> void onAThreadOfItsOwn(Check check) { std::thread(check).join(); }
+
+/// A ClientCore whose sender loses its CPUs at the third write: the constructor's, the
+/// client's, then the destructor's.
+void destroyAClientCoreThatCannotGiveBack() {
+  RefusingCpus::arm(3);
+  ClientCore core(::sched_getaffinity, RefusingCpus::write);
+  std::thread([&core] { core.bindCallingThread(); }).join();
+}
+
+} // namespace
+
+/** @test A refused affinity call is no placement: a case asks placed() before it measures and
+ * held() after, and both fail. */
+TEST(InterfacePerfSetup, ClientCoreReportsARefusedAffinityCall) {
+  onAThreadOfItsOwn([] {
+    const cpu_set_t BEFORE = allowedCpus();
+    {
+      ClientCore core(RefusingCpus::read, ::sched_setaffinity);
+      EXPECT_EQ(core.placement(), ClientCore::Placement::FAILED);
+      EXPECT_FALSE(core.placed());
+      EXPECT_FALSE(core.held());
+    }
+    if (CPU_COUNT(&BEFORE) < 2) {
+      return; // One CPU: no write is made, so none can be refused.
+    }
+    {
+      RefusingCpus::arm(1);
+      ClientCore core(::sched_getaffinity, RefusingCpus::write);
+      EXPECT_EQ(core.placement(), ClientCore::Placement::FAILED);
+      EXPECT_FALSE(core.placed());
+      EXPECT_FALSE(core.held());
+    }
+    {
+      RefusingCpus::arm(2);
+      ClientCore core(::sched_getaffinity, RefusingCpus::write);
+      EXPECT_TRUE(core.placed());
+      std::thread([&core] { core.bindCallingThread(); }).join();
+      EXPECT_FALSE(core.held()); // The client's own write was the refused one.
+    }
+    const cpu_set_t AFTER = allowedCpus();
+    EXPECT_TRUE(CPU_EQUAL(&BEFORE, &AFTER));
+
+    EXPECT_NONFATAL_FAILURE(destroyAClientCoreThatCannotGiveBack(), "did not get its CPUs back");
+  });
+}
+
+/** @test With one CPU allowed the two threads share it, which is a placement and no error. */
+TEST(InterfacePerfSetup, ClientCoreOnOneCpuIsShared) {
+  onAThreadOfItsOwn([] {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(::sched_getcpu(), &one);
+    ASSERT_EQ(::sched_setaffinity(0, sizeof(one), &one), 0);
+
+    ClientCore core;
+    EXPECT_EQ(core.placement(), ClientCore::Placement::SHARED);
+    EXPECT_TRUE(core.placed());
+    std::thread([&core] { core.bindCallingThread(); }).join();
+    EXPECT_TRUE(core.held());
+    const cpu_set_t AFTER = allowedCpus();
+    EXPECT_TRUE(CPU_EQUAL(&one, &AFTER));
+  });
+}
+
+/** @test With two CPUs or more the client is bound to one the sender may not run on, a client
+ * that never bound itself is not held, and the sender gets its CPUs back. */
+TEST(InterfacePerfSetup, ClientCoreSetsACoreApartAndGivesItBack) {
+  onAThreadOfItsOwn([] {
+    const cpu_set_t BEFORE = allowedCpus();
+    if (CPU_COUNT(&BEFORE) < 2) {
+      return; // Covered by the one-CPU case.
+    }
+    {
+      ClientCore core;
+      EXPECT_EQ(core.placement(), ClientCore::Placement::APART);
+      EXPECT_FALSE(core.held()); // No client has bound itself yet.
+
+      const cpu_set_t SENDER = allowedCpus();
+      EXPECT_EQ(CPU_COUNT(&SENDER), CPU_COUNT(&BEFORE) - 1);
+
+      int clientCpus = 0;
+      bool clientOffTheSender = false;
+      std::thread([&] {
+        core.bindCallingThread();
+        const cpu_set_t CLIENT = allowedCpus();
+        clientCpus = CPU_COUNT(&CLIENT);
+        clientOffTheSender = !CPU_ISSET(::sched_getcpu(), &SENDER);
+      }).join();
+      EXPECT_EQ(clientCpus, 1);
+      EXPECT_TRUE(clientOffTheSender);
+      EXPECT_TRUE(core.held());
+
+      // A sender let back onto the client's CPU during the runs is not held apart.
+      ASSERT_EQ(::sched_setaffinity(0, sizeof(BEFORE), &BEFORE), 0);
+      EXPECT_FALSE(core.held());
+    }
+    const cpu_set_t AFTER = allowedCpus();
+    EXPECT_TRUE(CPU_EQUAL(&BEFORE, &AFTER));
+  });
 }
 
 /* ----------------------------- Real TX Chain ----------------------------- */
@@ -1171,7 +1364,7 @@ struct TxChain {
       iface.pollSockets(1);
     }
     EXPECT_NE(offered, 0U);
-    EXPECT_TRUE(clientCore.held()) << "the client did not keep a core of its own";
+    EXPECT_TRUE(clientCore.held());
     EXPECT_EQ(wireEnds.load(), ENDS) << "a posted message did not reach the client whole";
     EXPECT_GE(wireBytes.load(), offered * (payloadLen + ENDS_PER_FRAME))
         << "the client received fewer bytes than the payloads posted";
@@ -1209,6 +1402,10 @@ struct TxChain {
 PERF_TEST(InterfacePerf, TxChainDrainThroughput32) {
   UB_PERF_GUARD(perf);
   TxChain chain;
+  ASSERT_TRUE(chain.clientCore.placed());
+  if (chain.clientCore.placement() == ClientCore::Placement::SHARED) {
+    GTEST_SKIP() << ClientCore::SHARED_SKIP;
+  }
   ASSERT_TRUE(chain.init(6310));
   std::array<std::uint8_t, 128> payload{};
 
@@ -1225,6 +1422,10 @@ PERF_TEST(InterfacePerf, TxChainDrainThroughput32) {
 PERF_TEST(InterfacePerf, TxChainBurstAbsorption8Ticks) {
   UB_PERF_GUARD(perf);
   TxChain chain;
+  ASSERT_TRUE(chain.clientCore.placed());
+  if (chain.clientCore.placement() == ClientCore::Placement::SHARED) {
+    GTEST_SKIP() << ClientCore::SHARED_SKIP;
+  }
   ASSERT_TRUE(chain.init(6311));
   std::array<std::uint8_t, 128> payload{};
 

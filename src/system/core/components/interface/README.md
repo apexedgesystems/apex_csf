@@ -171,10 +171,13 @@ not established.
 ### TX Wire and Chain
 
 The frame is a SLIP-framed telemetry packet of 128 bytes, sent over
-loopback TCP to a thread that counts the frames it receives. That client
-thread is bound to a core of its own and the sending thread is kept off
-it, so each frame carries a wake on another core, as it does for a
-client in another process.
+loopback TCP to a client thread in the benchmark's own process. In the
+two wire rows the client discards what it reads; in the two chain rows
+it counts frame delimiters and bytes. The client thread is bound to one
+core and the sending thread is kept off that core. That is the
+arrangement these rows were measured in, not one a deployment is sure to
+have: a client in another process runs wherever the scheduler puts it.
+How often the client wakes was not measured.
 
 | Operation                                    | Thor    | Thor, lowest and highest run | Thor frames/s | Pi 4    | Pi 4, lowest and highest run |
 | -------------------------------------------- | ------- | ---------------------------- | ------------- | ------- | ---------------------------- |
@@ -184,21 +187,32 @@ client in another process.
 | Burst, 8 ticks of 32 frames before one flush | 982 us  | 973 to 992 us                | n/a           | 3.76 ms | 3.74 to 3.79 ms              |
 
 These four rows were measured 2026-12-26, eight runs on the Thor and five
-on the Pi. After its runs each chain case checks that every frame it
-posted reached the client whole and that the interface counted no
-dropped frame.
+on the Pi. Before its runs each of the four cases requires the placement
+(a refused affinity call fails the case, and with one CPU allowed the
+case is skipped, since the row would not be this one), and after them it
+checks that the client is still bound to its core and the sender still
+kept off it. Each chain case also checks that the client received two
+delimiters for every frame posted and at least the payload bytes, and
+that the interface counted no dropped frame; a run that loses a frame
+fails and publishes no figure for delivered work.
 
-The chain path (post, outbox drain, pipe, flush, SLIP, wire) is bound by
-the system call: one `send()` per frame is 11.0 us of the chain's 14.9 us
-per frame on the Pi and 3.5 us of 3.9 us on the Thor, and 64 frames a
-call brings the write to 0.21 us per frame on the Pi and 0.07 us on the
-Thor, headroom held in reserve and not used.
+A chain tick of 32 frames (post, outbox drain, pipe, flush, SLIP, one
+`send()` for each frame) is 14.9 us per frame on the Pi and 3.9 us on the
+Thor. The wire rows are another benchmark body, a bare `send()` loop:
+11.0 us and 3.5 us for one frame a call, and 0.21 us and 0.07 us per
+frame at 64 frames a call. The two bodies differ in more than the system
+call, so the difference between them is not the cost of the rest of the
+chain; what the pair shows is that a bare `send()` per frame is already
+of the chain's order, and that writing frames together is far cheaper
+per frame, which the interface does not do.
 
 A client that shares the sender's core gives other figures, and they are
-not in the table: the Thor then read the chain drain near 70 us and the
-burst near 550 us, the client preempting the sender at each frame in
-place of the wake across cores, and a sender that was not preempted
-filled the socket and lost frames.
+not in the table. In runs on the Thor sampled once a second, the chain
+drain then read near 70 us and the burst near 550 us with the sender
+switched out about as often as the client slept, and in three runs the
+sender filled the socket and frames were lost. A core of its own is not
+an idle core: a run made while other work loaded the client's core lost
+frames in the same way, and failed.
 
 Wire throughput scales as external-I/O poll cadence x TX pipe depth (1 ms
 x 256 messages by default). A frame is dropped when no buffer is free,
