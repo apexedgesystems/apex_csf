@@ -578,6 +578,24 @@ template <typename T>
 }
 
 /**
+ * @brief compareTyped() for a datum of a known length.
+ * @tparam T Arithmetic type to interpret bytes as.
+ * @param value Pointer to the datum.
+ * @param valueLen Readable bytes at value.
+ * @param threshold Pointer to threshold bytes.
+ * @param pred Predicate to apply.
+ * @return False if the datum is shorter than T, which is then not read;
+ *         otherwise compareTyped()'s result.
+ * @note RT-safe: O(1).
+ */
+template <typename T>
+[[nodiscard]] inline bool compareTyped(const std::uint8_t* value, std::size_t valueLen,
+                                       const std::uint8_t* threshold,
+                                       WatchPredicate pred) noexcept {
+  return valueLen >= sizeof(T) && compareTyped<T>(value, threshold, pred);
+}
+
+/**
  * @brief Compare a computed double value against a threshold using a predicate.
  * @param computed Computed value from WatchFunction.
  * @param thresholdBytes Threshold stored as raw bytes in the watchpoint.
@@ -635,26 +653,31 @@ template <typename T>
   }
 
   // The byte predicates read the target's bytes. A target that names more
-  // than the datum holds is not read.
-  const std::size_t BYTES = detail::byteReadLen(wp.target, dataLen);
-  const bool BYTEWISE = PRED == WatchPredicate::BIT_SET || PRED == WatchPredicate::BIT_CLEAR ||
-                        PRED == WatchPredicate::CHANGED || wp.dataType == WatchDataType::RAW;
-  if (BYTEWISE && BYTES == 0) {
-    return false;
-  }
-
-  // BIT_SET: (value & threshold) == threshold
-  if (PRED == WatchPredicate::BIT_SET) {
-    for (std::size_t i = 0; i < BYTES; ++i) {
-      if ((data[i] & wp.threshold[i]) != wp.threshold[i]) {
-        return false;
-      }
+  // than the datum holds is not read. They are kept off the typed
+  // comparison's path: it pays for none of their length work.
+  if (PRED == WatchPredicate::BIT_SET || PRED == WatchPredicate::BIT_CLEAR ||
+      PRED == WatchPredicate::CHANGED) {
+    const std::size_t BYTES = detail::byteReadLen(wp.target, dataLen);
+    if (BYTES == 0) {
+      return false;
     }
-    return true;
-  }
 
-  // BIT_CLEAR: (value & threshold) == 0
-  if (PRED == WatchPredicate::BIT_CLEAR) {
+    // CHANGED: the datum is not the kept sample, by its bytes or by its length.
+    if (PRED == WatchPredicate::CHANGED) {
+      return !detail::isLastValue(wp, data, BYTES);
+    }
+
+    // BIT_SET: (value & threshold) == threshold
+    if (PRED == WatchPredicate::BIT_SET) {
+      for (std::size_t i = 0; i < BYTES; ++i) {
+        if ((data[i] & wp.threshold[i]) != wp.threshold[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // BIT_CLEAR: (value & threshold) == 0
     for (std::size_t i = 0; i < BYTES; ++i) {
       if ((data[i] & wp.threshold[i]) != 0) {
         return false;
@@ -663,40 +686,38 @@ template <typename T>
     return true;
   }
 
-  // CHANGED: the datum is not the kept sample, by its bytes or by its length.
-  if (PRED == WatchPredicate::CHANGED) {
-    return !detail::isLastValue(wp, data, BYTES);
-  }
-
-  // Typed comparison (GT, LT, GE, LE, EQ, NE). It reads the type's width:
+  // Typed comparison (GT, LT, GE, LE, EQ, NE). Each reads its type's width:
   // a shorter datum is not compared.
-  if (dataLen < dataTypeSize(wp.dataType)) {
-    return false;
-  }
+  const std::uint8_t* const THRESHOLD = wp.threshold.data();
   switch (wp.dataType) {
   case WatchDataType::UINT8:
-    return detail::compareTyped<std::uint8_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::uint8_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::UINT16:
-    return detail::compareTyped<std::uint16_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::uint16_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::UINT32:
-    return detail::compareTyped<std::uint32_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::uint32_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::UINT64:
-    return detail::compareTyped<std::uint64_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::uint64_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT8:
-    return detail::compareTyped<std::int8_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::int8_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT16:
-    return detail::compareTyped<std::int16_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::int16_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT32:
-    return detail::compareTyped<std::int32_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::int32_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT64:
-    return detail::compareTyped<std::int64_t>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<std::int64_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::FLOAT32:
-    return detail::compareTyped<float>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<float>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::FLOAT64:
-    return detail::compareTyped<double>(data, wp.threshold.data(), PRED);
+    return detail::compareTyped<double>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::RAW: {
-    // RAW: byte-level memcmp (only EQ/NE meaningful)
-    const int CMP = std::memcmp(data, wp.threshold.data(), BYTES);
+    // RAW: byte-level memcmp (only EQ/NE meaningful), over the target's
+    // bytes as the byte predicates read them.
+    const std::size_t BYTES = detail::byteReadLen(wp.target, dataLen);
+    if (BYTES == 0) {
+      return false;
+    }
+    const int CMP = std::memcmp(data, THRESHOLD, BYTES);
     if (PRED == WatchPredicate::EQ) {
       return CMP == 0;
     }

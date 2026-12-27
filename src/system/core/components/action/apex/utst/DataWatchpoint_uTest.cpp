@@ -1143,6 +1143,35 @@ TEST(DataWatchpoint, TypedComparisonStopsAtTheDatumsLength) {
   EXPECT_TRUE(evaluatePredicate(wp, BYTES.data(), 8));
 }
 
+/** @test Each multi-byte type's comparison is refused for a datum one byte short of the type and
+ * made at the type's width. */
+TEST(DataWatchpoint, EveryTypedComparisonStopsAtTheDatumsLength) {
+  struct Row {
+    WatchDataType type;
+    std::size_t width;
+  };
+  const std::array<Row, 8> ROWS{{{WatchDataType::UINT16, 2},
+                                 {WatchDataType::INT16, 2},
+                                 {WatchDataType::UINT32, 4},
+                                 {WatchDataType::INT32, 4},
+                                 {WatchDataType::FLOAT32, 4},
+                                 {WatchDataType::UINT64, 8},
+                                 {WatchDataType::INT64, 8},
+                                 {WatchDataType::FLOAT64, 8}}};
+
+  // Not equal to a zero threshold: true of these bytes read as any of the types.
+  const std::array<std::uint8_t, 8> BYTES{0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01};
+  for (const Row& row : ROWS) {
+    DataWatchpoint wp{};
+    wp.predicate = WatchPredicate::NE;
+    wp.dataType = row.type;
+    wp.armed = true;
+
+    EXPECT_FALSE(evaluatePredicate(wp, BYTES.data(), row.width - 1)) << toString(row.type);
+    EXPECT_TRUE(evaluatePredicate(wp, BYTES.data(), row.width)) << toString(row.type);
+  }
+}
+
 /** @test A watch function reads no further than the datum either. */
 TEST(DataWatchpoint, WatchFunctionStopsAtTheDatumsLength) {
   DataWatchpoint wp{};
