@@ -192,17 +192,20 @@ public:
 
   /**
    * @brief Stamp a complex admittance between two nets.
+   *
+   * An admittance whose two ends are one net carries no current and stamps
+   * nothing.
+   *
    * @note RT-safe: stamps into pre-allocated matrix.
    */
   void stampAdmittance(NetID a, NetID b, Complex y) {
     if (a == b) {
-      Y_[a][a] += y;
-    } else {
-      Y_[a][a] += y;
-      Y_[b][b] += y;
-      Y_[a][b] -= y;
-      Y_[b][a] -= y;
+      return;
     }
+    Y_[a][a] += y;
+    Y_[b][b] += y;
+    Y_[a][b] -= y;
+    Y_[b][a] -= y;
   }
 
   /**
