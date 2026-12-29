@@ -78,8 +78,8 @@ Status ApexInterface::configure(const ApexInterfaceTunables& t) noexcept {
   // Decoder frame-size caps must accommodate the largest APROTO packet (header + payload + CRC),
   // which exceeds the I/O buffer size when file chunks use the full I/O buffer for data alone.
   const auto FRAME_CAP = static_cast<std::uint32_t>(FRAME_BUFFER_MAX);
-  slip_.cfg.maxFrameSize = FRAME_CAP;
-  cobs_.cfg.maxFrameSize = FRAME_CAP;
+  slipCfg_.maxFrameSize = FRAME_CAP;
+  cobsCfg_.maxFrameSize = FRAME_CAP;
 
   return Status::SUCCESS;
 }
@@ -135,16 +135,49 @@ ApexInterface::loadTprm(const std::filesystem::path& tprmDir) noexcept {
 
 /* ----------------------------- Frame Processing ----------------------------- */
 
+ApexInterface::RxStream* ApexInterface::rxStreamOf(int client) noexcept {
+  RxStream* free = nullptr;
+  for (RxStream& stream : rxStreams_) {
+    if (stream.used && stream.client == client) {
+      return &stream;
+    }
+    if (!stream.used && free == nullptr) {
+      free = &stream;
+    }
+  }
+  if (free != nullptr) {
+    free->used = true;
+    free->client = client;
+    free->slip = apex::protocols::slip::DecodeState{};
+    free->cobs = apex::protocols::cobs::DecodeState{};
+  }
+  return free;
+}
+
+void ApexInterface::clientClosed(std::uint8_t /*serverId*/, int client) noexcept {
+  for (RxStream& stream : rxStreams_) {
+    if (stream.used && stream.client == client) {
+      stream.used = false;
+    }
+  }
+}
+
 COMPAT_HOT
-void ApexInterface::processBytesRx(std::uint8_t serverId,
+bool ApexInterface::processBytesRx(std::uint8_t serverId, int client,
                                    apex::compat::rospan<std::uint8_t> rxData) {
   const std::size_t IN_SIZE = rxData.size();
   if (COMPAT_UNLIKELY(IN_SIZE == 0U))
-    return;
+    return true;
 
   // We only have one server (serverId 0).
   if (COMPAT_UNLIKELY(serverId != 0U))
-    return;
+    return true;
+
+  // The part of a frame a client has sent is that client's: another client's bytes are
+  // decoded into another frame, and the part goes when its client's connection does.
+  RxStream* const RX = rxStreamOf(client);
+  if (COMPAT_UNLIKELY(RX == nullptr))
+    return false;
 
   const bool USE_SLIP = (tunables_.framing == FramingType::SLIP);
 
@@ -157,12 +190,12 @@ void ApexInterface::processBytesRx(std::uint8_t serverId,
       // Resume writing where previous partial decode left off. The decoder's w starts at 0
       // Each call advances the output pointer by frameLen (bytes already decoded) and
       // reduce capacity accordingly. On frame completion, frameLen gives the total size.
-      const std::size_t ALREADY = slip_.st.frameLen;
-      std::uint8_t* const OUT_PTR = frameBuf_.data() + ALREADY;
+      const std::size_t ALREADY = RX->slip.frameLen;
+      std::uint8_t* const OUT_PTR = RX->frame.data() + ALREADY;
       const std::size_t OUT_CAP = (ALREADY < FRAME_BUFFER_MAX) ? (FRAME_BUFFER_MAX - ALREADY) : 0;
 
       const auto R = apex::protocols::slip::decodeChunk(
-          slip_.st, slip_.cfg, apex::compat::bytes_span{chunk.data(), chunk.size()}, OUT_PTR,
+          RX->slip, slipCfg_, apex::compat::bytes_span{chunk.data(), chunk.size()}, OUT_PTR,
           OUT_CAP);
 
       consumed += static_cast<std::size_t>(R.bytesConsumed);
@@ -184,17 +217,17 @@ void ApexInterface::processBytesRx(std::uint8_t serverId,
         const std::size_t TOTAL = ALREADY + static_cast<std::size_t>(R.bytesProduced);
         if (TOTAL > 0) {
           processAprotoPacket(serverId,
-                              apex::compat::rospan<std::uint8_t>{frameBuf_.data(), TOTAL});
+                              apex::compat::rospan<std::uint8_t>{RX->frame.data(), TOTAL});
         }
-        slip_.st = apex::protocols::slip::DecodeState{};
+        RX->slip = apex::protocols::slip::DecodeState{};
       }
     } else { // COBS
-      const std::size_t ALREADY = cobs_.st.frameLen;
-      std::uint8_t* const OUT_PTR = frameBuf_.data() + ALREADY;
+      const std::size_t ALREADY = RX->cobs.frameLen;
+      std::uint8_t* const OUT_PTR = RX->frame.data() + ALREADY;
       const std::size_t OUT_CAP = (ALREADY < FRAME_BUFFER_MAX) ? (FRAME_BUFFER_MAX - ALREADY) : 0;
 
       const auto R = apex::protocols::cobs::decodeChunk(
-          cobs_.st, cobs_.cfg, apex::compat::bytes_span{chunk.data(), chunk.size()}, OUT_PTR,
+          RX->cobs, cobsCfg_, apex::compat::bytes_span{chunk.data(), chunk.size()}, OUT_PTR,
           OUT_CAP);
 
       consumed += static_cast<std::size_t>(R.bytesConsumed);
@@ -216,12 +249,13 @@ void ApexInterface::processBytesRx(std::uint8_t serverId,
         const std::size_t TOTAL = ALREADY + static_cast<std::size_t>(R.bytesProduced);
         if (TOTAL > 0) {
           processAprotoPacket(serverId,
-                              apex::compat::rospan<std::uint8_t>{frameBuf_.data(), TOTAL});
+                              apex::compat::rospan<std::uint8_t>{RX->frame.data(), TOTAL});
         }
-        cobs_.st = apex::protocols::cobs::DecodeState{};
+        RX->cobs = apex::protocols::cobs::DecodeState{};
       }
     }
   }
+  return true;
 }
 
 /* ----------------------------- TX Encoding ----------------------------- */
@@ -338,9 +372,8 @@ bool ApexInterface::handleSystemOpcode(std::uint8_t serverId,
     return true;
 
   case aproto::SystemOpcode::RESET:
-    // Reset decoder state.
-    slip_.st = apex::protocols::slip::DecodeState{};
-    cobs_.st = apex::protocols::cobs::DecodeState{};
+    // The decoder of the client that sent this starts afresh after every frame, this one
+    // included; another client's unfinished frame is not this command's to drop.
     if (view.ackRequested()) {
       enqueueAckNak(serverId, view.header, 0);
     }
@@ -543,10 +576,11 @@ void ApexInterface::enqueueAckNak(std::uint8_t serverId, const aproto::AprotoHea
   ack.stage = static_cast<std::uint8_t>(stage);
   std::memset(ack.reserved, 0, sizeof(ack.reserved));
 
-  // Assemble full payload into frameBuf_ scratch (no heap allocation).
-  std::memcpy(frameBuf_.data(), &ack, ACK_SIZE);
+  // Assemble full payload into the response scratch (no heap allocation).
+  std::memcpy(responsePayloadBuf_.data(), &ack, ACK_SIZE);
   if (!responsePayload.empty()) {
-    std::memcpy(frameBuf_.data() + ACK_SIZE, responsePayload.data(), responsePayload.size());
+    std::memcpy(responsePayloadBuf_.data() + ACK_SIZE, responsePayload.data(),
+                responsePayload.size());
   }
 
   // Build response header.
@@ -562,7 +596,7 @@ void ApexInterface::enqueueAckNak(std::uint8_t serverId, const aproto::AprotoHea
   // Encode packet into responseBuf_ scratch.
   std::size_t bytesWritten = 0;
   const aproto::Status ST = aproto::encodePacket(
-      respHdr, apex::compat::rospan<std::uint8_t>{frameBuf_.data(), TOTAL_PAYLOAD},
+      respHdr, apex::compat::rospan<std::uint8_t>{responsePayloadBuf_.data(), TOTAL_PAYLOAD},
       apex::compat::mutable_bytes_span{responseBuf_.data(), responseBuf_.size()}, bytesWritten);
 
   if (ST != aproto::Status::SUCCESS || bytesWritten == 0) {
@@ -778,16 +812,16 @@ void ApexInterface::reportDroppedFramesIfNeeded(std::uint8_t serverId) noexcept 
   ack.status = NAK_STATUS_FRAMES_DROPPED;
   std::memset(ack.reserved, 0, sizeof(ack.reserved));
 
-  // Combine AckPayload + dropped count into frameBuf_ scratch (no heap allocation).
+  // Combine AckPayload + dropped count into the response scratch (no heap allocation).
   const std::size_t ACK_SIZE = aproto::APROTO_ACK_PAYLOAD_SIZE;
   const std::size_t TOTAL_SIZE = ACK_SIZE + payload.size();
-  std::memcpy(frameBuf_.data(), &ack, ACK_SIZE);
-  std::memcpy(frameBuf_.data() + ACK_SIZE, payload.data(), payload.size());
+  std::memcpy(responsePayloadBuf_.data(), &ack, ACK_SIZE);
+  std::memcpy(responsePayloadBuf_.data() + ACK_SIZE, payload.data(), payload.size());
 
   // Encode into responseBuf_ scratch and enqueue.
   std::size_t bytesWritten = 0;
   const aproto::Status ST = aproto::encodePacket(
-      nakHdr, apex::compat::rospan<std::uint8_t>{frameBuf_.data(), TOTAL_SIZE},
+      nakHdr, apex::compat::rospan<std::uint8_t>{responsePayloadBuf_.data(), TOTAL_SIZE},
       apex::compat::mutable_bytes_span{responseBuf_.data(), responseBuf_.size()}, bytesWritten);
 
   if (ST == aproto::Status::SUCCESS && bytesWritten > 0) {
@@ -1043,6 +1077,11 @@ void ApexInterface::logStatsSummary() noexcept {
     log->warning(
         label(), static_cast<std::uint8_t>(1),
         fmt::format("  TCP clients closed for a part-written frame: {}", txPartialFrameCloses()));
+  }
+  if (rxClientsRefused() > 0) {
+    log->warning(
+        label(), static_cast<std::uint8_t>(1),
+        fmt::format("  TCP clients closed with no receive stream free: {}", rxClientsRefused()));
   }
   log->info(label(), fmt::format("  Completion drops: {}",
                                  stats_.completionDrops.load(std::memory_order_relaxed)));

@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1027,6 +1028,318 @@ TEST(ApexInterfaceTest, PollOfOneServerSendsWhatWaits) {
   EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
 }
 
+/* ----------------------------- Receive, One Stream A Client ----------------------------- */
+
+namespace {
+
+/// A response a client received: which command it answers and with what.
+struct Answer {
+  bool ack{false};
+  std::uint16_t cmdOpcode{0};
+  std::uint16_t cmdSequence{0};
+  std::vector<std::uint8_t> extra; ///< What follows the ACK payload: a PING's echo.
+
+  friend bool operator==(const Answer& a, const Answer& b) {
+    return a.ack == b.ack && a.cmdOpcode == b.cmdOpcode && a.cmdSequence == b.cmdSequence &&
+           a.extra == b.extra;
+  }
+  friend std::ostream& operator<<(std::ostream& os, const Answer& a) {
+    return os << (a.ack ? "ACK" : "NAK") << " opcode " << a.cmdOpcode << " seq " << a.cmdSequence
+              << " extra " << a.extra.size();
+  }
+};
+
+/// An interface with one server and clients that send it commands a part at a time. Nothing
+/// runs between two steps of a test but what the test calls.
+struct CommandsFromClients {
+  static constexpr std::uint16_t PING = static_cast<std::uint16_t>(aproto::SystemOpcode::PING);
+  static constexpr std::uint16_t NOOP = static_cast<std::uint16_t>(aproto::SystemOpcode::NOOP);
+
+  CommandsFromClients(std::uint16_t port, FramingType framing) {
+    std::snprintf(tun.host.data(), tun.host.size(), "127.0.0.1");
+    tun.port = port;
+    tun.framing = framing;
+  }
+
+  /// Polls the sockets and runs what the commands read from them ask for.
+  void step(int passes = 10) {
+    for (int i = 0; i < passes; ++i) {
+      iface.pollSockets(5);
+      iface.drainTelemetryOutboxes();
+      iface.drainCommandsToComponents();
+    }
+  }
+
+  /// A new client, accepted by the server.
+  [[nodiscard]] TcpSocketClient* connect() {
+    clients.push_back(std::make_unique<TcpSocketClient>("127.0.0.1", std::to_string(tun.port)));
+    std::string err;
+    if (clients.back()->init(1000, err) != TCP_CLIENT_SUCCESS) {
+      return nullptr;
+    }
+    step();
+    return clients.back().get();
+  }
+
+  /// A command to the interface as a sender puts it on the wire: one frame. SLIP opens and
+  /// closes it with a delimiter, COBS closes it with one.
+  [[nodiscard]] std::vector<std::uint8_t> framed(std::uint16_t opcode, std::uint16_t sequence,
+                                                 const std::vector<std::uint8_t>& payload) const {
+    const auto PACKET =
+        buildAprotoPacket(iface.fullUid(), opcode, sequence, {payload.data(), payload.size()});
+    const apex::compat::bytes_span BYTES{PACKET.data(), PACKET.size()};
+    if (tun.framing == FramingType::COBS) {
+      auto out = cobsEncode(BYTES);
+      out.push_back(0x00);
+      return out;
+    }
+    return slipEncode(BYTES);
+  }
+
+  /// How many bytes of a framed PING are its header and the first four bytes of its
+  /// payload: the part a client sends first in these cases.
+  [[nodiscard]] std::size_t firstPart() const {
+    return aproto::APROTO_HEADER_SIZE + 4 +
+           1; // One more for SLIP's opening delimiter or COBS's first code.
+  }
+
+  /// Sends `count` bytes of a frame from `from`, then lets the interface read them.
+  [[nodiscard]] bool send(TcpSocketClient* client, const std::vector<std::uint8_t>& frame,
+                          std::size_t from, std::size_t count) {
+    std::string err;
+    const bool SENT = client->write(apex::compat::bytes_span{frame.data() + from, count}, 1000,
+                                    err) == static_cast<ssize_t>(count);
+    step();
+    return SENT;
+  }
+
+  /// Every response the client receives until nothing arrives for 150 ms.
+  [[nodiscard]] std::vector<Answer> answers(TcpSocketClient* client) {
+    std::vector<std::uint8_t> stream;
+    std::array<std::uint8_t, 4096> sink{};
+    for (;;) {
+      step(2);
+      std::string err;
+      const ssize_t READ = client->read(sink, 150, err);
+      if (READ <= 0) {
+        break;
+      }
+      stream.insert(stream.end(), sink.begin(), sink.begin() + READ);
+    }
+
+    // Delimiter to delimiter, each frame decoded by itself.
+    const bool COBS = tun.framing == FramingType::COBS;
+    const std::uint8_t DELIMITER = COBS ? std::uint8_t{0x00} : apex::protocols::slip::END;
+    std::vector<Answer> out;
+    std::vector<std::uint8_t> frame;
+    for (const std::uint8_t BYTE : stream) {
+      frame.push_back(BYTE);
+      if (BYTE != DELIMITER) {
+        continue;
+      }
+      std::array<std::uint8_t, 4096> packet{};
+      std::size_t size = 0;
+      if (COBS) {
+        apex::protocols::cobs::DecodeState st{};
+        size = apex::protocols::cobs::decodeChunk(st, {}, {frame.data(), frame.size()},
+                                                  packet.data(), packet.size())
+                   .bytesProduced;
+      } else {
+        apex::protocols::slip::DecodeState st{};
+        st.resetToBoundary(); // The delimiter before this frame is behind it.
+        size = apex::protocols::slip::decodeChunk(st, {}, {frame.data(), frame.size()},
+                                                  packet.data(), packet.size())
+                   .bytesProduced;
+      }
+      frame.clear();
+      aproto::PacketView view{};
+      if (size == 0 ||
+          aproto::createPacketView({packet.data(), size}, view) != aproto::Status::SUCCESS) {
+        continue;
+      }
+      aproto::AckPayload ack{};
+      if (!view.isResponse() || view.payload.size() < sizeof(ack)) {
+        continue;
+      }
+      std::memcpy(&ack, view.payload.data(), sizeof(ack));
+      out.push_back(
+          {view.header.opcode == static_cast<std::uint16_t>(aproto::SystemOpcode::ACK),
+           ack.cmdOpcode, ack.cmdSequence,
+           std::vector<std::uint8_t>(view.payload.begin() + sizeof(ack), view.payload.end())});
+    }
+    return out;
+  }
+
+  ApexInterface iface;
+  ApexInterfaceTunables tun{};
+  std::vector<std::unique_ptr<TcpSocketClient>> clients;
+};
+
+/// How the first client's connection ends with a part of a command read from it.
+enum class Leaves : std::uint8_t {
+  CLIENT_CLOSES,       ///< The client closes its socket.
+  SERVER_CLOSES_AT_TX, ///< The interface closes it: its socket took part of a frame sent to it.
+};
+
+/// A sends the first part of a PING and its connection ends; B then connects and sends a
+/// NOOP. B's command is answered, and nothing of A's is: its part went with its connection.
+void aPartFromOneClientIsNotReadIntoTheNextClients(std::uint16_t port, FramingType framing,
+                                                   Leaves leaves) {
+  CommandsFromClients net(port, framing);
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+
+  // A's part is the header and four bytes of a payload the header says is longer.
+  const std::vector<std::uint8_t> ECHO(18, 0x11);
+  const auto A_FRAME = net.framed(CommandsFromClients::PING, 1, ECHO);
+  const std::size_t PART = net.firstPart();
+  TcpSocketClient* const A = net.connect();
+  ASSERT_NE(A, nullptr);
+
+  if (leaves == Leaves::CLIENT_CLOSES) {
+    ASSERT_TRUE(net.send(A, A_FRAME, 0, PART));
+  } else {
+    // A whole NOOP goes in front of the part. Its response is the first thing the interface
+    // sends, and A's socket takes half of it.
+    auto both = net.framed(CommandsFromClients::NOOP, 7, {});
+    both.insert(both.end(), A_FRAME.begin(), A_FRAME.begin() + PART);
+    std::string err;
+    ASSERT_EQ(A->write(apex::compat::bytes_span{both.data(), both.size()}, 1000, err),
+              static_cast<ssize_t>(both.size()))
+        << err;
+    SendFault::arm(SendFault::Kind::PART, 1, 1);
+    net.step();
+    SendFault::arm(SendFault::Kind::NONE, 0, 0);
+    ASSERT_EQ(net.iface.txPartialFrameCloses(), 1U);
+  }
+  net.clients.clear();
+  net.step();
+
+  TcpSocketClient* const B = net.connect();
+  ASSERT_NE(B, nullptr);
+  const auto B_FRAME = net.framed(CommandsFromClients::NOOP, 2, {});
+  ASSERT_TRUE(net.send(B, B_FRAME, 0, B_FRAME.size()));
+
+  EXPECT_EQ(net.answers(B), (std::vector<Answer>{{true, CommandsFromClients::NOOP, 2, {}}}));
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/// A sends the first part of a PING, B sends a whole NOOP, A sends the rest. Both commands
+/// are answered, and the PING's echo is the payload A sent.
+void twoClientsFramesDoNotMix(std::uint16_t port, FramingType framing) {
+  CommandsFromClients net(port, framing);
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+
+  std::vector<std::uint8_t> echo(18);
+  for (std::size_t i = 0; i < echo.size(); ++i) {
+    echo[i] = static_cast<std::uint8_t>(0x21 + i);
+  }
+  const auto A_FRAME = net.framed(CommandsFromClients::PING, 1, echo);
+  const auto B_FRAME = net.framed(CommandsFromClients::NOOP, 2, {});
+  const std::size_t FIRST_PART = net.firstPart();
+
+  TcpSocketClient* const A = net.connect();
+  TcpSocketClient* const B = net.connect();
+  ASSERT_NE(A, nullptr);
+  ASSERT_NE(B, nullptr);
+  ASSERT_TRUE(net.send(A, A_FRAME, 0, FIRST_PART));
+  ASSERT_TRUE(net.send(B, B_FRAME, 0, B_FRAME.size()));
+  ASSERT_TRUE(net.send(A, A_FRAME, FIRST_PART, A_FRAME.size() - FIRST_PART));
+
+  // Every response goes to every client, in the order the commands completed.
+  EXPECT_EQ(net.answers(A), (std::vector<Answer>{{true, CommandsFromClients::NOOP, 2, {}},
+                                                 {true, CommandsFromClients::PING, 1, echo}}));
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+} // namespace
+
+/** @test SLIP: a part of a command read from a client that closes is not read into the
+ * command of the client that connects next. */
+TEST(ApexInterfaceTest, SlipPartFromAClientThatClosedIsNotReadIntoTheNextClients) {
+  aPartFromOneClientIsNotReadIntoTheNextClients(6240, FramingType::SLIP, Leaves::CLIENT_CLOSES);
+}
+
+/** @test COBS: the same. */
+TEST(ApexInterfaceTest, CobsPartFromAClientThatClosedIsNotReadIntoTheNextClients) {
+  aPartFromOneClientIsNotReadIntoTheNextClients(6241, FramingType::COBS, Leaves::CLIENT_CLOSES);
+}
+
+/** @test SLIP: the same when the interface closes the client, at a frame its socket took
+ * part of. */
+TEST(ApexInterfaceTest, SlipPartFromAClientTheInterfaceClosedIsNotReadIntoTheNextClients) {
+  aPartFromOneClientIsNotReadIntoTheNextClients(6242, FramingType::SLIP,
+                                                Leaves::SERVER_CLOSES_AT_TX);
+}
+
+/** @test COBS: the same. */
+TEST(ApexInterfaceTest, CobsPartFromAClientTheInterfaceClosedIsNotReadIntoTheNextClients) {
+  aPartFromOneClientIsNotReadIntoTheNextClients(6243, FramingType::COBS,
+                                                Leaves::SERVER_CLOSES_AT_TX);
+}
+
+/** @test SLIP: a command one client sends in two parts and a command another client sends
+ * between them are both answered. */
+TEST(ApexInterfaceTest, SlipCommandsOfTwoClientsDoNotMix) {
+  twoClientsFramesDoNotMix(6244, FramingType::SLIP);
+}
+
+/** @test COBS: the same. */
+TEST(ApexInterfaceTest, CobsCommandsOfTwoClientsDoNotMix) {
+  twoClientsFramesDoNotMix(6245, FramingType::COBS);
+}
+
+/** @test The interface reads from RX_STREAMS_MAX clients at a time. One more that sends is
+ * closed and counted; the commands of the others are answered each with its own payload, and
+ * the stream a closed client had is the next sender's. */
+TEST(ApexInterfaceTest, AClientThatSendsWithEveryReceiveStreamTakenIsClosed) {
+  CommandsFromClients net(6246, FramingType::SLIP);
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  const std::size_t PART = net.firstPart();
+
+  // Each of the clients a stream can be kept for leaves the first part of a PING.
+  std::vector<TcpSocketClient*> senders;
+  std::vector<std::vector<std::uint8_t>> frames;
+  std::vector<Answer> expected;
+  for (std::size_t i = 0; i < ApexInterface::RX_STREAMS_MAX; ++i) {
+    const std::vector<std::uint8_t> ECHO(18, static_cast<std::uint8_t>(0x30 + i));
+    const auto SEQUENCE = static_cast<std::uint16_t>(i + 1);
+    frames.push_back(net.framed(CommandsFromClients::PING, SEQUENCE, ECHO));
+    expected.push_back({true, CommandsFromClients::PING, SEQUENCE, ECHO});
+    senders.push_back(net.connect());
+    ASSERT_NE(senders.back(), nullptr);
+    ASSERT_TRUE(net.send(senders.back(), frames.back(), 0, PART));
+  }
+  EXPECT_EQ(net.iface.rxClientsRefused(), 0U);
+
+  // One more sends: it is closed, and reads to the end of its stream.
+  TcpSocketClient* const ONE_MORE = net.connect();
+  ASSERT_NE(ONE_MORE, nullptr);
+  const auto REFUSED = net.framed(CommandsFromClients::NOOP, 100, {});
+  ASSERT_TRUE(net.send(ONE_MORE, REFUSED, 0, REFUSED.size()));
+  EXPECT_EQ(net.iface.rxClientsRefused(), 1U);
+  std::array<std::uint8_t, 64> sink{};
+  std::string err;
+  EXPECT_EQ(ONE_MORE->read(sink, 500, err), 0);
+  EXPECT_TRUE(err.empty()) << err;
+
+  // The others finish their commands.
+  for (std::size_t i = 0; i < senders.size(); ++i) {
+    ASSERT_TRUE(net.send(senders[i], frames[i], PART, frames[i].size() - PART));
+  }
+  EXPECT_EQ(net.answers(senders.back()), expected);
+
+  // The first of them goes, and a new client sends in its place.
+  net.clients.front().reset();
+  net.step();
+  TcpSocketClient* const NEXT = net.connect();
+  ASSERT_NE(NEXT, nullptr);
+  const auto NOOP_FRAME = net.framed(CommandsFromClients::NOOP, 101, {});
+  ASSERT_TRUE(net.send(NEXT, NOOP_FRAME, 0, NOOP_FRAME.size()));
+  EXPECT_EQ(net.answers(NEXT), (std::vector<Answer>{{true, CommandsFromClients::NOOP, 101, {}}}));
+  EXPECT_EQ(net.iface.rxClientsRefused(), 1U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
 /** @test A multicast gives up the reference of every recipient it could not reach. One of two
  * inboxes is kept full (its component is never resolved, so no drain empties it), and the
  * multicast to both and to an unknown component is repeated more times than the pool has
@@ -1085,7 +1398,7 @@ TEST(ApexInterfaceTest, CompletionsPastThePoolSizeLoseNoBuffer) {
 
   constexpr int ROUNDS = 3 * static_cast<int>(system_core::interface::DEFAULT_BUFFER_POOL_SIZE);
   for (int round = 0; round < ROUNDS; ++round) {
-    iface.processBytesRx(0, {COMMAND.data(), COMMAND.size()});
+    ASSERT_TRUE(iface.processBytesRx(0, 0, {COMMAND.data(), COMMAND.size()}));
     ASSERT_EQ(iface.drainCommandsToComponents(), 1U) << "round " << round;
     iface.drainCompletionFrames();
   }
@@ -1147,7 +1460,7 @@ TEST(ApexInterfaceTxOwner, PostingAndFramingOnTwoThreadsShareOnlyTheOutboxes) {
   // Both roles reached once before anything concurrent is interpreted.
   ASSERT_TRUE(iface.postInternalTelemetry(UID, 0x0340, {telemetry.data(), telemetry.size()}));
   iface.drainTelemetryOutboxes();
-  iface.processBytesRx(0, {NOOP.data(), NOOP.size()});
+  ASSERT_TRUE(iface.processBytesRx(0, 0, {NOOP.data(), NOOP.size()}));
   ASSERT_EQ(iface.stats().telemetryFrames.load(), 1u);
   ASSERT_EQ(iface.stats().responsesQueued.load(), 1u);
 
@@ -1171,7 +1484,7 @@ TEST(ApexInterfaceTxOwner, PostingAndFramingOnTwoThreadsShareOnlyTheOutboxes) {
     }
     for (unsigned i = 0; i < N; ++i) {
       iface.drainTelemetryOutboxes();
-      iface.processBytesRx(0, {NOOP.data(), NOOP.size()});
+      ASSERT_TRUE(iface.processBytesRx(0, 0, {NOOP.data(), NOOP.size()}));
     }
     // Whatever the task side posted after the last drain.
     while (posted.load(std::memory_order_acquire) < N && !refused.load(std::memory_order_acquire)) {

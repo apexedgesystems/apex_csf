@@ -200,16 +200,40 @@ public:
     return total;
   }
 
+  /// TCP clients closed because processBytesRx() could read nothing from
+  /// them, summed across servers.
+  [[nodiscard]] std::uint32_t rxClientsRefused() const noexcept {
+    std::uint32_t total = 0;
+    for (std::size_t i = 0; i < numServers_; ++i) {
+      total += servers_[i].rxClientsRefused;
+    }
+    return total;
+  }
+
 protected:
   /* ----------------------------- Hooks ----------------------------- */
 
   /**
-   * @brief RX hook: process inbound raw bytes for a server (decode, frame, etc.).
+   * @brief RX hook: process inbound raw bytes of one client of a server (decode, frame, etc.).
    *        Implementations typically push complete application messages into the server's rxPipe.
+   *        The bytes of one client are one stream: an implementation that keeps part of a
+   *        message between calls keeps it for that client and for no other.
    * @param serverId Server index.
+   * @param client   The connection the bytes were read from, as its server names it.
    * @param rxData   View over received bytes.
+   * @return False when the implementation can read nothing from this client; the base then
+   *         closes it and counts it (rxClientsRefused()).
    */
-  virtual void processBytesRx(std::uint8_t serverId, apex::compat::rospan<std::uint8_t> rxData) = 0;
+  [[nodiscard]] virtual bool processBytesRx(std::uint8_t serverId, int client,
+                                            apex::compat::rospan<std::uint8_t> rxData) = 0;
+
+  /**
+   * @brief Hook: a client's connection has ended. What an implementation kept for that
+   *        client is dropped here; the number may name another connection afterwards.
+   * @param serverId Server index.
+   * @param client   The connection, as its server named it.
+   */
+  virtual void clientClosed(std::uint8_t /*serverId*/, int /*client*/) noexcept {}
 
   /**
    * @brief TX hook: produce bytes to send for a server (encode, frame, etc.).
@@ -259,6 +283,9 @@ private:
   /// Static callback for TCP client readable events (Delegate-compatible).
   static void tcpClientReadableCallback(void* ctx, int clientfd) noexcept;
 
+  /// Static callback for a TCP client's close: tells the implementation (clientClosed()).
+  static void tcpClientClosedCallback(void* ctx, int clientfd) noexcept;
+
   /// Static callback for a client that did not take a whole frame: closes
   /// the client when its socket took part of it (Delegate-compatible).
   static void tcpClientIncompleteFrameCallback(void* ctx, int clientfd, ssize_t taken) noexcept;
@@ -284,6 +311,7 @@ private:
     std::uint32_t txPipeFull{0};           ///< Frames dropped: TX pipe at capacity.
     std::uint64_t txSocketShort{0};        ///< Frames a client's socket took none or part of.
     std::uint32_t txPartialFrameCloses{0}; ///< Clients closed for a part-written frame.
+    std::uint32_t rxClientsRefused{0};     ///< Clients closed because nothing could read them.
   };
 
   Status status_{Status::SUCCESS};

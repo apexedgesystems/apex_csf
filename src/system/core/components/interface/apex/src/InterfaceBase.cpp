@@ -56,7 +56,11 @@ void InterfaceBase::tcpClientReadableCallback(void* ctx, int clientfd) noexcept 
     const ssize_t NREAD = srv->read(clientfd, rbuf, /*timeout ignored*/ 0, rerr);
     if (NREAD > 0) {
       apex::compat::rospan<std::uint8_t> in{rbuf.data(), static_cast<std::size_t>(NREAD)};
-      iface->processBytesRx(SID, in);
+      if (COMPAT_UNLIKELY(!iface->processBytesRx(SID, clientfd, in))) {
+        ++iface->servers_[SID].rxClientsRefused;
+        srv->closeConnection(clientfd);
+        break;
+      }
     } else {
       // NREAD <= 0: EAGAIN (would block), peer closed, or error - stop draining
       break;
@@ -65,6 +69,11 @@ void InterfaceBase::tcpClientReadableCallback(void* ctx, int clientfd) noexcept 
 
   // Nothing is sent from here. What waits in the transmit pipe is for every client, and
   // pollSockets() flushes it to all of them right after the events of this pass.
+}
+
+void InterfaceBase::tcpClientClosedCallback(void* ctx, int clientfd) noexcept {
+  auto* cbCtx = static_cast<TcpCallbackCtx*>(ctx);
+  cbCtx->iface->clientClosed(cbCtx->serverId, clientfd);
 }
 
 void InterfaceBase::tcpClientIncompleteFrameCallback(void* ctx, int clientfd,
@@ -169,6 +178,8 @@ Status InterfaceBase::configureSockets(const SocketConfiguration& cfg) noexcept 
 
       srvPtr->setOnClientReadable(
           apex::concurrency::Delegate<void, int>{tcpClientReadableCallback, &servers_[i].tcpCbCtx});
+      srvPtr->setOnConnectionClosed(
+          apex::concurrency::Delegate<void, int>{tcpClientClosedCallback, &servers_[i].tcpCbCtx});
       if (componentLog()) {
         componentLog()->info(label(), "TCP server up on " + ep.bindAddress + ":" + PORT_STR);
       }

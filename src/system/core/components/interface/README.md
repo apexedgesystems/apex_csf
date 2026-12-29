@@ -321,14 +321,34 @@ APROTO Packet (14-byte header + payload)
 +--------------------------------------------+
 ```
 
+### Receive Streams
+
+TCP is a byte stream and a frame may arrive in pieces. `ApexInterface`
+keeps what it has read of an unfinished frame apart for each client: every
+client that has sent bytes has a receive stream of its own, with its own
+decoder state and frame storage. One client's unfinished frame is never
+continued by another client's bytes, and several clients may send at once.
+
+A stream is taken at a client's first bytes and freed when its connection
+closes, whichever side closed it. There are `RX_STREAMS_MAX` (8) streams of
+`FRAME_BUFFER_MAX` (8,192) bytes, held in the interface itself, so nothing
+is allocated for a client. A client that sends when every stream is taken
+is closed and counted by `rxClientsRefused()`. A client that only listens
+takes no stream: the limit is on senders, not on connections.
+
+A class that derives from `InterfaceBase` is given the client with each
+read (`processBytesRx(serverId, client, rxData)`) and told when a client's
+connection has closed (`clientClosed(serverId, client)`). Returning false
+from `processBytesRx()` closes the client.
+
 ### System Opcodes (0x0000-0x00FF)
 
-| Opcode | Name       | Description             |
-| ------ | ---------- | ----------------------- |
-| 0x0000 | NOOP       | No operation, ACK only  |
-| 0x0001 | PING       | Echo payload back       |
-| 0x0002 | GET_STATUS | Return interface status |
-| 0x0003 | RESET      | Reset decoder state     |
+| Opcode | Name       | Description                                         |
+| ------ | ---------- | --------------------------------------------------- |
+| 0x0000 | NOOP       | No operation, ACK only                              |
+| 0x0001 | PING       | Echo payload back                                   |
+| 0x0002 | GET_STATUS | Return interface status                             |
+| 0x0003 | RESET      | ACK only: a client's decoder restarts at each frame |
 
 ### Component Routing
 
@@ -424,14 +444,15 @@ iface.configure(tun);  // Creates interface.log
 
 ### 6.2 InterfaceBase
 
-| Method                      | Purpose                          |
-| --------------------------- | -------------------------------- |
-| `configureSockets(cfg)`     | Configure and start servers      |
-| `shutdown()`                | Stop servers, clear queues       |
-| `pollSockets(timeoutMs)`    | Advance all servers' event loops |
-| `pollSocket(id, timeoutMs)` | Advance one server's event loop  |
-| `popRxMessage(id, msg)`     | Pop decoded RX message           |
-| `enqueueTxMessage(id, msg)` | Enqueue TX message               |
+| Method                      | Purpose                             |
+| --------------------------- | ----------------------------------- |
+| `configureSockets(cfg)`     | Configure and start servers         |
+| `shutdown()`                | Stop servers, clear queues          |
+| `pollSockets(timeoutMs)`    | Advance all servers' event loops    |
+| `pollSocket(id, timeoutMs)` | Advance one server's event loop     |
+| `popRxMessage(id, msg)`     | Pop decoded RX message              |
+| `enqueueTxMessage(id, msg)` | Enqueue TX message                  |
+| `rxClientsRefused()`        | Senders closed for want of a stream |
 
 ### 6.3 ApexInterface
 

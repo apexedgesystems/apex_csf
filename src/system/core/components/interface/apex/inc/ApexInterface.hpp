@@ -70,6 +70,12 @@ public:
   /// + CRC (4). With default 4096-byte chunks this is 4124 bytes; 8192 gives headroom.
   static constexpr std::size_t FRAME_BUFFER_MAX = 8192;
 
+  /// How many clients the interface reads commands from at a time. Each has a frame of its
+  /// own in the making, from its first byte until its connection ends; a client that sends
+  /// while this many others have one is closed (rxClientsRefused()). Clients that only
+  /// receive are not counted.
+  static constexpr std::size_t RX_STREAMS_MAX = 8;
+
   ApexInterface() noexcept = default;
 
   ~ApexInterface() override = default;
@@ -261,8 +267,12 @@ public:
                                    apex::compat::rospan<std::uint8_t> payload) noexcept override;
 
 protected:
-  // Decode inbound bytes using configured framing.
-  void processBytesRx(std::uint8_t serverId, apex::compat::rospan<std::uint8_t> rxData) override;
+  // Decode one client's inbound bytes using configured framing.
+  [[nodiscard]] bool processBytesRx(std::uint8_t serverId, int client,
+                                    apex::compat::rospan<std::uint8_t> rxData) override;
+
+  // Free the receive stream of a client whose connection ended.
+  void clientClosed(std::uint8_t serverId, int client) noexcept override;
 
   // Produce encoded bytes using configured framing.
   std::size_t processBytesTx(std::uint8_t serverId,
@@ -337,21 +347,32 @@ private:
   // Active tunables.
   ApexInterfaceTunables tunables_{};
 
-  // Streaming decoder state (one active based on framing selection).
-  struct SlipState {
-    apex::protocols::slip::DecodeState st{};
-    apex::protocols::slip::DecodeConfig cfg{};
-  } slip_{};
+  // Decoder limits, the same for every client (one framing is active by selection).
+  apex::protocols::slip::DecodeConfig slipCfg_{};
+  apex::protocols::cobs::DecodeConfig cobsCfg_{};
 
-  struct CobsState {
-    apex::protocols::cobs::DecodeState st{};
-    apex::protocols::cobs::DecodeConfig cfg{};
-  } cobs_{};
+  // What is read of one client's stream so far: the decoder's state and the frame it is
+  // decoding into. Sized to FRAME_BUFFER_MAX (not GLOBAL_BUFFER_MAX) so decoded APROTO
+  // packets with large payloads (e.g. 4096-byte file chunks + 14-byte header + CRC) fit
+  // without truncation.
+  struct RxStream {
+    bool used{false};
+    int client{0};
+    apex::protocols::slip::DecodeState slip{};
+    apex::protocols::cobs::DecodeState cobs{};
+    alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> frame{};
+  };
 
-  // Reusable scratch buffers for RX and TX paths.
-  // Sized to FRAME_BUFFER_MAX (not GLOBAL_BUFFER_MAX) so decoded APROTO packets with large
-  // payloads (e.g. 4096-byte file chunks + 14-byte header + CRC) fit without truncation.
-  alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> frameBuf_{};
+  /// The stream of a client: its own, or a free one taken for it. Null when every stream
+  /// is another client's.
+  [[nodiscard]] RxStream* rxStreamOf(int client) noexcept;
+
+  std::array<RxStream, RX_STREAMS_MAX> rxStreams_{};
+
+  // Scratch for a response: its payload is put together in the first, the packet encoded
+  // into the second. Neither holds a request, so a response may carry bytes of the request
+  // it answers.
+  alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> responsePayloadBuf_{};
   alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> responseBuf_{};
 
   // Dropped frame tracking for framing error reporting.
