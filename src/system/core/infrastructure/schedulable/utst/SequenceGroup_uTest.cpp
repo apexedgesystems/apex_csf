@@ -6,6 +6,8 @@
  *  - Registry lookup (addTask/getSeqInfo)
  *  - Counter lifecycle (initial value, reset, wrap at maxPhase)
  *  - Cross-thread phase ordering (waitForPhase/advancePhase)
+ *  - A waiter whose phase is late gives its CPU up: the spin before the
+ *    park is bounded in time
  *  - The frame contract at its boundary: a tail-phase waiter that loses
  *    the counter to a wrap completes in the following cycle -- delayed,
  *    never corrupt
@@ -25,13 +27,17 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <thread>
+
+#include <time.h>
 
 using apex::concurrency::DelegateU8;
 using system_core::schedulable::advancePhase;
 using system_core::schedulable::SchedulableTask;
 using system_core::schedulable::SequenceGroup;
 using system_core::schedulable::waitForPhase;
+using system_core::schedulable::wakeWaiters;
 
 namespace {
 
@@ -173,6 +179,111 @@ TEST(SequenceGroupTest, TailWaiterDelayedByWrapCompletesNextCycle) {
   advancePhase(*seq.counter(), seq.maxPhase()); // 2 -> 3
   tail.join();
   EXPECT_TRUE(tailDone.load(std::memory_order_acquire));
+}
+
+/**
+ * @test A waiter whose phase is late stops spinning and sleeps.
+ *
+ * The phase arrives WAIT_MS after the waiter starts. The waiter's own
+ * CPU time over the call is what it spent spinning: the spin's bound,
+ * tens of microseconds, and the cost of going to sleep and waking. A
+ * spin counted in rounds lasts as long as the CPU makes it, and on a
+ * core whose relax takes tens of nanoseconds it burned tens of
+ * milliseconds here. CPU time, not elapsed time, is compared, so a
+ * waiter kept off its CPU by the host does not read as one that spun.
+ */
+TEST(SequenceGroupTest, AWaiterWhosePhaseIsLateSleeps) {
+  constexpr auto WAIT_MS = std::chrono::milliseconds(200);
+  constexpr std::int64_t CPU_LIMIT_NS = 5'000'000;
+  SequenceGroup seq(2);
+
+  std::atomic<std::int64_t> cpuNs{-1};
+  std::atomic<bool> waiting{false};
+  std::thread waiter([&]() {
+    const auto CPU_NOW = []() {
+      timespec ts{};
+      ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+    };
+    const std::int64_t BEFORE = CPU_NOW();
+    waiting.store(true, std::memory_order_release);
+    EXPECT_TRUE(waitForPhase(*seq.counter(), 2));
+    cpuNs.store(CPU_NOW() - BEFORE, std::memory_order_release);
+  });
+
+  while (!waiting.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(WAIT_MS);
+  EXPECT_EQ(cpuNs.load(std::memory_order_acquire), -1) << "the waiter returned before its phase";
+  advancePhase(*seq.counter(), seq.maxPhase()); // 1 -> 2
+  waiter.join();
+
+  EXPECT_GE(cpuNs.load(std::memory_order_acquire), 0);
+  EXPECT_LT(cpuNs.load(std::memory_order_acquire), CPU_LIMIT_NS);
+}
+
+/**
+ * @test No advance is lost on a waiter that is on its way to sleep.
+ *
+ * advancePhase() makes its wake call only when a waiter is counted
+ * asleep, and the waiter counts itself before it reads the counter for
+ * the last time. The window between is where a wake could be lost: the
+ * waiter would sleep on a phase that has already come. Each round holds
+ * the phase back for a time swept across the spin's bound, 10 to 30 us,
+ * so that advances land before the waiter leaves its spin, while it
+ * goes to sleep and after it sleeps. A waiter still waiting after two
+ * seconds is counted as stranded and released by hand, so a lost wake
+ * fails the case instead of hanging it.
+ */
+TEST(SequenceGroupTest, AnAdvanceRacingTheParkWakesTheWaiter) {
+  constexpr int ROUNDS = 4000;
+  constexpr auto STRANDED_AFTER = std::chrono::seconds(2);
+  std::atomic<int> counter{1};
+  std::atomic<int> roundsDone{0};
+  std::atomic<bool> giveUp{false};
+
+  std::thread waiter([&]() {
+    for (int r = 0; r < ROUNDS; ++r) {
+      // Round r's phase is r + 2: the counter after r + 1 advances.
+      if (!waitForPhase(counter, r + 2, &giveUp)) {
+        return;
+      }
+      roundsDone.store(r + 1, std::memory_order_release);
+    }
+  });
+
+  int stranded = 0;
+  for (int r = 0; r < ROUNDS && stranded == 0; ++r) {
+    const std::uint64_t HOLD_NS = 10'000U + static_cast<std::uint64_t>(r % 400) * 50U;
+    const std::uint64_t HELD_FROM = apex::helpers::cpu::getMonotonicNs();
+    while (apex::helpers::cpu::getMonotonicNs() - HELD_FROM < HOLD_NS) {
+      apex::helpers::cpu::relax();
+    }
+    advancePhase(counter, std::numeric_limits<int>::max());
+
+    const auto DEADLINE = std::chrono::steady_clock::now() + STRANDED_AFTER;
+    while (roundsDone.load(std::memory_order_acquire) != r + 1) {
+      if (std::chrono::steady_clock::now() > DEADLINE) {
+        ++stranded;
+        giveUp.store(true, std::memory_order_release);
+        wakeWaiters(counter);
+        break;
+      }
+      apex::helpers::cpu::relax();
+    }
+  }
+  if (stranded != 0) {
+    // The waiter may be asleep on the value it last read: change it.
+    counter.store(system_core::schedulable::SEQ_SHUTDOWN, std::memory_order_seq_cst);
+    wakeWaiters(counter);
+  }
+  waiter.join();
+
+  EXPECT_EQ(stranded, 0) << "a waiter slept through an advance";
+  EXPECT_EQ(roundsDone.load(std::memory_order_acquire), ROUNDS);
+  EXPECT_EQ(system_core::schedulable::detail::parkedWaiters.value.load(std::memory_order_acquire),
+            0);
 }
 
 /**

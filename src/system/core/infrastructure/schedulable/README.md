@@ -16,7 +16,7 @@ Minimal task abstractions for RT-friendly scheduling. Tasks are lightweight call
 | `SchedulableTask`     | Class          | Concrete task wrapper (~24 bytes)                        | Construction: Yes (two member assigns), Runtime: Yes   |
 | `SchedulableTaskCUDA` | Class          | CUDA-enabled task with stream/event                      | Construction: No, Runtime: Yes (except `waitComplete`) |
 | `TaskFn` (DelegateU8) | Type alias     | Function pointer + void\* context                        | Yes                                                    |
-| `SequenceGroup`       | Class          | Phase-based task sequencing for intra-frame coordination | Config: No (registry map), Wait/advance: Yes           |
+| `SequenceGroup`       | Class          | Phase-based task sequencing for intra-frame coordination | Config: No, Wait: No, Advance: Depends                 |
 | `bindMember`          | Free function  | Zero-cost member function binding                        | Yes (constexpr)                                        |
 | `bindLambda`          | Free function  | Zero-cost stateless lambda binding                       | Yes (constexpr)                                        |
 | `bindFreeFunction`    | Free function  | Zero-cost free function binding                          | Yes (constexpr)                                        |
@@ -208,21 +208,46 @@ public:
   void reset() noexcept;
 };
 
-/// @note RT-safe (worker threads): hybrid spin/park wait on the counter.
+/// @note NOT RT-safe unless the phase has already arrived: hybrid
+/// spin/park wait on the counter, with no deadline.
+/// The spin has a time budget (20 us from its first clock read, looked
+/// at once a round), then the waiter sleeps on the counter, and again
+/// after each wake that finds the phase not yet arrived. No sleep has a
+/// timeout. On Linux with the futex a sleep is one futex wait with no
+/// yield of the CPU on the way to it.
 /// Returns false when the abort flag reads true (scheduler shutdown);
-/// shutdown drives counters to SEQ_SHUTDOWN so parked waiters wake.
+/// shutdown drives counters to SEQ_SHUTDOWN and calls wakeWaiters().
 [[nodiscard]] bool waitForPhase(std::atomic<int>& counter, int expectedPhase,
                                 const std::atomic<bool>* abort = nullptr) noexcept;
 
-/// @note RT-safe (worker threads): CAS advance; wraps to 1 after maxPhase.
+/// @note RT-DEPENDS: CAS advance (wraps to 1 after maxPhase) with no
+/// per-caller retry bound, then one load. While a sequenced waiter of
+/// the process sleeps it also makes one wake call (a futex system call
+/// on Linux).
 void advancePhase(std::atomic<int>& counter, int maxPhase) noexcept;
+
+/// Wakes every waiter asleep on a counter the caller has just changed
+/// without advancePhase(). NOT RT-safe: one wake call, always.
+void wakeWaiters(std::atomic<int>& counter) noexcept;
 ```
 
 Lifetime: the group owns the phase counter; scheduler entries point at
-it, so the group must outlive its registered tasks. Frame contract: a
-sequenced chain must complete within its period -- a tail waiter that
-loses the counter to the cycle wrap completes in the following cycle
-(delayed, never corrupt).
+it, so the group must outlive its registered tasks.
+
+Under the multi-threaded scheduler the phases are an order, and the
+tasks of a group need not share a rate. On each tick the scheduler
+orders the group's tasks it dispatches on that tick: a task waits for
+the lower phases that run with it and for nothing else, so a 1 Hz
+report at a later phase follows the 100 Hz step on the tick they share
+and the step runs unhindered on the others. A task the scheduler could
+not hand to its pool on a tick takes no part in that tick's order.
+
+Frame contract: the tasks of a group dispatched on one tick are meant
+to complete before the group is next due. The multi-threaded scheduler
+holds a group to that: while any of its tasks is still running from an
+earlier tick, none of its tasks is dispatched, and those due are skipped
+and counted. A group that overruns its frame loses runs and is not left
+mid-count.
 
 ---
 

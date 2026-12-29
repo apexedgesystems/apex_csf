@@ -77,11 +77,16 @@ enum class Status : std::uint8_t {
 enum class ExecCommandResult : std::uint8_t {
   DLOPEN_FAILED = ///< Dynamic library open failed.
   static_cast<std::uint8_t>(system_core::system_component::CommandResult::EOE_COMMAND_RESULT),
-  NOT_SWAPPABLE,   ///< Component not locked or identity mismatch.
+  NOT_SWAPPABLE,   ///< Component not locked, identity mismatch, or a hardware model.
   INIT_FAILED,     ///< Component initialization failed after swap.
   TASK_MISMATCH,   ///< New component task count differs from old.
   REGISTRY_FAILED, ///< Registry re-population failed after swap.
   INGEST_HELD,     ///< Refused: SAFE ingest hold (repair TPRMs, then RELOAD_EXECUTIVE).
+  /// Refused: the tasks did not come to rest within the reload's wait,
+  /// or the task thread has ended. Nothing was bound or loaded. What a
+  /// replacement's onBusReady() did before a refused publication is not
+  /// undone.
+  NOT_QUIESCENT,
 };
 
 /* ----------------------------- API ----------------------------- */

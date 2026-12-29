@@ -13,6 +13,10 @@ entry that begins with **Breaking:**.
 
 ### Added
 
+- `sleepEq()` and `wakeAllSleepers()` in `compat_concurrency.hpp` sleep on an
+  atomic and wake its sleepers directly, and `COMPAT_NOINLINE` in
+  `compat_attributes.hpp` keeps a function out of line.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - `MnaSystemSparse` assembles through declared matrix entries and from held
   stamps and can leave the pivot-growth measurement to the solution that is
   relied on, and `CompanionSet` stamps through declared entries.
@@ -138,7 +142,8 @@ entry that begins with **Breaking:**.
   per-task runtime statistics (`GET_TASK_STATS`), host requirements
   (`GET_REQUIREMENTS`) and a task census before the clock starts
   (`--task-census`).
-  ([#130](https://github.com/apexedgesystems/apex_csf/pull/130))
+  ([#130](https://github.com/apexedgesystems/apex_csf/pull/130),
+  [#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - apex_spec_demo: seven spec-defined components covering the model, driver and
   support tiers, TOML and protobuf specs, every field type and every constraint
   kind, with a checkout script.
@@ -307,6 +312,26 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** A `SequenceGroup` counter under the multi-threaded scheduler no
+  longer returns to 1 when a tick's tasks have finished: it is set to 1 at each
+  dispatch and then counts completions. Ask `waitForInFlightTasks()` or
+  `settled()` whether the tasks have finished instead of waiting for the counter
+  to read 1.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- **Breaking:** `PluginLoader::load()` takes a file name with no directory from
+  the working directory, where the dynamic linker searched its library path.
+  Pass the plugin's path where a search was intended.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- **Breaking:** The layouts of system_component, the registry and the scheduler
+  changed, the plugin ABI version is 2, `ApexRegistry::rebindComponent()`
+  replaces `RegistryBase::updateComponent()` and the scheduler's preflight
+  record grows from 16 to 20 bytes. Rebuild C++ consumers and plugins: a plugin
+  built earlier is refused at load.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- **Breaking:** `initComponentLog()` returns whether the log opened, and
+  `ParamBank::apply()` needs a `load()` accepted since the last publish. Check
+  the returned value, and load before each apply.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
   effect from the next step, and the layout and exported symbols of
@@ -550,6 +575,40 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- `waitForPhase()` reduces CPU use while a task waits for its predecessor.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- A sequence group orders its tasks among those dispatched on the same tick, so
+  tasks at different rates are ordered where they meet; a task its pool refuses
+  takes no part, a group still running from an earlier tick is skipped until it
+  has finished, and the ops and HIL demos' components sequence their own tasks.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `RELOAD_LIBRARY` publishes between cycles once every task has settled, rebinds
+  the component's tasks and data or refuses whole, gives the replacement its log
+  and the internal bus, keeps the replaced instance bound, with actions and
+  queued commands held, until the replacement has been told the bus is ready,
+  and on a repeated reload runs the library just uploaded; a hardware model's
+  reload is refused with `NOT_SWAPPABLE`.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `RELOAD_TPRM` loads between cycles once every task has settled, or answers
+  `NOT_QUIESCENT`; spec-generated components keep their running parameters when
+  a reload is refused.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- Shutdown waits for a task that is still running before the scheduler stops, so
+  a task that never returns keeps it waiting; a `RELOAD_EXECUTIVE` during a
+  pause reaches a parked task thread.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- Component bases: the loader opens the file now at its path while a library
+  opened from that path earlier is still loaded, its error text is not read
+  after it is freed, logs open outside a pre-made log tree, the registry
+  refuses a 257th instance, `reset()` empties task tables, and a second
+  `provisionTransport()` keeps the open link.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `apex_ops` keeps a response frame that arrives in the same read as another,
+  and a PING reply's echo is assembled with an overlap-safe copy.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
+- `make release APP=ApexHilDemo` builds its STM32 firmware for the board its
+  manifest names, in that board's own build directory.
+  ([#193](https://github.com/apexedgesystems/apex_csf/pull/193))
 - The gitleaks binary in the lint and dev images is owned by root.
   ([#202](https://github.com/apexedgesystems/apex_csf/pull/202))
 - Firmware releases fail when the build produces no firmware image.
