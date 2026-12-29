@@ -805,6 +805,27 @@ TEST(ActionInterface, LengthsPastTheKeptBytesAreOneLength) {
   EXPECT_EQ(wp.staleTicks, 1U);
 }
 
+/** @test CHANGED reads the target's bytes, up to eight, and does not consult the data type. */
+TEST(ActionInterface, ChangedReadsBytesWhateverTheDataType) {
+  TestBlock block{};
+  ResolverCtx rctx{&block, 8, 0x007800};
+  CommandCtx cctx{};
+  ActionInterface iface = makeTestInterface(rctx, cctx);
+  auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::UINT64, WatchPredicate::CHANGED);
+
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {8, 0, 0}), 0U); // The empty baseline: no change.
+  EXPECT_EQ(wp.lastLen, 8U);
+  block.bytes[8] = 0x5A; // Past the eight bytes a sample keeps.
+  EXPECT_EQ(evaluateSample(iface, block, rctx, {12, 0, 0}), 0U);
+  EXPECT_FALSE(wp.lastResult);
+
+  // One byte is narrower than the data type and is read all the same: another length.
+  rctx.blockSize = 1;
+  EXPECT_EQ(evaluateOnce(iface), 1U);
+  EXPECT_EQ(wp.lastLen, 1U);
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+}
+
 /** @test A datum that is not read leaves the kept sample and its length as they were. */
 TEST(ActionInterface, ShortDatumKeepsTheLengthOfTheStaleBaseline) {
   TestBlock block{};

@@ -89,6 +89,27 @@ ActionInterface makeEngine(ResolverCtx& ctx) noexcept {
   return iface;
 }
 
+/// How many watchpoints of the table have fired a number of times other than `fires`.
+std::size_t watchpointsNotFired(const ActionInterface& iface, std::uint32_t fires) noexcept {
+  std::size_t count = 0;
+  for (const DataWatchpoint& wp : iface.watchpoints) {
+    count += (wp.fireCount != fires) ? 1U : 0U;
+  }
+  return count;
+}
+
+/// After the runs of a case whose whole table watches the float and never fires: every
+/// watchpoint resolved its datum and stayed quiet, and with the float raised over every
+/// threshold the next cycle fires each of them once. A table that refused its datum, or was
+/// not evaluated, is as quiet during the runs and does not fire now.
+void expectQuietTableComparesTheFloat(ResolverCtx& ctx, ActionInterface& iface) {
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+  EXPECT_EQ(watchpointsNotFired(iface, 0), 0U);
+  setFloat(ctx, 1.0e9F);
+  processCycle(iface, iface.stats.totalCycles);
+  EXPECT_EQ(watchpointsNotFired(iface, 1), 0U);
+}
+
 } // namespace
 
 /* ----------------------------- Baseline ----------------------------- */
@@ -147,6 +168,7 @@ PERF_TEST(ActionInterfacePerf, WatchpointsSteadyState) {
 
   std::printf("Watchpoints (no fire): %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
               result.stats.median * 1000.0);
+  expectQuietTableComparesTheFloat(ctx, iface);
 }
 
 /** @brief processCycle with armed watchpoints that fire every cycle. */
@@ -341,6 +363,7 @@ PERF_TEST(ActionInterfacePerf, FullPipeline) {
       "  Bandwidth: %.1f MB/s\n",
       ub::MemoryProfile{sizeof(ActionInterface), sizeof(EngineStats) + 4 * sizeof(DataAction), 0}
           .bandwidthMBs(result.stats.median));
+  expectQuietTableComparesTheFloat(ctx, iface);
 }
 
 /* ----------------------------- Individual Stages ----------------------------- */
@@ -377,6 +400,7 @@ PERF_TEST(ActionInterfacePerf, IsolatedEvaluateWatchpoints) {
 
   std::printf("evaluateWatchpoints: %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
               result.stats.median * 1000.0);
+  expectQuietTableComparesTheFloat(ctx, iface);
 }
 
 /** @brief Isolate tickSequences cost separately from full cycle. */
@@ -523,6 +547,7 @@ PERF_TEST(ActionInterfacePerf, ScaleFullPipeline) {
 
   std::printf("Scale pipeline: %10.0f ops/s  (%.1f ns/call)\n", result.callsPerSecond,
               result.stats.median * 1000.0);
+  expectQuietTableComparesTheFloat(ctx, iface);
 }
 
 /** @brief Catalog lookup latency at 64 and 200 entries. */
@@ -925,6 +950,12 @@ PERF_TEST(ActionInterfacePerf, ScaleCascadingFire) {
   std::printf("  Stats: WP=%u grp=%u steps=%u cmds=%u notifs=%u\n", iface.stats.watchpointsFired,
               iface.stats.groupsFired, iface.stats.sequenceSteps, iface.stats.commandsRouted,
               iface.stats.notificationsInvoked);
+
+  // The priming cycle fired every watchpoint, and so did the second cycle of every pair.
+  const std::uint32_t FIRING_CYCLES = (iface.stats.totalCycles + 1U) / 2U;
+  EXPECT_EQ(iface.stats.resolveFailures, 0U);
+  EXPECT_EQ(watchpointsNotFired(iface, FIRING_CYCLES), 0U);
+  EXPECT_EQ(iface.stats.watchpointsFired, WATCHPOINT_TABLE_SIZE * FIRING_CYCLES);
 }
 
 /* ----------------------------- RTS Trigger Path ----------------------------- */
@@ -1182,6 +1213,80 @@ PERF_TEST(ActionInterfacePerf, WatchFunctionCost) {
   benchFunction("MAGNITUDE_1", WatchFunction::MAGNITUDE, 3.0, 1);
   benchFunction("MAGNITUDE_3", WatchFunction::MAGNITUDE, std::sqrt(50.0), 3);
   benchFunction("CUSTOM", WatchFunction::CUSTOM, 9.0, 1, {squareFn, nullptr});
+}
+
+/* ----------------------------- Byte Predicate Cost ----------------------------- */
+
+/** @brief Full-table cost of the predicates that read bytes: BIT_SET, BIT_CLEAR and CHANGED,
+ *         over one byte and over eight.
+ *
+ * A timed call is two cycles over every watchpoint slot. The first meets a datum every
+ * predicate is true for, so each watchpoint fires. The second meets one every predicate is
+ * false for, which ends the excursion: for the bit predicates the datum is put back, and
+ * for CHANGED it is left alone, so the cycle compares it with the sample the first cycle
+ * kept. After the runs every watchpoint has fired once for each call. A predicate that read
+ * nothing fires never, and a CHANGED that kept no sample stays true and fires once.
+ */
+PERF_TEST(ActionInterfacePerf, BytePredicateCost) {
+  UB_PERF_GUARD(perf);
+
+  std::printf("\n=== Byte Predicate Cost (%zu watchpoints, two cycles a call) ===\n",
+              WATCHPOINT_TABLE_SIZE);
+
+  auto benchPredicate = [&](const char* name, WatchPredicate pred, std::uint8_t bytes) {
+    // The datum every predicate is false for at the start: all bits set for BIT_CLEAR, none
+    // for BIT_SET, and for CHANGED the zeros a watchpoint that has kept no sample compares
+    // with.
+    const std::uint8_t REST = (pred == WatchPredicate::BIT_CLEAR) ? 0xFF : 0x00;
+    const bool KEEPS_THE_DATUM = pred == WatchPredicate::CHANGED;
+
+    ResolverCtx ctx;
+    std::memset(ctx.block.data(), REST, bytes);
+    ActionInterface iface = makeEngine(ctx);
+    for (std::size_t i = 0; i < WATCHPOINT_TABLE_SIZE; ++i) {
+      auto& wp = iface.watchpoints[i];
+      wp.watchpointId = static_cast<std::uint16_t>(i + 1);
+      wp.eventId = static_cast<std::uint16_t>(i + 1);
+      wp.target = {0x007800, DataCategory::OUTPUT, 0, bytes};
+      wp.predicate = pred;
+      wp.dataType = (bytes == 1) ? WatchDataType::UINT8 : WatchDataType::UINT64;
+      wp.threshold.fill(0xFF); // The mask of the bit predicates: every bit of every byte.
+      wp.armed = true;
+    }
+    rebuildWatchpointIndex(iface);
+    rebuildEventIndex(iface);
+    processCycle(iface, 0); // Prime: every predicate false, nothing fires.
+
+    std::uint8_t datum = static_cast<std::uint8_t>(~REST);
+    auto result = perf.throughputLoop(
+        [&] {
+          std::memset(ctx.block.data(), datum, bytes);
+          processCycle(iface, iface.stats.totalCycles);
+          if (KEEPS_THE_DATUM) {
+            datum = static_cast<std::uint8_t>(~datum); // The next call's datum is another.
+          } else {
+            std::memset(ctx.block.data(), REST, bytes);
+          }
+          processCycle(iface, iface.stats.totalCycles);
+        },
+        name);
+    std::printf("  %-12s: %10.0f ops/s  (%.1f ns/pair)\n", name, result.callsPerSecond,
+                result.stats.median * 1000.0);
+
+    // One priming cycle, then two for each call.
+    const std::uint32_t CALLS = (iface.stats.totalCycles - 1U) / 2U;
+    EXPECT_GT(CALLS, 0U) << name;
+    EXPECT_EQ(iface.stats.resolveFailures, 0U) << name;
+    EXPECT_EQ(watchpointsNotFired(iface, CALLS), 0U) << name;
+    EXPECT_EQ(iface.stats.watchpointsFired, WATCHPOINT_TABLE_SIZE * CALLS) << name;
+  };
+
+  benchPredicate("BIT_SET_1", WatchPredicate::BIT_SET, 1);
+  benchPredicate("BIT_SET_8", WatchPredicate::BIT_SET, 8);
+  benchPredicate("BIT_CLEAR_1", WatchPredicate::BIT_CLEAR, 1);
+  benchPredicate("BIT_CLEAR_8", WatchPredicate::BIT_CLEAR, 8);
+  benchPredicate("CHANGED_1", WatchPredicate::CHANGED, 1);
+  benchPredicate("CHANGED_8", WatchPredicate::CHANGED, 8);
 }
 
 /* ----------------------------- Computed Function Cascade ----------------------------- */
