@@ -69,8 +69,9 @@ services:
 
   # Lint image: toolkeeper and the tools toolkeeper.toml names, with make and
   # no C++ or CUDA compiler stack. toolkeeper writes its Dockerfile from that
-  # manifest. The image holds no user of its own, so the container runs as
-  # the host's ids and keeps what the tools cache under /tmp.
+  # manifest. The image's own user is 1000:1000; the container runs as the
+  # host's ids, so a fix writes files the caller owns, and keeps what the
+  # tools cache under /tmp.
   # The CI lint job runs `make format-check` and `make gitleaks` here.
   lint:
     <<: *common

@@ -545,18 +545,18 @@ RUN git init -q /tmp/bloaty && \
 # ------------------------------------------------------------------------------
 # Format tools and the secret scanner (the lint image's)
 # ------------------------------------------------------------------------------
-# toolkeeper and what docker/toolkeeper.Dockerfile installed for it: the
-# executables it copied, node with the node tools' packages, and the Python
-# environment that holds the Python tools. Copied from the lint image, so the
-# dev shell and the CI lint job run the same files at the versions
-# toolkeeper.toml names. clang-format, cargo fmt and cppcheck are this
-# image's own: the compilers' release line, the toolchain's Rust and the
-# distro package.
-COPY --from=format-tools /usr/local/bin/toolkeeper /usr/local/bin/hadolint /usr/local/bin/shfmt \
-     /usr/local/bin/shellcheck /usr/local/bin/gitleaks /usr/local/bin/node /usr/local/bin/
-COPY --from=format-tools /opt/node /opt/node
-COPY --from=format-tools /opt/toolkeeper /opt/toolkeeper
-ENV PATH="${PATH}:/opt/toolkeeper/bin:/opt/node/bin"
+# toolkeeper and what docker/toolkeeper.Dockerfile installed for it under
+# /opt/toolkeeper: the executables it copied, the Python environment that
+# holds the Python tools, and node with the node tools' packages. Copied from
+# the lint image, so the dev shell and the CI lint job run the same files at
+# the versions toolkeeper.toml names. clang-format, cargo fmt and cppcheck
+# are this image's own: the compilers' release line, the toolchain's Rust and
+# the distro package. So the lint image's Rust toolchain is not copied, and
+# its apt.sh is not run.
+COPY --from=format-tools /opt/toolkeeper/bin /opt/toolkeeper/bin
+COPY --from=format-tools /opt/toolkeeper/python /opt/toolkeeper/python
+COPY --from=format-tools /opt/toolkeeper/node /opt/toolkeeper/node
+ENV PATH="/opt/toolkeeper/bin:${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
 RUN toolkeeper --version && node --version && black --version && cmake-format --version
 
 # ------------------------------------------------------------------------------

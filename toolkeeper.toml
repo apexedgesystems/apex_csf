@@ -26,13 +26,13 @@ pre-commit = "commit"
 # The lint image: docker/toolkeeper.Dockerfile, which the `lint` compose
 # service builds and the dev image copies its format tools from. make is what
 # the checks are started through inside it. toolkeeper is built into the
-# image from this commit of its repository.
+# image from this commit of its repository, the one tagged v0.2.0.
 [image]
 name           = "apex.lint"
 dir            = "docker"
 node           = "26.13.0-bookworm-slim"
 packages       = ["make"]
-toolkeeper_rev = "ecde814815446209683e8abe40493b0073ce81b8"
+toolkeeper_rev = "524733ff98183ddfabacd7b05b4a50ec6d2f9578"
 
 # --- Formatters and linters (catalogue tools, run on files) --------------
 
@@ -177,8 +177,10 @@ tiers = ["commit", "format"]
 run   = "toolkeeper image --check"
 tiers = ["commit", "format"]
 
-# Formats TOML where taplo is installed, and passes where it is not.
-[tool.taplo]
+# Formats TOML where taplo is installed, and passes where it is not. No image
+# installs it: the entry is this project's command and not toolkeeper's
+# catalogue tool of that name, which the lint image would install and run.
+[tool.taplo-local]
 files = ["*.toml"]
 run   = ["sh", "-c", 'command -v taplo >/dev/null 2>&1 || { echo "taplo not found, skipping"; exit 0; }; taplo fmt --check "$@"', "taplo", "{files}"]
 fix   = ["-c", 'command -v taplo >/dev/null 2>&1 || { echo "taplo not found, skipping"; exit 0; }; taplo fmt "$@"', "taplo", "{files}"]
