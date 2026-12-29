@@ -1,8 +1,12 @@
-#ifndef APEX_MOSFETLEVEL2_HPP
-#define APEX_MOSFETLEVEL2_HPP
+#ifndef APEX_REDUCEDMOSFETLEVEL2_HPP
+#define APEX_REDUCEDMOSFETLEVEL2_HPP
 /**
- * @file MosfetLevel2.hpp
- * @brief SPICE Level 2 MOSFET model with geometry-dependent effects.
+ * @file ReducedMosfetLevel2.hpp
+ * @brief Reduced MOSFET model with geometry-dependent effects.
+ *
+ * Not the SPICE Level 2 model: it has effects of that model's kind in
+ * simpler forms and takes none of a SPICE card's parameters. The 4004
+ * grid's physics tests compare its second level against it.
  *
  * Extends Level 1 (Shichman-Hodges) with:
  * - Geometry effects: Width (W), Length (L), channel width modulation
@@ -30,18 +34,18 @@
 #include <algorithm>
 #include <cmath>
 
-namespace sim::electronics::devices::nonlinear {
+namespace sim::electronics::chips::intel4004 {
 
 using algorithms::mna::MnaSystem;
 using algorithms::mna::NetID;
 
 /**
- * @brief SPICE Level 2 MOSFET parameters.
+ * @brief Parameters of the reduced Level 2 model.
  *
  * Physical and geometric parameters for N-channel or P-channel MOSFET.
  * Default values represent a typical N-channel MOSFET at room temperature.
  */
-struct MosfetLevel2Params {
+struct ReducedMosfetLevel2Params {
   // Basic parameters (Level 1)
   double Kp = 100e-6;   ///< Process transconductance (A/V^2), mu * Cox
   double Vth0 = 0.7;    ///< Zero-bias threshold voltage (V)
@@ -67,7 +71,7 @@ struct MosfetLevel2Params {
 };
 
 /**
- * @brief SPICE Level 2 MOSFET model.
+ * @brief Reduced Level 2 MOSFET model.
  *
  * Provides I-V characteristics and derivatives for use with Newton-Raphson
  * nonlinear solver. Includes geometry, mobility, velocity saturation, and
@@ -75,20 +79,20 @@ struct MosfetLevel2Params {
  *
  * Usage:
  * @code
- * MosfetLevel2Params params{
+ * ReducedMosfetLevel2Params params{
  *   .Kp = 200e-6, .Vth0 = 0.5, .W = 20e-6, .L = 0.5e-6
  * };
  *
  * // Operating point
  * double vgs = 2.0, vds = 3.0, vbs = 0.0;
- * double id = MosfetLevel2::current(vgs, vds, vbs, params);
+ * double id = ReducedMosfetLevel2::current(vgs, vds, vbs, params);
  *
  * // Stamp into MNA system
- * MosfetLevel2::stamp(mna, drainNet, gateNet, sourceNet, bulkNet,
+ * ReducedMosfetLevel2::stamp(mna, drainNet, gateNet, sourceNet, bulkNet,
  *                     vgs, vds, vbs, params);
  * @endcode
  */
-struct MosfetLevel2 {
+struct ReducedMosfetLevel2 {
   /**
    * @brief Compute threshold voltage with body effect.
    *
@@ -101,7 +105,7 @@ struct MosfetLevel2 {
    * @note RT-safe (no allocations, pure math).
    */
   [[nodiscard]] static double thresholdVoltage(double vbs,
-                                               const MosfetLevel2Params& params) noexcept {
+                                               const ReducedMosfetLevel2Params& params) noexcept {
     // Body effect: Vth increases with reverse bulk-source bias
     const double VSB = -vbs; // Source-bulk voltage (typically positive)
     if (VSB <= 0.0) {
@@ -125,7 +129,7 @@ struct MosfetLevel2 {
    * @note RT-safe (no allocations, pure math).
    */
   [[nodiscard]] static double mobilityFactor(double vgs, double vth,
-                                             const MosfetLevel2Params& params) noexcept {
+                                             const ReducedMosfetLevel2Params& params) noexcept {
     const double VGST = vgs - vth;
     if (VGST <= 0.0) {
       return 1.0;
@@ -145,8 +149,8 @@ struct MosfetLevel2 {
    *
    * @note RT-safe (no allocations, pure math).
    */
-  [[nodiscard]] static double drainSaturationVoltage(double vgs, double vth,
-                                                     const MosfetLevel2Params& params) noexcept {
+  [[nodiscard]] static double
+  drainSaturationVoltage(double vgs, double vth, const ReducedMosfetLevel2Params& params) noexcept {
     const double VGST = vgs - vth;
     if (VGST <= 0.0) {
       return 0.0;
@@ -185,7 +189,7 @@ struct MosfetLevel2 {
    * @note RT-safe (no allocations, pure math).
    */
   [[nodiscard]] static double current(double vgs, double vds, double vbs,
-                                      const MosfetLevel2Params& params) noexcept {
+                                      const ReducedMosfetLevel2Params& params) noexcept {
     const double VTH = thresholdVoltage(vbs, params);
     const double SLOPE_V = params.n_sub * params.Vt;
     const double VON = VTH + SLOPE_V;
@@ -224,7 +228,7 @@ struct MosfetLevel2 {
    * @note RT-safe (no allocations, pure math).
    */
   [[nodiscard]] static double transconductance(double vgs, double vds, double vbs,
-                                               const MosfetLevel2Params& params) noexcept {
+                                               const ReducedMosfetLevel2Params& params) noexcept {
     // Numerical derivative for complex Level 2 model
     constexpr double DV = 1e-8;
     const double I1 = current(vgs - DV, vds, vbs, params);
@@ -244,7 +248,7 @@ struct MosfetLevel2 {
    * @note RT-safe (no allocations, pure math).
    */
   [[nodiscard]] static double outputConductance(double vgs, double vds, double vbs,
-                                                const MosfetLevel2Params& params) noexcept {
+                                                const ReducedMosfetLevel2Params& params) noexcept {
     // Numerical derivative
     constexpr double DV = 1e-8;
     const double I1 = current(vgs, vds - DV, vbs, params);
@@ -263,8 +267,9 @@ struct MosfetLevel2 {
    *
    * @note RT-safe (no allocations, pure math).
    */
-  [[nodiscard]] static double bulkTransconductance(double vgs, double vds, double vbs,
-                                                   const MosfetLevel2Params& params) noexcept {
+  [[nodiscard]] static double
+  bulkTransconductance(double vgs, double vds, double vbs,
+                       const ReducedMosfetLevel2Params& params) noexcept {
     // Numerical derivative
     constexpr double DV = 1e-8;
     const double I1 = current(vgs, vds, vbs - DV, params);
@@ -291,7 +296,7 @@ struct MosfetLevel2 {
    * @note RT-safe (stamps into pre-allocated matrix/vector).
    */
   static void stamp(MnaSystem& mna, NetID drainNet, NetID gateNet, NetID sourceNet, NetID bulkNet,
-                    double vgs, double vds, double vbs, const MosfetLevel2Params& params) {
+                    double vgs, double vds, double vbs, const ReducedMosfetLevel2Params& params) {
     const double ID = current(vgs, vds, vbs, params);
     const double GM = transconductance(vgs, vds, vbs, params);
     const double GDS = outputConductance(vgs, vds, vbs, params);
@@ -314,6 +319,6 @@ struct MosfetLevel2 {
   }
 };
 
-} // namespace sim::electronics::devices::nonlinear
+} // namespace sim::electronics::chips::intel4004
 
-#endif // APEX_MOSFETLEVEL2_HPP
+#endif // APEX_REDUCEDMOSFETLEVEL2_HPP

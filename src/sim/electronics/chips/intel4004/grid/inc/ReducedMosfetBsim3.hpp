@@ -1,8 +1,12 @@
-#ifndef APEX_MOSFETBSIM3_HPP
-#define APEX_MOSFETBSIM3_HPP
+#ifndef APEX_REDUCEDMOSFETBSIM3_HPP
+#define APEX_REDUCEDMOSFETBSIM3_HPP
 /**
- * @file MosfetBsim3.hpp
- * @brief BSIM3v3 MOSFET model.
+ * @file ReducedMosfetBsim3.hpp
+ * @brief Minimal MOSFET model after BSIM3, for the 4004 grid's latch core.
+ *
+ * Not the BSIM3v3 model: it keeps that model's smooth overdrive and a few
+ * of its effects in simple forms, and takes none of a BSIM3 card's
+ * parameters.
  *
  * BSIM3 is the industry-standard MOSFET model for sub-micron processes
  * since 1996. Unlike Shichman-Hodges (Level 1) or SPICE Level 2 -- both
@@ -53,7 +57,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace sim::electronics::devices::nonlinear {
+namespace sim::electronics::chips::intel4004 {
 
 using algorithms::mna::MnaSystem;
 using algorithms::mna::NetID;
@@ -68,7 +72,7 @@ using algorithms::mna::NetID;
  * Defaults are calibrated for the Intel 4004's PMOS process (10 um,
  * 1971). For other processes, override per-device.
  */
-struct MosfetBsim3Params {
+struct ReducedMosfetBsim3Params {
   // Basic transconductance / threshold
   double Kp = 5e-3;     ///< Process transconductance (A/V^2), mu*Cox
   double Vth0 = 1.17;   ///< Zero-bias threshold voltage (V)
@@ -118,19 +122,19 @@ struct MosfetBsim3Params {
  * @brief BSIM3v3 MOSFET model (minimal).
  *
  * Provides id / gm / gds / gmb for the Newton-Raphson stamp. Mirrors
- * the API of MosfetLevel1 / MosfetLevel2 so callers can swap models
+ * the API of MosfetLevel1 / ReducedMosfetLevel2 so callers can swap models
  * per-transistor without touching the MNA framework.
  *
  * Usage:
  * @code
- * MosfetBsim3Params params{ .Kp = 5e-3, .Vth0 = 1.17, .W = 3.23, .L = 1.0 };
+ * ReducedMosfetBsim3Params params{ .Kp = 5e-3, .Vth0 = 1.17, .W = 3.23, .L = 1.0 };
  * double vgs = 1.5, vds = 2.0, vbs = 0.0;
- * double id  = MosfetBsim3::current(vgs, vds, vbs, params);
- * double gm  = MosfetBsim3::transconductance(vgs, vds, vbs, params);
- * double gds = MosfetBsim3::outputConductance(vgs, vds, vbs, params);
+ * double id  = ReducedMosfetBsim3::current(vgs, vds, vbs, params);
+ * double gm  = ReducedMosfetBsim3::transconductance(vgs, vds, vbs, params);
+ * double gds = ReducedMosfetBsim3::outputConductance(vgs, vds, vbs, params);
  * @endcode
  */
-struct MosfetBsim3 {
+struct ReducedMosfetBsim3 {
   /* ----------------------------- Threshold voltage ----------------------------- */
 
   /**
@@ -144,7 +148,7 @@ struct MosfetBsim3 {
    * @return Effective threshold voltage (V).
    */
   [[nodiscard]] static double thresholdVoltage(double vds, double vbs,
-                                               const MosfetBsim3Params& p) noexcept {
+                                               const ReducedMosfetBsim3Params& p) noexcept {
     double vth = p.Vth0;
     // Body effect.
     const double PHI_MINUS_VBS = std::max(p.phi - vbs, 1e-12);
@@ -169,7 +173,8 @@ struct MosfetBsim3 {
    * latch feedback core a continuous derivative across the operating
    * point (Shichman-Hodges has a derivative discontinuity at Vth).
    */
-  [[nodiscard]] static double vgstEff(double vgs, double vth, const MosfetBsim3Params& p) noexcept {
+  [[nodiscard]] static double vgstEff(double vgs, double vth,
+                                      const ReducedMosfetBsim3Params& p) noexcept {
     const double N_VT = p.n_factor * p.Vt;
     const double x = (vgs - vth) / N_VT;
     // log1p / expm1 + clamp to avoid overflow at large positive x.
@@ -192,7 +197,7 @@ struct MosfetBsim3 {
    * Approaches 1 in strong inversion, 0 in weak.
    */
   [[nodiscard]] static double dVgstEff_dVgs(double vgs, double vth,
-                                            const MosfetBsim3Params& p) noexcept {
+                                            const ReducedMosfetBsim3Params& p) noexcept {
     const double N_VT = p.n_factor * p.Vt;
     const double x = (vgs - vth) / N_VT;
     if (x > 50.0)
@@ -219,7 +224,7 @@ struct MosfetBsim3 {
    * weak inv -> 2*Vt.
    */
   [[nodiscard]] static double saturationVoltage(double vgstEffVal,
-                                                const MosfetBsim3Params& p) noexcept {
+                                                const ReducedMosfetBsim3Params& p) noexcept {
     const double FLOOR2VT = 2.0 * p.Vt;
     return std::sqrt(vgstEffVal * vgstEffVal + FLOOR2VT * FLOOR2VT);
   }
@@ -234,7 +239,7 @@ struct MosfetBsim3 {
    * (and analytically differentiable) transition.
    */
   [[nodiscard]] static double vdsEff(double vds, double vdsat,
-                                     const MosfetBsim3Params& p) noexcept {
+                                     const ReducedMosfetBsim3Params& p) noexcept {
     const double DLT = std::max(p.delta, 1e-9);
     const double A = vdsat - vds - DLT;
     const double R = std::sqrt(A * A + 4.0 * DLT * std::max(vdsat, 1e-12));
@@ -253,7 +258,7 @@ struct MosfetBsim3 {
    * minor at 4004 operating voltages but included for completeness.
    */
   [[nodiscard]] static double mobilityFactor(double vgstEffVal,
-                                             const MosfetBsim3Params& p) noexcept {
+                                             const ReducedMosfetBsim3Params& p) noexcept {
     const double E = (vgstEffVal + 2.0 * p.Vt) / p.tox;
     return 1.0 / (1.0 + p.ua * E + p.ub * E * E);
   }
@@ -274,7 +279,7 @@ struct MosfetBsim3 {
    * small but non-zero, so the formula remains well-defined.
    */
   [[nodiscard]] static double current(double vgs, double vds, double vbs,
-                                      const MosfetBsim3Params& p) noexcept {
+                                      const ReducedMosfetBsim3Params& p) noexcept {
     const double VTH = thresholdVoltage(vds, vbs, p);
     const double VGST_EFF_VAL = vgstEff(vgs, VTH, p);
     if (VGST_EFF_VAL <= 0.0) {
@@ -317,7 +322,7 @@ struct MosfetBsim3 {
    * @brief gm = dId / dVgs via central-difference numerical differentiation.
    */
   [[nodiscard]] static double transconductance(double vgs, double vds, double vbs,
-                                               const MosfetBsim3Params& p) noexcept {
+                                               const ReducedMosfetBsim3Params& p) noexcept {
     constexpr double DV = 1e-6;
     return (current(vgs + DV, vds, vbs, p) - current(vgs - DV, vds, vbs, p)) / (2.0 * DV);
   }
@@ -326,7 +331,7 @@ struct MosfetBsim3 {
    * @brief gds = dId / dVds via numerical differentiation.
    */
   [[nodiscard]] static double outputConductance(double vgs, double vds, double vbs,
-                                                const MosfetBsim3Params& p) noexcept {
+                                                const ReducedMosfetBsim3Params& p) noexcept {
     constexpr double DV = 1e-6;
     return (current(vgs, vds + DV, vbs, p) - current(vgs, vds - DV, vbs, p)) / (2.0 * DV);
   }
@@ -335,7 +340,7 @@ struct MosfetBsim3 {
    * @brief gmb = dId / dVbs via numerical differentiation (body transconductance).
    */
   [[nodiscard]] static double bodyTransconductance(double vgs, double vds, double vbs,
-                                                   const MosfetBsim3Params& p) noexcept {
+                                                   const ReducedMosfetBsim3Params& p) noexcept {
     constexpr double DV = 1e-6;
     return (current(vgs, vds, vbs + DV, p) - current(vgs, vds, vbs - DV, p)) / (2.0 * DV);
   }
@@ -390,14 +395,14 @@ struct MosfetBsim3 {
   };
 
   /// Oxide capacitance density (F/m^2): Cox = eps_ox / tox.
-  [[nodiscard]] static double oxideCapDensity(const MosfetBsim3Params& p) noexcept {
+  [[nodiscard]] static double oxideCapDensity(const ReducedMosfetBsim3Params& p) noexcept {
     constexpr double EPS_OX = 3.45e-11; // F/m, thermal SiO2
     return EPS_OX / std::max(p.tox, 1e-12);
   }
 
   /// Meyer intrinsic + overlap capacitances at the given bias.
   [[nodiscard]] static MeyerCaps meyerCapacitances(double vgs, double vds, double vbs,
-                                                   const MosfetBsim3Params& p) noexcept {
+                                                   const ReducedMosfetBsim3Params& p) noexcept {
     const double Cox = oxideCapDensity(p);
     const double CoxWL = Cox * p.W * p.L;
     const double Cov = Cox * p.W * p.Lov;
@@ -440,7 +445,7 @@ struct MosfetBsim3 {
    *        NR stamp inner loop.
    */
   [[nodiscard]] static StampValues stampValues(double vgs, double vds, double vbs,
-                                               const MosfetBsim3Params& p) noexcept {
+                                               const ReducedMosfetBsim3Params& p) noexcept {
     // Skip body transconductance (gmb) by default. Every current
     // production caller uses vbs=0 and reads only id, gm, gds, so gmb
     // is left at 0 (struct shape preserved). Eliminating the central-
@@ -457,13 +462,14 @@ struct MosfetBsim3 {
   /// caller actually needs dId/dVbs (analog circuits with non-zero
   /// body bias). Adds 2 current() central-diff evaluations relative to
   /// `stampValues`.
-  [[nodiscard]] static StampValues stampValuesWithBodyEffect(double vgs, double vds, double vbs,
-                                                             const MosfetBsim3Params& p) noexcept {
+  [[nodiscard]] static StampValues
+  stampValuesWithBodyEffect(double vgs, double vds, double vbs,
+                            const ReducedMosfetBsim3Params& p) noexcept {
     return {current(vgs, vds, vbs, p), transconductance(vgs, vds, vbs, p),
             outputConductance(vgs, vds, vbs, p), bodyTransconductance(vgs, vds, vbs, p)};
   }
 };
 
-} // namespace sim::electronics::devices::nonlinear
+} // namespace sim::electronics::chips::intel4004
 
-#endif // APEX_MOSFETBSIM3_HPP
+#endif // APEX_REDUCEDMOSFETBSIM3_HPP

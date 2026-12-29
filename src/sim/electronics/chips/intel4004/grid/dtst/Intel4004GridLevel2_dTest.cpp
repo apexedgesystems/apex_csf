@@ -14,7 +14,7 @@
  * Manual execution only (per dtst convention; tests run 50-70 seconds each).
  */
 
-#include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
+#include "src/sim/electronics/chips/intel4004/grid/inc/ReducedMosfetBsim3.hpp"
 #include "src/sim/electronics/chips/intel4004/behavioral/inc/Intel4004Cpu.hpp"
 #include "src/sim/electronics/chips/intel4004/grid/inc/Intel4004GridLevel2.hpp"
 #include "src/sim/electronics/chips/intel4004/netlist/inc/SpiceNetlistParser.hpp"
@@ -65,8 +65,7 @@ TEST(Intel4004L2Test, ConstructionIsIndependent) {
   EXPECT_NEAR(grid.gminDriven_, 1e-12, 1e-15);
 
   // BSIM3 latch params: n_factor=2.5 lands in the >100 mV overdrive
-  // regime per MosfetBsim3Probe.NFactorSweep with the multiplicative
-  // weak-inv-correct I-V formula.
+  // regime with the multiplicative weak-inv-correct I-V formula.
   EXPECT_NEAR(grid.bsim3LatchParams_.n_factor, 2.5, 1e-9);
   EXPECT_NEAR(grid.bsim3LatchParams_.Vth0, Intel4004GridLevel2::VTH_ENH, 1e-9);
 }
@@ -139,7 +138,7 @@ TEST(Intel4004L2Test, SimulateConvergesWithOverlayOff) {
 
 /**
  * @test L2's latch hook produces the same (id, gm, gds) as a direct
- * MosfetBsim3::stampValues call with matching parameters.
+ * ReducedMosfetBsim3::stampValues call with matching parameters.
  *
  * This is the "we wired it correctly" proof: it doesn't depend on
  * full-circuit convergence, only on the L2 hook delegating to the
@@ -163,12 +162,12 @@ TEST(Intel4004L2Test, LatchStampDelegatesToBsim3) {
   //   Gate = LOW (0V), Source = VDD (5V) -> VSG = 5V, well above Vth.
   //   Drain at VOL = 1.20V -> VSD = 3.80V (saturation).
   // This is the "should be ON" case for an enhancement PMOS.
-  using sim::electronics::devices::nonlinear::MosfetBsim3;
-  using sim::electronics::devices::nonlinear::MosfetBsim3Params;
-  MosfetBsim3Params bp = grid.bsim3LatchParams_;
+  using sim::electronics::chips::intel4004::ReducedMosfetBsim3;
+  using sim::electronics::chips::intel4004::ReducedMosfetBsim3Params;
+  ReducedMosfetBsim3Params bp = grid.bsim3LatchParams_;
   bp.Kp = Intel4004GridLevel2::KP_PROCESS * Intel4004GridLevel2::WL_ENHANCEMENT_LOGIC;
-  const auto SV = MosfetBsim3::stampValues(/*vgs=*/5.0, /*vds=*/3.8,
-                                           /*vbs=*/0.0, bp);
+  const auto SV = ReducedMosfetBsim3::stampValues(/*vgs=*/5.0, /*vds=*/3.8,
+                                                  /*vbs=*/0.0, bp);
   EXPECT_GT(SV.id, 0.0) << "Strong inversion should give positive Id";
   EXPECT_GT(SV.gm, 0.0) << "Strong inversion should give positive gm";
   EXPECT_GT(SV.gds, 0.0) << "Channel-length modulation -> positive gds";

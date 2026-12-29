@@ -12,9 +12,9 @@
  */
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
-#include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
+#include "src/sim/electronics/chips/intel4004/grid/inc/ReducedMosfetBsim3.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel1.hpp"
-#include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel2.hpp"
+#include "src/sim/electronics/chips/intel4004/grid/inc/ReducedMosfetLevel2.hpp"
 
 #include <gtest/gtest.h>
 
@@ -26,12 +26,12 @@
 
 using sim::electronics::algorithms::mna::MnaSystemSparse;
 using sim::electronics::algorithms::mna::NetID;
-using sim::electronics::devices::nonlinear::MosfetBsim3;
-using sim::electronics::devices::nonlinear::MosfetBsim3Params;
+using sim::electronics::chips::intel4004::ReducedMosfetBsim3;
+using sim::electronics::chips::intel4004::ReducedMosfetBsim3Params;
+using sim::electronics::chips::intel4004::ReducedMosfetLevel2;
+using sim::electronics::chips::intel4004::ReducedMosfetLevel2Params;
 using sim::electronics::devices::nonlinear::MosfetLevel1;
 using sim::electronics::devices::nonlinear::MosfetLevel1Params;
-using sim::electronics::devices::nonlinear::MosfetLevel2;
-using sim::electronics::devices::nonlinear::MosfetLevel2Params;
 
 // 4004 calibrated parameters, matching `Level1Physics_uTest.cpp`.
 constexpr double KP = 5e-3;
@@ -42,12 +42,12 @@ constexpr double VDD = 5.0;
 constexpr double WL_DEP = 0.10;
 constexpr double WL_ENH = 3.23;
 
-// Build MosfetLevel2 params from the 4004 calibration. The Level 2
+// Build ReducedMosfetLevel2 params from the 4004 calibration. The Level 2
 // model expects geometry (W, L) separately from Kp; collapse W/L
 // into Kp directly by setting W=WL, L=1 so Kp_eff = Kp * WL.
 // This matches Level 1's `Kp = KP_PROCESS * (W/L)` semantics.
-MosfetLevel2Params makeL2Params(double kpScaled, double vth) {
-  MosfetLevel2Params p;
+ReducedMosfetLevel2Params makeL2Params(double kpScaled, double vth) {
+  ReducedMosfetLevel2Params p;
   p.Kp = kpScaled; // Already includes the W/L factor
   p.W = 1.0;       // Geometry collapsed into Kp
   p.L = 1.0;
@@ -62,8 +62,8 @@ MosfetLevel2Params makeL2Params(double kpScaled, double vth) {
   return p;
 }
 
-// Stamp a PMOS using `MosfetLevel2`. Mirrors the `stampPmos` from
-// Level1Physics_uTest.cpp with two changes: it uses the MosfetLevel2
+// Stamp a PMOS using `ReducedMosfetLevel2`. Mirrors the `stampPmos` from
+// Level1Physics_uTest.cpp with two changes: it uses the ReducedMosfetLevel2
 // API (which includes subthreshold) and pins VBS to 0.
 void stampPmosL2(MnaSystemSparse& mna, NetID drain, NetID gate, NetID source,
                  const std::vector<double>& V, double kpScaled, double vth) {
@@ -80,15 +80,15 @@ void stampPmosL2(MnaSystemSparse& mna, NetID drain, NetID gate, NetID source,
     eVSD = VD - VS;
   }
 
-  // MosfetLevel2 uses NMOS sign convention; for PMOS in NMOS-mirror
+  // ReducedMosfetLevel2 uses NMOS sign convention; for PMOS in NMOS-mirror
   // we pass VSG (positive when ON) and VSD (positive in normal mode).
   const double VGS_M = std::max(eVSG, 0.0);
   const double VDS_M = std::max(eVSD, 0.0);
   constexpr double VBS = 0.0;
 
-  const double ID = MosfetLevel2::current(VGS_M, VDS_M, VBS, PARAMS);
-  const double GM = MosfetLevel2::transconductance(VGS_M, VDS_M, VBS, PARAMS);
-  const double GDS_RAW = MosfetLevel2::outputConductance(VGS_M, VDS_M, VBS, PARAMS);
+  const double ID = ReducedMosfetLevel2::current(VGS_M, VDS_M, VBS, PARAMS);
+  const double GM = ReducedMosfetLevel2::transconductance(VGS_M, VDS_M, VBS, PARAMS);
+  const double GDS_RAW = ReducedMosfetLevel2::outputConductance(VGS_M, VDS_M, VBS, PARAMS);
   const double GDS = std::max(GDS_RAW, 1e-12);
   const double IEQ = ID - GM * eVSG - GDS * eVSD;
 
@@ -133,8 +133,8 @@ double solveDc(std::size_t n, std::vector<double>& V,
 /* Net layout for latch tests: 0=GND, 1=VDD, 2=Q, 3=Q_BAR. */
 
 // BSIM3 latch params -- matches Intel4004GridLevel2::bsim3LatchParams_.
-MosfetBsim3Params makeBsim3Params(double kpScaled, double vth) {
-  MosfetBsim3Params p;
+ReducedMosfetBsim3Params makeBsim3Params(double kpScaled, double vth) {
+  ReducedMosfetBsim3Params p;
   p.Kp = kpScaled;
   p.Vth0 = vth;
   p.lambda = LAMBDA;
@@ -169,7 +169,7 @@ void stampPmosBsim3(MnaSystemSparse& mna, NetID drain, NetID gate, NetID source,
   }
   const double VGS_M = std::max(eVSG, 0.0);
   const double VDS_M = std::max(eVSD, 0.0);
-  const auto SV = MosfetBsim3::stampValues(VGS_M, VDS_M, /*vbs=*/0.0, PARAMS);
+  const auto SV = ReducedMosfetBsim3::stampValues(VGS_M, VDS_M, /*vbs=*/0.0, PARAMS);
   const double GDS = std::max(SV.gds, 1e-12);
   const double IEQ = SV.id - SV.gm * eVSG - GDS * eVSD;
 
@@ -370,7 +370,7 @@ double solveDepletionNor(double vinA, double vinB, double kpEnh, double kpDep, d
       // Depletion load: drain=OUT(2), gate=VDD(1), source=VDD(1).
       // Diode-connected via gate=source convention: always-on with
       // Vth_dep = -0.17V means Vgs - Vth_dep = 0.17V.
-      MosfetBsim3Params bp;
+      ReducedMosfetBsim3Params bp;
       bp.Kp = kpDep;
       bp.Vth0 = VTH_DEP;
       bp.lambda = LAMBDA;
@@ -380,7 +380,7 @@ double solveDepletionNor(double vinA, double vinB, double kpEnh, double kpDep, d
       bp.K1 = 0.0;
       bp.eta0 = 0.0;
       auto stampBsim3 = [&](NetID drain, NetID gate, NetID source,
-                            const MosfetBsim3Params& bpLocal) {
+                            const ReducedMosfetBsim3Params& bpLocal) {
         const double VS = v[source], VG = v[gate], VD = v[drain];
         const double VSG = VS - VG, VSD = VS - VD;
         NetID sD = drain, sS = source;
@@ -392,7 +392,7 @@ double solveDepletionNor(double vinA, double vinB, double kpEnh, double kpDep, d
         }
         const double VGS_M = std::max(eVSG, 0.0);
         const double VDS_M = std::max(eVSD, 0.0);
-        const auto SV = MosfetBsim3::stampValues(VGS_M, VDS_M, /*vbs=*/0.0, bpLocal);
+        const auto SV = ReducedMosfetBsim3::stampValues(VGS_M, VDS_M, /*vbs=*/0.0, bpLocal);
         const double GDS = std::max(SV.gds, 1e-12);
         const double IEQ = SV.id - SV.gm * eVSG - GDS * eVSD;
         mna.addConductance(sD, sS, GDS);
@@ -403,7 +403,7 @@ double solveDepletionNor(double vinA, double vinB, double kpEnh, double kpDep, d
         mna.addCurrent(sD, sS, IEQ);
       };
       stampBsim3(2, 1, 1, bp); // depletion load
-      MosfetBsim3Params bpEnh = bp;
+      ReducedMosfetBsim3Params bpEnh = bp;
       bpEnh.Kp = kpEnh;
       bpEnh.Vth0 = VTH_ENH;
       stampBsim3(0, 3, 2, bpEnh); // pull-down A

@@ -18,8 +18,7 @@
  *   behavioral fraction). L2 replaces the binary switch with BSIM3's
  *   smooth `Vgst_eff = n*Vt * ln(1 + exp((Vgs - Vth) / (n*Vt)))`, which
  *   captures moderate-inversion conduction and gives a positive overdrive
- *   at the calibrated 4004 operating point (verified in
- *   `MosfetBsim3Probe.NFactorSweep` -- n_factor = 1.8 -> +2.5 mV).
+ *   at the calibrated 4004 operating point (n_factor = 1.8 -> +2.5 mV).
  *
  * Architecture:
  *   - L1 owns the binary-switch path via `stampLatchFeedbackTransistor`
@@ -31,7 +30,7 @@
  * @note NOT RT-safe: initialization allocates. Stamp functions are RT-safe.
  */
 
-#include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
+#include "src/sim/electronics/chips/intel4004/grid/inc/ReducedMosfetBsim3.hpp"
 #include "src/sim/electronics/chips/intel4004/grid/inc/Intel4004GridLevel1.hpp"
 
 #include <algorithm>
@@ -45,9 +44,6 @@
 #include <vector>
 
 namespace sim::electronics::chips::intel4004 {
-
-using devices::nonlinear::MosfetBsim3;
-using devices::nonlinear::MosfetBsim3Params;
 
 /* ----------------------------- Intel4004GridLevel2 ----------------------------- */
 
@@ -138,29 +134,28 @@ struct Intel4004GridLevel2 : Intel4004GridLevel1 {
 
   /// BSIM3 parameter template for the latch feedback core. Per-transistor
   /// `Kp` is overridden from `transistorKp_` (W/L-binned calibrated values).
-  /// `n_factor = 2.5` lands in the >100 mV overdrive regime per the
-  /// post-fix `MosfetBsim3Probe.NFactorSweep`:
+  /// `n_factor = 2.5` lands in the >100 mV overdrive regime:
   ///   n=1.5 -> +29 mV (insufficient, like the old broken impl)
   ///   n=2.0 -> +63 mV (positive but marginal)
   ///   n=2.5 -> +101 mV ("well below VTH" per docs)
   ///   n=3.0 -> +141 mV (deeper but n is on the high side of typical)
   /// 10-micron PMOS with thick (50 nm) gate oxide can support n around
   /// 2.0-3.0 due to depletion-region capacitance / interface states.
-  MosfetBsim3Params bsim3LatchParams_{.Kp = KP_PROCESS,
-                                      .Vth0 = VTH_ENH,
-                                      .lambda = LAMBDA,
-                                      .W = 1.0,
-                                      .L = 1.0,
-                                      .n_factor = 2.5,
-                                      .Vt = 0.026,
-                                      .eta0 = 0.0,
-                                      .K1 = 0.0,
-                                      .K2 = 0.0,
-                                      .phi = 0.7,
-                                      .ua = 0.0,
-                                      .ub = 0.0,
-                                      .tox = 50e-9,
-                                      .delta = 0.01};
+  ReducedMosfetBsim3Params bsim3LatchParams_{.Kp = KP_PROCESS,
+                                             .Vth0 = VTH_ENH,
+                                             .lambda = LAMBDA,
+                                             .W = 1.0,
+                                             .L = 1.0,
+                                             .n_factor = 2.5,
+                                             .Vt = 0.026,
+                                             .eta0 = 0.0,
+                                             .K1 = 0.0,
+                                             .K2 = 0.0,
+                                             .phi = 0.7,
+                                             .ua = 0.0,
+                                             .ub = 0.0,
+                                             .tox = 50e-9,
+                                             .delta = 0.01};
 
   /// BSIM3 params for NOR-output-gated DYNAMIC_STORAGE (OPA/OPR latches,
   /// ACC bits). Lower n_factor (=1.5) means tighter weak-inversion --
@@ -169,21 +164,21 @@ struct Intel4004GridLevel2 : Intel4004GridLevel1 {
   /// leakage. n=2.5 (latch core) gives +101 mV overdrive but also
   /// stronger subthreshold; n=1.5 keeps storage cleaner at the cost of
   /// less moderate-inversion margin (latches need 2.5; storage doesn't).
-  MosfetBsim3Params bsim3StorageParams_{.Kp = KP_PROCESS,
-                                        .Vth0 = VTH_ENH,
-                                        .lambda = LAMBDA,
-                                        .W = 1.0,
-                                        .L = 1.0,
-                                        .n_factor = 2.5,
-                                        .Vt = 0.026,
-                                        .eta0 = 0.0,
-                                        .K1 = 0.0,
-                                        .K2 = 0.0,
-                                        .phi = 0.7,
-                                        .ua = 0.0,
-                                        .ub = 0.0,
-                                        .tox = 50e-9,
-                                        .delta = 0.01};
+  ReducedMosfetBsim3Params bsim3StorageParams_{.Kp = KP_PROCESS,
+                                               .Vth0 = VTH_ENH,
+                                               .lambda = LAMBDA,
+                                               .W = 1.0,
+                                               .L = 1.0,
+                                               .n_factor = 2.5,
+                                               .Vt = 0.026,
+                                               .eta0 = 0.0,
+                                               .K1 = 0.0,
+                                               .K2 = 0.0,
+                                               .phi = 0.7,
+                                               .ua = 0.0,
+                                               .ub = 0.0,
+                                               .tox = 50e-9,
+                                               .delta = 0.01};
 
   /**
    * @brief Stamp a latch-feedback transistor with the full BSIM3 SPICE pattern.
@@ -206,7 +201,7 @@ private:
   /// different param templates (latch core: n=2.5, storage: n=1.5).
   void stampBsim3Transistor(algorithms::mna::MnaSystemSparse& mna, std::size_t idx,
                             const std::vector<double>& prevV,
-                            const MosfetBsim3Params& paramsTemplate) const {
+                            const ReducedMosfetBsim3Params& paramsTemplate) const {
     const auto& T = transistors_[idx];
 
     const double VS = prevV[T.source];
@@ -247,11 +242,11 @@ private:
     const double VGS_M = std::max(evalVgs, 0.0);
     const double VDS_M = std::max(evalVds, 0.0);
 
-    MosfetBsim3Params bp = paramsTemplate;
+    ReducedMosfetBsim3Params bp = paramsTemplate;
     bp.Kp = KP;
     bp.Vth0 = VTH;
     bp.lambda = LAMBDA;
-    const auto SV = MosfetBsim3::stampValues(VGS_M, VDS_M, /*vbs=*/0.0, bp);
+    const auto SV = ReducedMosfetBsim3::stampValues(VGS_M, VDS_M, /*vbs=*/0.0, bp);
     const double ID = SV.id;
     const double GM = SV.gm;
     const double GDS_DEVICE = SV.gds;
@@ -425,23 +420,23 @@ public:
   /// Meyer cap parameters template. Process-level constants only;
   /// per-transistor W is derived in stampDynamicCharge from the
   /// calibrated W/L bin (transistorKp_ / KP_PROCESS).
-  MosfetBsim3Params meyerCapParams_{.Kp = KP_PROCESS,
-                                    .Vth0 = VTH_ENH,
-                                    .lambda = LAMBDA,
-                                    .W = L_PHYSICAL,
-                                    .L = L_PHYSICAL,
-                                    .n_factor = 2.5,
-                                    .Vt = 0.026,
-                                    .eta0 = 0.0,
-                                    .K1 = 0.0,
-                                    .K2 = 0.0,
-                                    .phi = 0.7,
-                                    .ua = 0.0,
-                                    .ub = 0.0,
-                                    .tox = 50e-9,
-                                    .delta = 0.01,
-                                    .Lov = 1e-6,
-                                    .include_caps = true};
+  ReducedMosfetBsim3Params meyerCapParams_{.Kp = KP_PROCESS,
+                                           .Vth0 = VTH_ENH,
+                                           .lambda = LAMBDA,
+                                           .W = L_PHYSICAL,
+                                           .L = L_PHYSICAL,
+                                           .n_factor = 2.5,
+                                           .Vt = 0.026,
+                                           .eta0 = 0.0,
+                                           .K1 = 0.0,
+                                           .K2 = 0.0,
+                                           .phi = 0.7,
+                                           .ua = 0.0,
+                                           .ub = 0.0,
+                                           .tox = 50e-9,
+                                           .delta = 0.01,
+                                           .Lov = 1e-6,
+                                           .include_caps = true};
 
   /**
    * @brief Per-transistor Meyer cap-companion stamping for dynamic logic.
@@ -495,7 +490,7 @@ public:
       const double VGS = std::max(VSG, 0.0);
       const double VDS = std::max(VSD, 0.0);
 
-      MosfetBsim3Params pp = meyerCapParams_;
+      ReducedMosfetBsim3Params pp = meyerCapParams_;
       pp.Kp = transistorKp_[idx];
       pp.Vth0 = sameVtoMode_ ? VTH_ENH : (T.isDiodeLoad ? VTH_DEP : VTH_ENH);
       // Per-transistor physical W from calibrated W/L bin:
@@ -506,7 +501,7 @@ public:
       pp.W = WL_ratio * L_PHYSICAL;
       pp.L = L_PHYSICAL;
 
-      const auto CAPS = MosfetBsim3::meyerCapacitances(VGS, VDS, /*vbs=*/0.0, pp);
+      const auto CAPS = ReducedMosfetBsim3::meyerCapacitances(VGS, VDS, /*vbs=*/0.0, pp);
 
       // Always emit the cap-companion stamp (with Geq=0 if cap is
       // zero / non-finite) so the COO (row, col) sequence is invariant

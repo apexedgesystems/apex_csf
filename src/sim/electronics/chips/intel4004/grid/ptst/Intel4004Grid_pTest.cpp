@@ -2,16 +2,19 @@
  * @file Intel4004Grid_pTest.cpp
  * @brief Performance tests for Intel 4004 transistor-level grid.
  *
- * Four workloads:
+ * Five workloads:
  *   GridBuild:             Circuit construction from SPICE netlist (initialization).
  *   GridSimulateByte:      Single-byte L1 execution (L0-authoritative byte path).
  *   GridStampAll:          Full 2,242-transistor stamp throughput (inner-loop cost).
  *   GridSimulateByteLevel2: Single-byte L2 execution with full primitives, BSIM3
  *                          latch core, Meyer caps, bootstrap caps, 32-NOP warmup
  *                          (the post-2026-04-25 production workload for L2 closure).
+ *   ReducedBsim3StampValues_338: The L2 latch core's stamp values for one NR
+ *                          iteration (338 transistors, the production template).
  *
- * All four tests are heavyweight (ms-to-seconds per iteration). Use --cycles 1
- * to avoid auto-tuning overhead. The measured() API handles repeats internally.
+ * The first four tests are heavyweight (ms-to-seconds per iteration). Use
+ * --cycles 1 to avoid auto-tuning overhead. The measured() API handles repeats
+ * internally.
  *
  * Usage:
  *   ./Intel4004Grid_PTEST --cycles 1 --csv results.csv
@@ -26,14 +29,19 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdio>
+#include <random>
 #include <string>
+#include <vector>
 
 namespace ub = vernier::bench;
 using sim::electronics::chips::intel4004::Intel4004GridLevel1;
 using sim::electronics::chips::intel4004::Intel4004GridLevel2;
 using sim::electronics::chips::intel4004::Intel4004Netlist;
 using sim::electronics::chips::intel4004::loadSpiceNetlist;
+using sim::electronics::chips::intel4004::ReducedMosfetBsim3;
+using sim::electronics::chips::intel4004::ReducedMosfetBsim3Params;
 using sim::electronics::circuit::Circuit;
 
 #ifdef INTEL4004_DATA_DIR
@@ -229,6 +237,88 @@ PERF_TEST(GridPerf, GridSimulateByteLevel2) {
 
   const double PER_BYTE_S = result.stats.median / 1e6;
   std::printf("  L2 single byte: %.3f s/byte  (CV=%.1f%%)\n", PER_BYTE_S, result.stats.cv * 100.0);
+}
+
+/* ----------------------------- ReducedMosfetBsim3 ----------------------------- */
+
+struct MosfetBias {
+  double vgs;
+  double vds;
+};
+
+static std::vector<MosfetBias> generateMosfetBias(std::size_t count) {
+  std::vector<MosfetBias> biases(count);
+  std::mt19937 gen(42);
+  std::uniform_real_distribution<double> vgsDist(0.0, 5.0);
+  std::uniform_real_distribution<double> vdsDist(0.0, 5.0);
+  for (auto& b : biases) {
+    b.vgs = vgsDist(gen);
+    b.vds = vdsDist(gen);
+  }
+  return biases;
+}
+
+/**
+ * @brief ReducedMosfetBsim3 stampValues throughput on the realistic L2
+ *        latch-core slice (338 transistors).
+ *
+ * `Intel4004GridLevel2` overrides `stampLatchFeedbackTransistor` to
+ * call the BSIM3 weak-inversion model (`n_factor=2.5`) on the ~338
+ * cross-coupled latch transistors per NR iter. This ptest measures
+ * the per-iteration cost of that override path with the same
+ * production parameter template.
+ */
+PERF_TEST(GridPerf, ReducedBsim3StampValues_338) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 338;
+  const auto BIASES = generateMosfetBias(COUNT);
+  // Match Intel4004GridLevel2::bsim3LatchParams_ exactly (the L2
+  // production template).
+  ReducedMosfetBsim3Params params{.Kp = 5e-3,
+                                  .Vth0 = 1.17,
+                                  .lambda = 0.03,
+                                  .W = 1.0,
+                                  .L = 1.0,
+                                  .n_factor = 2.5,
+                                  .Vt = 0.026,
+                                  .eta0 = 0.0,
+                                  .K1 = 0.0,
+                                  .K2 = 0.0,
+                                  .phi = 0.7,
+                                  .ua = 0.0,
+                                  .ub = 0.0,
+                                  .tox = 50e-9,
+                                  .delta = 0.01};
+  volatile double sink = 0.0;
+
+  std::printf("\n=== ReducedMosfetBsim3 stampValues (n=2.5 weak-inv, %zu devices) ===\n", COUNT);
+
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      double sum = 0.0;
+      for (const auto& b : BIASES) {
+        const auto SV = ReducedMosfetBsim3::stampValues(b.vgs, b.vds, /*vbs=*/0.0, params);
+        sum += SV.id - SV.gm * b.vgs - SV.gds * b.vds;
+      }
+      sink = sum;
+    }
+  });
+
+  auto result = perf.throughputLoop(
+      [&] {
+        double sum = 0.0;
+        for (const auto& b : BIASES) {
+          const auto SV = ReducedMosfetBsim3::stampValues(b.vgs, b.vds, /*vbs=*/0.0, params);
+          sum += SV.id - SV.gm * b.vgs - SV.gds * b.vds;
+        }
+        sink = sum;
+      },
+      "mosfet_bsim3_stampvalues_338");
+
+  double perDevice = result.stats.median * 1000.0 / COUNT;
+  std::printf("  %zu devices: %8.0f batches/s  (%.1f ns/device)\n", COUNT, result.callsPerSecond,
+              perDevice);
 }
 
 PERF_MAIN()

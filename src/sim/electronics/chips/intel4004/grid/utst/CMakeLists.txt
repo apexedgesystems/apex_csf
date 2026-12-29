@@ -2,13 +2,14 @@
 # Unit Tests: sim_electronics_chips_intel4004_grid
 #
 # L1 stamp validation against ngspice (Level1Physics) plus Shichman-Hodges
-# parameter sanity, NR sub-region behavior, and component classification.
+# parameter sanity, NR sub-region behavior, component classification, and the
+# two reduced MOSFET models the second level uses.
 # ==============================================================================
 
 include(apex/All)
 
 # ------------------------------------------------------------------------------
-# Sources (8 files)
+# Sources (10 files)
 # ------------------------------------------------------------------------------
 
 set(UNIT_TEST_SOURCES
@@ -20,6 +21,8 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/BootstrapCapsCompliance_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/LogicLevelCompliance_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/PmosDynamicLatch_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ReducedMosfetBsim3_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ReducedMosfetLevel2_uTest.cpp"
 )
 
 # ------------------------------------------------------------------------------

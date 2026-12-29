@@ -158,6 +158,11 @@ safe (cached LU, bounded NR iterations).
 
 ## L2: Engineered Physics
 
+Where this section says BSIM3 it means the grid's own `ReducedMosfetBsim3`
+(`grid/inc/ReducedMosfetBsim3.hpp`): a minimal model that keeps BSIM3's
+smooth overdrive, not the BSIM3v3 model. `ReducedMosfetLevel2`, beside it,
+is the reduced model the grid's physics tests compare against.
+
 L2 is **physics-authoritative**: every transistor runs a real device
 model (Level 1 Shichman-Hodges or BSIM3), so the chip's analog circuits
 actually evolve during each cycle instead of being pinned to L0 truth.
@@ -348,13 +353,13 @@ table from the last byte's L1 state.
 
 ## Dependencies
 
-| Library                                      | Used by                             |
-| -------------------------------------------- | ----------------------------------- |
-| `sim_electronics_circuit`                    | `grid/`, `gate/`                    |
-| `sim_electronics_devices_composite`          | `grid/`                             |
-| `sim_electronics_devices_nonlinear`          | `grid/` (MosfetLevel1, MosfetBsim3) |
-| `sim_electronics_chips_intel4004_netlist`    | `grid/`, `gate/`                    |
-| `sim_electronics_chips_intel4004_behavioral` | `grid/` (L0-authoritative for L1)   |
+| Library                                      | Used by                           |
+| -------------------------------------------- | --------------------------------- |
+| `sim_electronics_circuit`                    | `grid/`, `gate/`                  |
+| `sim_electronics_devices_composite`          | `grid/`                           |
+| `sim_electronics_devices_nonlinear`          | `grid/` (MosfetLevel1)            |
+| `sim_electronics_chips_intel4004_netlist`    | `grid/`, `gate/`                  |
+| `sim_electronics_chips_intel4004_behavioral` | `grid/` (L0-authoritative for L1) |
 
 ---
 
@@ -401,6 +406,6 @@ verification.
 ## See Also
 
 - [Circuit](../../circuit/README.md) -- construction API
-- [devices/nonlinear](../../devices/nonlinear/README.md) -- MosfetLevel1, MosfetBsim3
+- [devices/nonlinear](../../devices/nonlinear/README.md) -- MosfetLevel1
 - [algorithms/spice/ngspice](../../algorithms/spice/ngspice/README.md) -- ngspice integration used for L1 validation
 - `demos/apex_cpu_sim_demo/` -- end-to-end demo
