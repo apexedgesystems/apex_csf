@@ -11,7 +11,11 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Junction_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetBinarySwitch_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetLevel1_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/MosfetLevel2_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetLevel3_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/MosfetOperatingPoint_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/MosfetCharge_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/MosfetSpiceCard_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/SchottkyDiode_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ZenerDiode_uTest.cpp"
 )

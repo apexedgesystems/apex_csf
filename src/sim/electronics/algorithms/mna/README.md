@@ -669,6 +669,7 @@ from. `TransientSolver` does this in its Newton path.
 | `addConductance()`      | [OK] Yes | Dense, and sparse by declared entries |
 | Sparse stamps by net    | [OK] Yes | Within prepared capacity, see below   |
 | `addCurrent()`          | [OK] Yes | Pure stamping, no allocations         |
+| `addCurrentInto()`      | [OK] Yes | Sparse: a current into one net        |
 | `addGEntry()`           | [OK] Yes | One asymmetric entry (dense)          |
 | `addTransconductance()` | [OK] Yes | Controlled current source (dense)     |
 | `clearStamps()`         | [OK] Yes | Sparse: clears stamps, keeps factors  |

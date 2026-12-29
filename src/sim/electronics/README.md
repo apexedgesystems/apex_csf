@@ -91,18 +91,19 @@ delegates simulation to the algorithms layer. Every model in `devices/`,
 
 #### MOSFET ladder
 
-| Header                   | Fidelity                          | Pick when                                  |
-| ------------------------ | --------------------------------- | ------------------------------------------ |
-| `MosfetBinarySwitch.hpp` | ON / OFF switch                   | Initialization, warmup, digital-only logic |
-| `MosfetLevel1.hpp`       | Shichman-Hodges 3-region          | General analog work                        |
-| `MosfetLevel3.hpp`       | Reduced model after SPICE Level 3 | Sub-micron / low-voltage analog            |
+| Header                   | Fidelity                             | Pick when                                  |
+| ------------------------ | ------------------------------------ | ------------------------------------------ |
+| `MosfetBinarySwitch.hpp` | ON / OFF switch                      | Initialization, warmup, digital-only logic |
+| `MosfetLevel1.hpp`       | Shichman-Hodges 3-region             | General analog work                        |
+| `MosfetLevel2.hpp`       | SPICE Level 2, from a `LEVEL=2` card | A Level 2 card as it stands                |
+| `MosfetLevel3.hpp`       | SPICE Level 3, from a `LEVEL=3` card | A Level 3 card as it stands                |
 
 The Intel 4004 grid's second level has two reduced MOSFET models of its own,
 `ReducedMosfetLevel2` and `ReducedMosfetBsim3`, in
 [chips/intel4004/grid/inc](chips/intel4004/README.md). They are neither the
-SPICE Level 2 model nor BSIM3: they do not read SPICE model cards and do not
-implement those models' parameter sets. They are not part of the device
-library.
+SPICE Level 2 model above nor BSIM3: they do not read SPICE model cards and
+do not implement those models' parameter sets. They are not part of the
+device library.
 
 #### Diode ladder
 
