@@ -57,11 +57,11 @@ does not (instructions() has the rest). A source is read in the shell form
 or the JSON form, with a `*` or `?` in a path segment. An input written any
 other way (a build variable, a quoted word, a character class, a colon that
 is not a fetched URL's, a character outside printable ASCII, a
-here-document, a quoted or escaped flag, a RUN that mounts the repository)
-is refused, and so is a whole file whose `# escape=` directive changes the
-continuation character: the run ends nonzero with the file and line, so the
-input is rewritten where it was added instead of going unseen by every
-later change.
+here-document outside a COPY or ADD or not written as one plain word, a
+quoted or escaped flag, a RUN that mounts the repository) is refused, and
+so is a whole file whose `# escape=` directive changes the continuation
+character: the run ends nonzero with the file and line, so the input is
+rewritten where it was added instead of going unseen by every later change.
 
 Who rebuilds for a changed bake follows from the jobs its own rule selects
 (not the rest of its role's suites, which do not install from it): the
@@ -213,6 +213,10 @@ WORD_BREAK = re.compile(r"[\t\v\f\r ]+")
 # One of an instruction's leading --flags. docker ends a flag at an ASCII
 # space only.
 FLAG = re.compile(r"(--\S+)(?:\s+|$)", re.ASCII)
+# A here-document as COPY and ADD take one: a word of its own, `<<` or `<<-`
+# and a name, which may stand in one pair of quotes. docker also reads a
+# number before it and other characters in the name; those are refused.
+HERE_DOCUMENT = re.compile(r"""<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2\Z""")
 # What repository_sources does not read in a flag: docker would take a quoted
 # or escaped part out of it, and split it on a byte outside ASCII.
 UNREAD_IN_FLAG = re.compile(r"""["'\\]|[^!-~]""")
@@ -237,6 +241,11 @@ def instructions(dockerfile):
     instruction may end the file while continued. A byte that is not UTF-8
     stays in the text as one character outside ASCII.
 
+    The lines after a COPY or ADD that names here-documents are their
+    bodies, not instructions: each body runs to the line that is its name
+    (leading tabs aside for `<<-`), comment and empty lines included. A body
+    the file ends inside yields UNENDED with the name.
+
     The backslash is docker's default: a file whose leading `# escape=`
     directive names another character yields that directive alone, as
     ESCAPE, since nothing after it can be read by these rules.
@@ -253,26 +262,39 @@ def instructions(dockerfile):
             return
     joined = []  # [the line an instruction starts on, its text]
     continued = False
+    bodies = []  # (strips tabs, name) of each here-document not yet ended
     for number, line in enumerate(lines, 1):
+        if bodies:
+            if (line.lstrip("\t") if bodies[0][0] else line) == bodies[0][1]:
+                del bodies[0]
+            continue
         if line.lstrip().startswith("#") or (continued and not line.strip()):
             continue
         if not continued:
             joined.append([number, ""])
         continued = bool(CONTINUED.search(line))
         joined[-1][1] += CONTINUED.sub("", line)
+        if not continued:
+            words = WORD_BREAK.split(joined[-1][1].strip())
+            if words[0].upper() in ("COPY", "ADD"):
+                named = (HERE_DOCUMENT.match(word) for word in words[1:])
+                bodies = [(bool(name.group(1)), name.group(3)) for name in named if name]
+    if bodies:
+        joined.append([joined[-1][0], "UNENDED " + bodies[0][1]])
     for first, text in joined:
         words = WORD_BREAK.split(text.strip(), 1)
         if words[0]:
             yield first, words[0].upper(), words[1].strip() if len(words) > 1 else ""
 
 
-def repository_sources(keyword, rest):
+def repository_sources(keyword, rest, deferred=False):
     """Return the repository paths one instruction takes into the image.
 
     COPY and ADD, alone or after ONBUILD, in the shell form or the JSON form;
     a path is normalized (`./a/` is `a`) and may hold `*` and `?`. A --from
-    that names an image or a stage takes from there, and an ADD of a URL
-    from elsewhere, neither from the repository. Raises ValueError for an
+    that names an image or a stage takes from there, an ADD of a URL from
+    elsewhere, and a here-document from the Dockerfile's own lines, none
+    from the repository. Raises ValueError for an
     input written in a form this does not read, so that it is refused where
     it is written instead of going unseen.
     """
@@ -281,6 +303,8 @@ def repository_sources(keyword, rest):
             "the escape directive sets %s; lines are joined on a backslash only, "
             "so the file's inputs cannot be read" % rest
         )
+    if keyword == "UNENDED":
+        raise ValueError("the here-document %s does not end; the file cannot be read" % rest)
     if not keyword.isascii():
         # docker lowers a keyword by rules that take some letters outside
         # ASCII to ASCII ones; which instruction this is cannot be told here.
@@ -288,8 +312,8 @@ def repository_sources(keyword, rest):
     if keyword == "ONBUILD":
         # Deferred to the images built on this one, which are built from the
         # same repository and rebuilt when this one is.
-        deferred = WORD_BREAK.split(rest, 1)
-        return repository_sources(deferred[0].upper(), deferred[1]) if len(deferred) == 2 else []
+        after = WORD_BREAK.split(rest, 1)
+        return repository_sources(after[0].upper(), after[1], True) if len(after) == 2 else []
     if keyword not in ("RUN", "COPY", "ADD"):
         return []
     flags = []
@@ -298,10 +322,17 @@ def repository_sources(keyword, rest):
         flags.append(flag.group(1))
         rest = rest[flag.end() :]
         flag = FLAG.match(rest)
-    if "<<" in rest:
+    words = WORD_BREAK.split(rest)
+    if keyword != "RUN" and not deferred and not HERE_DOCUMENT.match(words[-1]):
+        # instructions() kept the bodies of these out of the instructions.
+        plain = [word for word in words if not HERE_DOCUMENT.match(word)]
+        if len(plain) != len(words):
+            words, rest = plain, " ".join(plain)
+    if "<<" in " ".join(words):
         raise ValueError(
-            "%s with a here-document is not read: the lines of its body "
-            "would be taken for instructions" % keyword
+            "%s with a here-document is not read (in a RUN, after ONBUILD, as "
+            "the destination, or not a word of its own with a plain name): the "
+            "lines of its body would be taken for instructions" % keyword
         )
     for flag in flags:
         if UNREAD_IN_FLAG.search(flag):
