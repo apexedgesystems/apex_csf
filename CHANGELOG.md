@@ -17,6 +17,9 @@ entry that begins with **Breaking:**.
   names so that one test source can be built into several targets, and
   `CXX_STANDARD`, the C++ dialect that target is compiled as.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `InterfaceBase::clientClosed()`, a hook told each TCP client whose connection
+  has closed, and `rxClientsRefused()`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `LockFreeQueue` can close its producers' side (`close()`, `closed()`), tell
   when every accepted element has been taken (`drained()`), pop for a single
   consumer (`tryPopSoleConsumer()`) and publish in sequentially consistent
@@ -329,6 +332,14 @@ entry that begins with **Breaking:**.
   function's type, such as a `void (TcpSocketServer::*)(bytes_span)` member
   pointer, takes the new type or deduces it; rebuild dependents.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `InterfaceBase::processBytesRx()` is told which client its
+  bytes came from and returns `bool`, where false closes that client. An
+  override becomes `bool processBytesRx(serverId, client, rxData)`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `ApexInterface` reads from up to eight TCP clients that send
+  (`RX_STREAMS_MAX`). A client that sends while eight others hold a receive
+  stream is closed and counted by `rxClientsRefused()`; clients that only
+  listen are not limited. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
   out has one consumer, the interface's own drain. Post through the pointer and
   read its state; do not pop from it.
@@ -653,6 +664,18 @@ entry that begins with **Breaking:**.
   in part is answered with the next call of the callback; the request was
   dropped and the callback did not run again.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `TcpSocketServer` tells no client an event gathered for a client that was
+  closed earlier in the same `processEvents()` call and whose descriptor number
+  the new client was accepted on; such an event could close the new client.
+  `closeConnection()` does nothing for a number that is not a client and is
+  called on the event-loop thread. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `ApexInterface` keeps the unfinished frame of each TCP client apart. The part
+  a client left when it disconnected was read into the next client's first
+  frame, and the frames of two clients that sent at once were mixed.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `ApexInterface` answers a `PING` whose payload is over six bytes without
+  copying between overlapping buffers.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - A frame that a TCP client's socket has no room for is counted in
   `InterfaceBase::txDropCount()` and in the interface's statistics summary; it
   was lost without a count.
@@ -660,16 +683,15 @@ entry that begins with **Breaking:**.
 - `InertiaTensor::solve()` returns NaN in every component for a tensor its
   inverse refuses as singular, where it returned uninitialized values.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- A watchpoint or step wait condition whose data type is wider than its target
-  reads nothing past it and fires nothing, through a watch function as well as
-  directly. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A typed comparison or a watch function on a watchpoint or step wait condition
+  whose data type is wider than its target reads nothing past it and fires
+  nothing. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - A datum a watchpoint cannot read is no longer kept as the value its next
-  `STALE` or `CHANGED` evaluation compares against, a byte predicate or `STALE`
-  on a target longer than its datum reads nothing and is false, and a readable
-  datum of another length than the last one is a change for both.
-  `DataWatchpoint` keeps that length in `lastLen`, a byte that was padding:
-  rebuild code that constructs a watchpoint.
-  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+  `STALE` or `CHANGED` evaluation compares against, and a byte predicate or
+  `STALE` on a target longer than its datum reads nothing and is false. On a
+  whole-block target, a datum whose length, counted up to eight bytes, differs
+  from the last one's is a change for both. Rebuild code that constructs a
+  watchpoint. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The on-board parameter constraint check refuses a constraint entry whose size
   its kind cannot have, where it read or wrote past the field.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))

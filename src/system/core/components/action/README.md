@@ -82,12 +82,22 @@ Pre-process raw telemetry before predicate evaluation:
 | CUSTOM    | User delegate returns double       | Arbitrary computation          |
 
 `STALE` and the `CHANGED` predicate compare a datum with the last one the
-watchpoint could read: its first bytes, up to eight, and how many there
-are. A target with `byteLen` 0 watches a whole block at whatever length it
-resolves to, and a block that resolves to another length than last time
-is a change, whatever its bytes: `CHANGED` is true and the stale count
-starts over. A datum too short for the watchpoint's data type is not a
-sample at all: nothing fires and the kept sample stays.
+watchpoint read: the bytes its target names, up to the first eight, and
+how many of those there are. A target with a `byteLen` names that many
+bytes every time, so only the bytes can differ. A target with `byteLen` 0
+names a whole block at whatever length it resolves to, and the length
+compared is the capped one: a block of eight bytes and a block of twelve
+with the same first eight are the same sample, and a block that shrinks
+under eight bytes, or grows from under it, is a change whatever its bytes,
+where `CHANGED` is true and the stale count starts over.
+
+What a watchpoint can read depends on how it reads. The byte predicates
+(`BIT_SET`, `BIT_CLEAR`, `CHANGED`) read the target's bytes and do not
+consult the data type: `CHANGED` on a one-byte block is evaluated
+whatever the data type says. A typed comparison (`GT` to `NE`) and every
+watch function, `STALE` among them, read a value of the data type, and a
+datum shorter than that type is not a sample at all: nothing fires and
+the kept sample stays.
 
 ```cpp
 // Monitor rate of temperature change > 5 deg/s
