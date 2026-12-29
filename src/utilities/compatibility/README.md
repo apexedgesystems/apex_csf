@@ -25,7 +25,7 @@ Header-only compatibility shims providing portability across C++ standards, Open
 
 | Header                   | Purpose               | Key Features                                                                                             |
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
-| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                                         |
+| `compat_attributes.hpp`  | Compiler hints        | `COMPAT_HOT`, `COMPAT_ALWAYS_INLINE`, `COMPAT_LIKELY`, `COMPAT_UNLIKELY`                                 |
 | `compat_byteswap.hpp`    | Byte order conversion | `byteswap()`, `byteswap_ieee()` - C++23 shim                                                             |
 | `compat_concurrency.hpp` | Atomic wait/notify    | `waitEq()`, `notifyOne/All()` - C++20 shim                                                               |
 | `compat_endian.hpp`      | Endian detection      | `endian` enum, `NATIVE_ENDIAN` - C++20 shim                                                              |
@@ -134,12 +134,15 @@ Every header documents its real-time safety:
 **Header:** `compat_attributes.hpp`
 **RT-Safety:** RT-SAFE
 
-Compiler portability macros for hot-path and branch prediction hints.
+Compiler portability macros for hot-path, inlining and branch prediction hints.
 
 ```cpp
 #include "compat_attributes.hpp"
 
 int processPacket() COMPAT_HOT;
+
+// A part two hot functions share: its body goes into each of them.
+COMPAT_ALWAYS_INLINE double threshold(double bias) { return 0.7 + 0.1 * bias; }
 
 if (COMPAT_LIKELY(packetValid)) {
   // fast path

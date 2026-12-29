@@ -201,11 +201,15 @@ stop-time check each catch it alone.
 
 #### Tests
 
-| Target                                           | What it covers                                                                                                                                                |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sim_electronics_algorithms_spice_ngspice_uTest` | Loading, both analyses, reported failures, results, one circuit among wrappers                                                                                |
-| `NgspiceVerification_Dev`                        | The Level 1, Level 2 and Level 3 MOSFET models, and the charge Level 2 and Level 3 devices store, against ngspice (built by the dev-test target, run by hand) |
-| `Ngspice_PTEST`                                  | The cost of making a wrapper, and of loading, solving and reading a divider                                                                                   |
+| Target                                           | What it covers                                                                                                                                                              |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sim_electronics_algorithms_spice_ngspice_uTest` | Loading, both analyses, reported failures, results, one circuit among wrappers                                                                                              |
+| `NgspiceVerification_Dev`                        | The Level 1, Level 2, Level 3 and BSIM3 MOSFET models, and the charge Level 2, Level 3 and BSIM3 devices store, against ngspice (built by the dev-test target, run by hand) |
+| `Ngspice_PTEST`                                  | The cost of making a wrapper, and of loading, solving and reading a divider                                                                                                 |
+
+ngspice's BSIM3 device writes its parameter check to `b3v33check.log` in the
+working directory each time a `LEVEL=8` card is loaded, through the wrapper
+as anywhere else. The BSIM3 comparison removes the file when a card is done.
 
 #### Data Sources
 

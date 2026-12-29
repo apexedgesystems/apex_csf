@@ -5,8 +5,9 @@
  * @file compat_attributes.hpp
  * @brief Compiler portability macros for hot paths and branch prediction.
  *
- * Defines COMPAT_HOT, COMPAT_LIKELY(x), and COMPAT_UNLIKELY(x) with safe
- * fallbacks on compilers that do not support GCC/Clang attributes/builtins.
+ * Defines COMPAT_HOT, COMPAT_ALWAYS_INLINE, COMPAT_LIKELY(x), and
+ * COMPAT_UNLIKELY(x) with safe fallbacks on compilers that do not support
+ * GCC/Clang attributes/builtins.
  */
 
 /* ----------------------------- Macros ----------------------------- */
@@ -17,6 +18,18 @@
 #define COMPAT_HOT __attribute__((hot))
 #else
 #define COMPAT_HOT
+#endif
+
+/// @def COMPAT_ALWAYS_INLINE
+/// @brief Put a function's body in each of its callers whatever its size.
+///
+/// For a part of a hot function that a second function shares: left to its own judgment a
+/// compiler may call a body it would have kept in place had there been one caller. Goes
+/// before the declaration; the function is `inline` with it.
+#if defined(__GNUC__) || defined(__clang__)
+#define COMPAT_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define COMPAT_ALWAYS_INLINE inline
 #endif
 
 /// @def COMPAT_LIKELY(x)

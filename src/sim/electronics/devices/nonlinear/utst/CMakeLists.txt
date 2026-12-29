@@ -14,6 +14,8 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetLevel2_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetLevel3_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetOperatingPoint_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/MosfetBsim3_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/MosfetBsim3Charge_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetCharge_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetSpiceCard_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/SchottkyDiode_uTest.cpp"

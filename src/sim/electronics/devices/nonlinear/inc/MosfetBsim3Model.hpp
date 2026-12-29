@@ -4,8 +4,9 @@
  * @file MosfetBsim3Model.hpp
  * @brief The card of a BSIM3v3.3 MOSFET model.
  *
- * The parameters as data, for code that holds or passes cards and for the
- * card writer (MosfetSpiceCard.hpp).
+ * The parameters as data, apart from the model that evaluates them
+ * (MosfetBsim3.hpp), for code that holds or passes cards without
+ * evaluating devices.
  *
  * RT-safety: RT-safe (plain data).
  * Thread-safety: Safe (plain data).
