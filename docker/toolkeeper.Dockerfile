@@ -2,19 +2,19 @@
 # toolkeeper is built from its repository. To use one built already,
 # pass --build-arg TOOLKEEPER=<an image holding /toolkeeper>.
 ARG TOOLKEEPER=toolkeeper-source
-FROM rust:1.89-slim-bullseye AS toolkeeper-source
+FROM rust:1.89-slim-bullseye@sha256:a7a758a6c8493b507a3d75fa4dc3f41e2902f8f2eeb124ae5527df3d625539e6 AS toolkeeper-source
 RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '524733ff98183ddfabacd7b05b4a50ec6d2f9578' toolkeeper \
  && mv /usr/local/bin/toolkeeper /toolkeeper
 FROM ${TOOLKEEPER} AS toolkeeper
-FROM node:26.13.0-bookworm-slim AS node
+FROM node:26.13.0-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS node
 RUN npm install --global --prefix /opt/toolkeeper/node \
       markdownlint-cli@0.42.0 \
       prettier@3.1.0 \
  && cp /usr/local/bin/node /opt/toolkeeper/node/bin/
-FROM rust:1.98.0-slim AS rust
+FROM rust:1.98.0-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS rust
 RUN rustup component add rustfmt \
  && mv "$(rustc --print sysroot)" /opt/rust
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 COPY <<'EOF' /opt/toolkeeper/apt.sh
 #!/bin/sh
 # Written by toolkeeper: installs the distribution packages of the
@@ -54,10 +54,10 @@ RUN python3 -m venv /opt/toolkeeper/python \
       mypy==1.14.1 \
       pre-commit-hooks==5.0.0 \
       types-toml
-COPY --from=ghcr.io/gitleaks/gitleaks:v8.30.1 /usr/bin/gitleaks /opt/toolkeeper/bin/gitleaks
-COPY --from=hadolint/hadolint:v2.14.0 /bin/hadolint /opt/toolkeeper/bin/hadolint
-COPY --from=koalaman/shellcheck:v0.10.0 /bin/shellcheck /opt/toolkeeper/bin/shellcheck
-COPY --from=mvdan/shfmt:v3.12.0 /bin/shfmt /opt/toolkeeper/bin/shfmt
+COPY --from=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f /usr/bin/gitleaks /opt/toolkeeper/bin/gitleaks
+COPY --from=hadolint/hadolint:v2.14.0@sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e /bin/hadolint /opt/toolkeeper/bin/hadolint
+COPY --from=koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb /bin/shellcheck /opt/toolkeeper/bin/shellcheck
+COPY --from=mvdan/shfmt:v3.12.0@sha256:307d265ffd25ce832899ae17c93ed5062fc3375c514bba8f52cbf52792735c4d /bin/shfmt /opt/toolkeeper/bin/shfmt
 COPY --from=node /opt/toolkeeper/node /opt/toolkeeper/node
 COPY --from=rust /opt/rust /opt/toolkeeper/rust
 COPY --from=toolkeeper /toolkeeper /opt/toolkeeper/bin/toolkeeper

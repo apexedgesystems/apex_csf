@@ -1,0 +1,9 @@
+# Written by `toolkeeper image --lock`. Do not edit.
+"ghcr.io/gitleaks/gitleaks:v8.30.1" = "sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+"hadolint/hadolint:v2.14.0" = "sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e"
+"koalaman/shellcheck:v0.10.0" = "sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
+"mvdan/shfmt:v3.12.0" = "sha256:307d265ffd25ce832899ae17c93ed5062fc3375c514bba8f52cbf52792735c4d"
+"node:26.13.0-bookworm-slim" = "sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68"
+"rust:1.89-slim-bullseye" = "sha256:a7a758a6c8493b507a3d75fa4dc3f41e2902f8f2eeb124ae5527df3d625539e6"
+"rust:1.98.0-slim" = "sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27"
+"ubuntu:24.04" = "sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"

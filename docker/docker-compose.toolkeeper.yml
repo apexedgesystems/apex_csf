@@ -5,7 +5,7 @@
 name: toolkeeper
 services:
   toolkeeper:
-    image: ${TOOLKEEPER_IMAGE:-apex.lint}:64d24395f6e50578
+    image: ${TOOLKEEPER_IMAGE:-apex.lint}:2e75b5c730e38475
     build:
       context: .
       dockerfile: toolkeeper.Dockerfile

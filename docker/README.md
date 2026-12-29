@@ -64,7 +64,9 @@ FlameGraph, google-perftools, bpftrace.
 Two more images, each carrying only what its jobs run. `apex.build-base` is
 a target of `docker/base.Dockerfile`; `apex.lint` is built from
 `docker/toolkeeper.Dockerfile`, which toolkeeper writes from
-`toolkeeper.toml`:
+`toolkeeper.toml`. That file names each image it starts or copies from by
+the digest `toolkeeper.lock` holds; `toolkeeper image --lock` asks the
+registries again and writes both:
 
 | Image             | Base         | Description                                                                                                                        |
 | ----------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------- |

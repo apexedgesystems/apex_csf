@@ -1,8 +1,9 @@
 # The tools Apex CSF formats and checks its files with: which run, at which
 # version, on which files and in which tier. toolkeeper reads this file. It
 # writes docker/toolkeeper.Dockerfile, the image every tool here is installed
-# in, and runs the tools for `make format`, `make format-check`, the commit
-# hook, `make gitleaks` and `make cppcheck`.
+# in, with the digest toolkeeper.lock holds for each image that file names,
+# and runs the tools for `make format`, `make format-check`, the commit hook,
+# `make gitleaks` and `make cppcheck`.
 
 # What the format tier reads: these directories and root files.
 include = [
