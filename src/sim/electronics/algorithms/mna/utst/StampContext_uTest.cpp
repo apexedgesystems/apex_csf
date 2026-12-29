@@ -52,13 +52,32 @@ TEST(StampContextTest, StampConductanceFormsSymmetricStamp) {
   EXPECT_NEAR(G[2 * 3 + 1], -0.5, STAMP_TOL);
 }
 
-/** @test stampConductance with a == b accumulates only the diagonal */
-TEST(StampContextTest, StampConductanceSelfLoopHitsDiagonal) {
-  StampContext ctx(2);
-  ctx.stampConductance(1, 1, 0.25);
-  EXPECT_NEAR(ctx.g()[1 * 2 + 1], 0.25, STAMP_TOL);
-  // The off-diagonal must remain zero.
-  EXPECT_NEAR(ctx.g()[1 * 2 + 0], 0.0, STAMP_TOL);
+/**
+ * @test A conductance with both ends on one net stamps nothing, into the
+ *       context's own matrix, into an external one and into a
+ *       matrix-vector product: no voltage of that net drives a current
+ *       through it.
+ */
+TEST(StampContextTest, StampConductanceBetweenANetAndItselfStampsNothing) {
+  StampContext own(2);
+  own.stampConductance(1, 1, 0.25);
+  for (std::size_t at = 0; at < 4; ++at) {
+    EXPECT_EQ(own.g()[at], 0.0) << "entry " << at;
+  }
+
+  std::vector<double> matrix(9, 0.0);
+  StampContext external(2, matrix.data(), 3);
+  external.stampConductance(1, 1, 0.25);
+  for (std::size_t at = 0; at < matrix.size(); ++at) {
+    EXPECT_EQ(matrix[at], 0.0) << "entry " << at;
+  }
+
+  std::vector<double> x{0.0, 4.0};
+  std::vector<double> ax(2, 0.0);
+  StampContext product(2, x.data(), ax.data());
+  product.stampConductance(1, 1, 0.25);
+  EXPECT_EQ(ax[0], 0.0);
+  EXPECT_EQ(ax[1], 0.0);
 }
 
 /** @test stampGEntry writes the asymmetric VCCS contribution into G[row,col] */

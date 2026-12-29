@@ -71,40 +71,35 @@ public:
 
   /**
    * @brief Stamp a resistor (conductance) between two nets.
+   *
+   * A conductance whose two ends are one net carries no current, whatever
+   * that net's voltage: it stamps nothing.
+   *
    * @note RT-safe: arithmetic on pre-allocated arrays only.
    */
   void stampConductance(NetID a, NetID b, double g) {
     assert(a < netCount_ && b < netCount_);
+    if (a == b) {
+      return;
+    }
     if (MATVEC_X_) {
       // Matvec mode: accumulate g*(x[a]-x[b]) into Ax directly
-      if (a == b) {
-        matvecAx_[a] += g * MATVEC_X_[a];
-      } else {
-        double gDiff = g * (MATVEC_X_[a] - MATVEC_X_[b]);
-        matvecAx_[a] += gDiff;
-        matvecAx_[b] -= gDiff;
-      }
+      double gDiff = g * (MATVEC_X_[a] - MATVEC_X_[b]);
+      matvecAx_[a] += gDiff;
+      matvecAx_[b] -= gDiff;
     } else if (extA_) {
       // Direct column-major stamp into LAPACK workspace: A[col * dim + row]
       std::size_t d = extDim_;
-      if (a == b) {
-        extA_[a * d + a] += g;
-      } else {
-        extA_[a * d + a] += g;
-        extA_[b * d + b] += g;
-        extA_[b * d + a] -= g; // Element (row=a, col=b) in column-major
-        extA_[a * d + b] -= g; // Element (row=b, col=a) in column-major
-      }
+      extA_[a * d + a] += g;
+      extA_[b * d + b] += g;
+      extA_[b * d + a] -= g; // Element (row=a, col=b) in column-major
+      extA_[a * d + b] -= g; // Element (row=b, col=a) in column-major
     } else {
       // Internal row-major G_ matrix
-      if (a == b) {
-        G_[a * netCount_ + a] += g;
-      } else {
-        G_[a * netCount_ + a] += g;
-        G_[b * netCount_ + b] += g;
-        G_[a * netCount_ + b] -= g;
-        G_[b * netCount_ + a] -= g;
-      }
+      G_[a * netCount_ + a] += g;
+      G_[b * netCount_ + b] += g;
+      G_[a * netCount_ + b] -= g;
+      G_[b * netCount_ + a] -= g;
     }
   }
 

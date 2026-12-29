@@ -77,9 +77,8 @@ void MnaSystemSparse::addConductance(NetID a, NetID b, double g) {
   assert(a < netCount_ && b < netCount_);
   auto ia = static_cast<int>(a);
   auto ib = static_cast<int>(b);
-  if (a == b) {
-    triplets_.push_back({ia, ia, g});
-  } else {
+  // With both ends on one net there is no current, whatever the net's voltage.
+  if (a != b) {
     triplets_.push_back({ia, ia, g});
     triplets_.push_back({ib, ib, g});
     triplets_.push_back({ia, ib, -g});
@@ -111,9 +110,11 @@ MnaSystemSparse::EntryId MnaSystemSparse::declareEntry(NetID row, NetID col) {
 }
 
 MnaSystemSparse::ConductanceEntries MnaSystemSparse::declareConductance(NetID a, NetID b) {
+  assert(a < netCount_ && b < netCount_);
   if (a == b) {
-    // A conductance from a net to itself is its diagonal entry alone.
-    return {declareEntry(a, a), 0, 0, 0};
+    // A conductance from a net to itself stamps nothing: its four entries
+    // are the one that takes stamps and discards them.
+    return {0, 0, 0, 0};
   }
   return {declareEntry(a, a), declareEntry(b, b), declareEntry(a, b), declareEntry(b, a)};
 }

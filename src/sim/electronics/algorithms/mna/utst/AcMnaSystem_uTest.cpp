@@ -69,6 +69,26 @@ TEST(AcMnaTest, ResistiveCircuit_FrequencyIndependent) {
   }
 }
 
+/**
+ * @test An admittance with both ends on one net stamps nothing: a tap behind
+ *       1 kohm, with a conductance and a capacitor from the tap to itself,
+ *       stays at the source's voltage.
+ */
+TEST(AcMnaTest, AdmittanceBetweenANetAndItselfStampsNothing) {
+  constexpr NetID GND = 0, VIN = 1, VOUT = 2;
+  AcMnaSystem ac(3, 2.0 * std::numbers::pi * 1000.0);
+  ac.stampConductance(VIN, VOUT, 1.0 / R_1K);
+  ac.stampConductance(VOUT, VOUT, 1.0 / R_1K);
+  ac.stampCapacitor(VOUT, VOUT, 1e-6);
+  ac.addVoltageSource(VIN, GND, Complex(5.0, 0.0));
+
+  const auto RESULT = ac.solve();
+  ASSERT_TRUE(RESULT.success);
+  // Loaded by either to ground the tap would be at 2.5 V or below.
+  EXPECT_NEAR(std::abs(RESULT.nodeVoltages[VOUT]), 5.0, 1e-9);
+  EXPECT_NEAR(std::arg(RESULT.nodeVoltages[VOUT]), 0.0, 1e-9);
+}
+
 /** @test Verify capacitor impedance varies with frequency. */
 TEST(AcMnaTest, CapacitorImpedance) {
   // Simple RC: Vin -> R=1k -> Vout -> C=1uF -> GND

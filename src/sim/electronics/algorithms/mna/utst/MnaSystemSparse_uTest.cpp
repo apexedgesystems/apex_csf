@@ -1133,10 +1133,11 @@ TEST(MnaSystemSparseTest, TripletsMatchSeesDeclaredEntryValues) {
 }
 
 /**
- * @test A conductance declared from a net to itself is that net's diagonal
- *       entry, as the same conductance stamped by its nets is.
+ * @test A conductance from a net to itself stamps nothing, declared or
+ *       stamped by its nets: it carries no current, so the tap it sits on
+ *       stays at the source's voltage.
  */
-TEST(MnaSystemSparseTest, ConductanceDeclaredFromANetToItselfIsItsDiagonal) {
+TEST(MnaSystemSparseTest, ConductanceFromANetToItselfStampsNothing) {
   const auto TAP = [](bool declared) {
     MnaSystemSparse mna(3);
     mna.addVoltageSource(1, 0, 10.0);
@@ -1149,9 +1150,9 @@ TEST(MnaSystemSparseTest, ConductanceDeclaredFromANetToItselfIsItsDiagonal) {
     EXPECT_TRUE(mna.factorize());
     return mna.solve().nodeVoltages[2];
   };
-  // The diagonal entry alone loads the tap as 1 kohm to ground would.
-  EXPECT_NEAR(TAP(false), 5.0, TOL);
-  EXPECT_NEAR(TAP(true), 5.0, TOL);
+  // Loaded as by 1 kohm to ground the tap would be at 5 V.
+  EXPECT_NEAR(TAP(false), 10.0, TOL);
+  EXPECT_NEAR(TAP(true), 10.0, TOL);
 }
 
 /**
