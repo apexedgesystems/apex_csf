@@ -127,10 +127,13 @@ public:
    * @brief Nonblocking write from a caller-provided buffer.
    * Writes as much as the kernel will accept now and keeps none of the rest: the bytes not
    * taken, and where in the buffer they start, are the caller's to keep and send again. A
-   * write that takes less than the buffer asks for one writable event for that client, which
-   * processEvents() answers with one call of the setOnClientWritable() callback. The bytes
-   * taken are in the stream for good: a caller that sends something else next, and not the
-   * rest, has put a part of this buffer in front of it.
+   * write that takes less than the buffer leaves that client a writable interest, and a
+   * client has one at most: further writes that take less before it is answered add nothing.
+   * processEvents() answers it with one call of the setOnClientWritable() callback, however
+   * many writes asked. The bytes taken are in the stream for good: a caller that sends
+   * something else next, and not the rest, has put a part of this buffer in front of it. A
+   * caller with more than one buffer cut short keeps what is left of them in order and sends
+   * it at the callback.
    * @return bytes the kernel took (>=0; 0 when the socket would block), or -1 on error.
    * @note NOT RT-safe: a nonblocking send system call, and an epoll_ctl call when the socket
    *       takes less than the buffer. Allocates only to fill `error` on a failed call.
@@ -165,6 +168,10 @@ public:
   /**
    * @brief Closes the connection to a client.
    * Removes the client from the internal set, removes from epoll, and closes its socket.
+   * Does nothing for a number that is not a client. Called on the event-loop thread: from a
+   * callback, or between two calls of processEvents(). Called from a callback it also
+   * withdraws what the running pass still holds for that client, so no event of a closed
+   * client reaches a client accepted on its number later in the pass.
    * @note NOT RT-safe: Modifies client set under lock, close syscall.
    */
   void closeConnection(int clientfd);
@@ -202,10 +209,11 @@ public:
    * @param callback RT-safe delegate: void(void* ctx, int clientfd) noexcept.
    * @note RT-safe: No heap allocation.
    *
-   * The callback runs once for a write() that took less than its buffer, when the socket
-   * next has room. It may write again (a write that again takes less asks for the next
-   * call) and it may close the client. A client that the readable callback closed in the
-   * same pass of processEvents() gets no call.
+   * The callback runs once for a client's writable interest, when the socket next has room:
+   * once for every write() that took less than its buffer since the last call, not once for
+   * each. It may write again (a write that again takes less asks for the next call) and it
+   * may close the client. A client closed earlier in the same pass of processEvents() gets
+   * no call.
    */
   void setOnClientWritable(apex::concurrency::Delegate<void, int> callback);
 
@@ -344,12 +352,16 @@ private:
   const std::string port_; /**< Port number. */
   const std::string desc_; /**< Concatenated description for logging. */
 
-  /// Whether a descriptor is a connected client. Takes the client mutex.
-  [[nodiscard]] bool isClient(int clientfd) const;
-
   // The connected clients.
   std::unordered_set<int> clientsSockfds_;
   mutable std::mutex clientsMutex_;
+
+  /// What data.fd reads in an event of the running pass whose client was closed during it.
+  static constexpr int WITHDRAWN = -1;
+
+  // The events of the pass processEvents() is in; none between passes.
+  epoll_event* pass_{nullptr};
+  int passCount_{0};
 
   // Logging
   bool loggingEnabled_{false};

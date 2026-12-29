@@ -246,12 +246,15 @@ std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes,
   return incomplete;
 }
 
-bool TcpSocketServer::isClient(int clientfd) const {
-  std::lock_guard<std::mutex> lock(clientsMutex_);
-  return clientsSockfds_.find(clientfd) != clientsSockfds_.end();
-}
-
 void TcpSocketServer::closeConnection(int clientfd) {
+  // A number that is no client is not this server's to close: it may be a client closed
+  // before, whose number is another descriptor by now.
+  {
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    if (clientsSockfds_.find(clientfd) == clientsSockfds_.end()) {
+      return;
+    }
+  }
   // Invoke callback before cleanup (allows final reads/state inspection)
   if (onConnectionClosed_) {
     onConnectionClosed_(clientfd);
@@ -259,6 +262,13 @@ void TcpSocketServer::closeConnection(int clientfd) {
   {
     std::lock_guard<std::mutex> lock(clientsMutex_);
     clientsSockfds_.erase(clientfd);
+  }
+  // The number is free once the descriptor is closed, and an accept later in the pass may
+  // give it to a new client. What the pass still holds for this client is withdrawn first.
+  for (int i = 0; i < passCount_; ++i) {
+    if (pass_[i].data.fd == clientfd) {
+      pass_[i].data.fd = WITHDRAWN;
+    }
   }
   (void)apex::helpers::net::epollDel(epfd_.get(), clientfd);
   ::close(clientfd);
@@ -283,9 +293,33 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
   if (nfds <= 0)
     return;
 
+  // closeConnection() reaches the events of this pass through these two for as long as the
+  // pass lasts.
+  struct Pass {
+    Pass(TcpSocketServer& of, epoll_event* events, int count)
+        : server(of), outerEvents(of.pass_), outerCount(of.passCount_) {
+      server.pass_ = events;
+      server.passCount_ = count;
+    }
+    Pass(const Pass&) = delete;
+    Pass& operator=(const Pass&) = delete;
+    ~Pass() {
+      server.pass_ = outerEvents;
+      server.passCount_ = outerCount;
+    }
+    TcpSocketServer& server;
+    epoll_event* const outerEvents;
+    const int outerCount;
+  } const PASS(*this, events.data(), nfds);
+
   for (int i = 0; i < nfds; ++i) {
     const int FD = events[i].data.fd;
     const uint32_t EV = events[i].events;
+
+    // The event of a client that a callback closed earlier in this pass.
+    if (FD == WITHDRAWN) {
+      continue;
+    }
 
     // Stop signal
     if (stopfd_ && FD == stopfd_.get()) {
@@ -405,11 +439,11 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
     }
 
     // A readable callback may have closed the client; then there is nobody to tell.
-    if ((EV & EPOLLOUT) && isClient(FD)) {
-      // One writable event answers one short write. The interest is dropped before the
-      // callback, not after it: a write the callback makes and the socket takes part of asks
-      // for the next event, and a callback that closes the client leaves no descriptor to
-      // change.
+    if ((EV & EPOLLOUT) && events[i].data.fd == FD) {
+      // One writable event answers the client's interest, however many short writes asked for
+      // it. The interest is dropped before the callback, not after it: a write the callback makes
+      // and the socket takes part of asks for the next event, and a callback that closes the client
+      // leaves no descriptor to change.
       (void)apex::helpers::net::epollMod(epfd_.get(), FD, EPOLLIN | EPOLLRDHUP | EPOLLET);
       if (onClientWritable_) {
         onClientWritable_(FD);

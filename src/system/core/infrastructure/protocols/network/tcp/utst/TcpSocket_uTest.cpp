@@ -10,12 +10,22 @@
 #include "src/system/core/infrastructure/protocols/network/tcp/inc/TcpSocketClient.hpp"
 #include "src/system/core/infrastructure/protocols/network/tcp/inc/TcpSocketServer.hpp"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -722,6 +732,299 @@ TEST(TcpSocketServerTest, AClientClosedByTheReadableCallbackGetsNoWritableCall) 
   EXPECT_EQ(calls.readableCalls, 1);
   EXPECT_EQ(calls.writableCalls, 0);
   EXPECT_EQ(net.server.connectionCount(), 0U);
+}
+
+/* ----------------------------- One Pass, In A Chosen Order ----------------------------- */
+
+namespace {
+
+/// What the next epoll_wait() of this process is to return: every event it can gather of the
+/// client `first`, of the client `last` and of at least one other descriptor (the listener),
+/// in that order. The kernel's own order within one pass is not a thing a test can ask for.
+struct PassOrder {
+  static inline bool armed{false};
+  static inline int first{-1};
+  static inline int last{-1};
+  static inline bool complete{false}; ///< The pass held all three.
+
+  static void arm(int firstClient, int lastClient) {
+    first = firstClient;
+    last = lastClient;
+    complete = false;
+    armed = true;
+  }
+};
+
+/// A client socket of the test's own, connected to the loopback port and closed with the
+/// object.
+struct RawClient {
+  explicit RawClient(const std::string& port) : fd(::socket(AF_INET, SOCK_STREAM, 0)) {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<std::uint16_t>(std::stoi(port)));
+    connected = fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+  }
+  RawClient(const RawClient&) = delete;
+  RawClient& operator=(const RawClient&) = delete;
+  ~RawClient() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+
+  /// Reads `count` bytes, waiting up to two seconds for each part.
+  [[nodiscard]] bool readExactly(std::size_t count) const {
+    std::vector<uint8_t> sink(std::size_t{1} << 16);
+    while (count > 0) {
+      pollfd waitFor{fd, POLLIN, 0};
+      if (::poll(&waitFor, 1, 2000) != 1) {
+        return false;
+      }
+      const ssize_t READ = ::recv(fd, sink.data(), std::min(count, sink.size()), 0);
+      if (READ <= 0) {
+        return false;
+      }
+      count -= static_cast<std::size_t>(READ);
+    }
+    return true;
+  }
+
+  int fd;
+  bool connected{false};
+};
+
+/// What a closed client had waiting for it in the pass that closed it.
+enum class Waiting : std::uint8_t { HANGUP, READABLE, WRITABLE };
+
+/// The callbacks of a server whose first client's readable callback closes the second, and
+/// every call they got.
+struct ClosesAnother {
+  static void opened(void* ctx, int clientfd) noexcept {
+    static_cast<ClosesAnother*>(ctx)->openedFds.push_back(clientfd);
+  }
+  static void closed(void* ctx, int clientfd) noexcept {
+    static_cast<ClosesAnother*>(ctx)->closedFds.push_back(clientfd);
+  }
+  static void readable(void* ctx, int clientfd) noexcept {
+    auto* self = static_cast<ClosesAnother*>(ctx);
+    self->readableFds.push_back(clientfd);
+    std::array<uint8_t, 64> sink{};
+    while (::recv(clientfd, sink.data(), sink.size(), MSG_DONTWAIT) > 0) {
+    }
+    if (self->closeTheSecond && clientfd == self->openedFds[0]) {
+      self->closeTheSecond = false;
+      self->server->closeConnection(self->openedFds[1]);
+    }
+  }
+  static void writable(void* ctx, int clientfd) noexcept {
+    static_cast<ClosesAnother*>(ctx)->writableFds.push_back(clientfd);
+  }
+
+  explicit ClosesAnother(TcpSocketServer* of) : server(of) {}
+
+  [[nodiscard]] static long count(const std::vector<int>& calls, int clientfd) {
+    return std::count(calls.begin(), calls.end(), clientfd);
+  }
+
+  TcpSocketServer* server;
+  bool closeTheSecond{false};
+  std::vector<int> openedFds;
+  std::vector<int> closedFds;
+  std::vector<int> readableFds;
+  std::vector<int> writableFds;
+};
+
+/// Clients A and B are connected. In one pass, in this order: A is readable and its callback
+/// closes B; the listener accepts C, which takes B's number; then comes what B had waiting.
+/// None of that may reach C.
+void aNewClientOnAClosedClientsNumber(const std::string& port, Waiting waiting) {
+  TcpSocketServer server("127.0.0.1", port);
+  ClosesAnother calls{&server};
+  server.setOnNewConnection({ClosesAnother::opened, &calls});
+  server.setOnConnectionClosed({ClosesAnother::closed, &calls});
+  server.setOnClientReadable({ClosesAnother::readable, &calls});
+  server.setOnClientWritable({ClosesAnother::writable, &calls});
+  std::string err;
+  ASSERT_EQ(server.init(err), TCP_SERVER_SUCCESS) << err;
+
+  const auto ACCEPT = [&server, &calls](std::size_t clients) {
+    for (int i = 0; i < 100 && calls.openedFds.size() != clients; ++i) {
+      server.processEvents(10);
+    }
+    return calls.openedFds.size() == clients;
+  };
+  const RawClient A(port);
+  ASSERT_TRUE(A.connected);
+  ASSERT_TRUE(ACCEPT(1));
+  const RawClient B(port);
+  ASSERT_TRUE(B.connected);
+  ASSERT_TRUE(ACCEPT(2));
+  const int A_FD = calls.openedFds[0];
+  const int B_FD = calls.openedFds[1];
+
+  // What B has waiting when the pass begins.
+  const std::array<uint8_t, 1> BYTE{0x01};
+  switch (waiting) {
+  case Waiting::HANGUP:
+    ASSERT_EQ(::shutdown(B.fd, SHUT_WR), 0);
+    break;
+  case Waiting::READABLE:
+    ASSERT_EQ(::send(B.fd, BYTE.data(), BYTE.size(), 0), 1);
+    break;
+  case Waiting::WRITABLE: {
+    // A write B's socket takes part of asks for a writable event; B then reads that part.
+    const std::vector<uint8_t> BLOCK(MORE_THAN_A_SOCKET_HOLDS, 0x5A);
+    const ssize_t TAKEN = server.write(B_FD, apex::compat::bytes_span(BLOCK.data(), BLOCK.size()));
+    ASSERT_GT(TAKEN, 0);
+    ASSERT_LT(TAKEN, static_cast<ssize_t>(BLOCK.size()));
+    ASSERT_TRUE(B.readExactly(static_cast<std::size_t>(TAKEN)));
+    break;
+  }
+  }
+  ASSERT_EQ(::send(A.fd, BYTE.data(), BYTE.size(), 0), 1);
+  const RawClient C(port);
+  ASSERT_TRUE(C.connected);
+
+  calls.closeTheSecond = true;
+  PassOrder::arm(A_FD, B_FD);
+  server.processEvents(1000);
+  ASSERT_TRUE(PassOrder::complete) << "the pass did not hold A's event, the listener's and B's";
+
+  // C was accepted in that pass, on the number B's close had just freed.
+  ASSERT_EQ(calls.openedFds.size(), 3U);
+  const int C_FD = calls.openedFds[2];
+  ASSERT_EQ(C_FD, B_FD);
+
+  // B was closed once, by A's callback. What B had waiting reached nobody.
+  EXPECT_EQ(calls.closedFds, std::vector<int>{B_FD});
+  EXPECT_EQ(calls.readableFds, std::vector<int>{A_FD});
+  EXPECT_TRUE(calls.writableFds.empty());
+  EXPECT_EQ(server.connectionCount(), 2U);
+
+  // C is a client like any other: it is written to, it is read from, and it stays.
+  ASSERT_EQ(server.write(C_FD, apex::compat::bytes_span(BYTE.data(), BYTE.size())), 1);
+  EXPECT_TRUE(C.readExactly(1));
+  ASSERT_EQ(::send(C.fd, BYTE.data(), BYTE.size(), 0), 1);
+  for (int i = 0; i < 100 && calls.count(calls.readableFds, C_FD) == 0; ++i) {
+    server.processEvents(10);
+  }
+  EXPECT_EQ(calls.count(calls.readableFds, C_FD), 1);
+  server.processEvents(20);
+  EXPECT_EQ(calls.closedFds, std::vector<int>{B_FD});
+  EXPECT_EQ(server.connectionCount(), 2U);
+}
+
+} // namespace
+
+/// Every epoll_wait() of this process, the server's among them: the kernel's, unless PassOrder
+/// has armed this call.
+extern "C" int epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) {
+  const auto KERNEL = [epfd](epoll_event* out, int max, int waitMs) {
+    return static_cast<int>(::syscall(SYS_epoll_pwait, epfd, out, max, waitMs, nullptr, 0));
+  };
+  if (!PassOrder::armed) {
+    return KERNEL(events, maxevents, timeout);
+  }
+  PassOrder::armed = false;
+
+  // Edge-triggered events are handed over once, so what each wait returns is kept until the
+  // three are there.
+  std::array<epoll_event, 8> got{};
+  int count = 0;
+  const auto HAS = [&got, &count](int fd) {
+    return std::any_of(got.begin(), got.begin() + count,
+                       [fd](const epoll_event& e) { return e.data.fd == fd; });
+  };
+  const auto HAS_ANOTHER = [&got, &count] {
+    return std::any_of(got.begin(), got.begin() + count, [](const epoll_event& e) {
+      return e.data.fd != PassOrder::first && e.data.fd != PassOrder::last;
+    });
+  };
+  const auto DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!(HAS(PassOrder::first) && HAS(PassOrder::last) && HAS_ANOTHER()) &&
+         count < static_cast<int>(got.size()) && std::chrono::steady_clock::now() < DEADLINE) {
+    std::array<epoll_event, 8> part{};
+    const int N = KERNEL(part.data(), static_cast<int>(got.size()) - count, 20);
+    for (int i = 0; i < N; ++i) {
+      auto* const SAME = std::find_if(got.begin(), got.begin() + count, [&part, i](const auto& e) {
+        return e.data.fd == part[static_cast<std::size_t>(i)].data.fd;
+      });
+      if (SAME != got.begin() + count) {
+        SAME->events |= part[static_cast<std::size_t>(i)].events;
+      } else {
+        got[static_cast<std::size_t>(count++)] = part[static_cast<std::size_t>(i)];
+      }
+    }
+  }
+  PassOrder::complete = HAS(PassOrder::first) && HAS(PassOrder::last) && HAS_ANOTHER();
+
+  const auto RANK = [](const epoll_event& e) {
+    return e.data.fd == PassOrder::first ? 0 : (e.data.fd == PassOrder::last ? 2 : 1);
+  };
+  std::stable_sort(got.begin(), got.begin() + count,
+                   [&RANK](const auto& a, const auto& b) { return RANK(a) < RANK(b); });
+  const int OUT = std::min(count, maxevents);
+  std::copy(got.begin(), got.begin() + OUT, events);
+  return OUT;
+}
+
+/**
+ * @test TcpSocketServerTest.AClosedClientsHangupDoesNotCloseTheClientAcceptedOnItsNumber
+ * @brief Verifies the hangup a pass holds for a client that a callback closes earlier in
+ *        that pass does not close the client accepted on its number in between.
+ */
+TEST(TcpSocketServerTest, AClosedClientsHangupDoesNotCloseTheClientAcceptedOnItsNumber) {
+  aNewClientOnAClosedClientsNumber("9110", Waiting::HANGUP);
+}
+
+/**
+ * @test TcpSocketServerTest.AClosedClientsReadableEventIsNotToldToTheClientOnItsNumber
+ * @brief Verifies the same for a readable event: the readable callback is not called for
+ *        the new client with what the closed one had sent.
+ */
+TEST(TcpSocketServerTest, AClosedClientsReadableEventIsNotToldToTheClientOnItsNumber) {
+  aNewClientOnAClosedClientsNumber("9111", Waiting::READABLE);
+}
+
+/**
+ * @test TcpSocketServerTest.AClosedClientsWritableEventIsNotToldToTheClientOnItsNumber
+ * @brief Verifies the same for a writable event: the writable callback is not called for
+ *        the new client, which made no short write.
+ */
+TEST(TcpSocketServerTest, AClosedClientsWritableEventIsNotToldToTheClientOnItsNumber) {
+  aNewClientOnAClosedClientsNumber("9112", Waiting::WRITABLE);
+}
+
+/**
+ * @test TcpSocketServerTest.ClosingANumberThatIsNoClientLeavesItsDescriptorAlone
+ * @brief Verifies closeConnection() closes a client once: a number that is no client of the
+ *        server, or that was one and is another descriptor now, is not closed and is not
+ *        told to the closed callback.
+ */
+TEST(TcpSocketServerTest, ClosingANumberThatIsNoClientLeavesItsDescriptorAlone) {
+  Stepped net("9113");
+  ClosesAnother calls{&net.server};
+  net.server.setOnConnectionClosed({ClosesAnother::closed, &calls});
+  ASSERT_TRUE(net.connect());
+
+  std::array<int, 2> pipeFds{-1, -1};
+  ASSERT_EQ(::pipe(pipeFds.data()), 0);
+  net.server.closeConnection(pipeFds[0]);
+  EXPECT_NE(::fcntl(pipeFds[0], F_GETFD), -1);
+  EXPECT_TRUE(calls.closedFds.empty());
+
+  // The client's number, closed, is the lowest free one: the next descriptor takes it.
+  net.server.closeConnection(net.fd);
+  const int TAKES_THE_NUMBER = ::dup(pipeFds[1]);
+  ASSERT_EQ(TAKES_THE_NUMBER, net.fd);
+  net.server.closeConnection(net.fd);
+  EXPECT_NE(::fcntl(TAKES_THE_NUMBER, F_GETFD), -1);
+  EXPECT_EQ(calls.closedFds, std::vector<int>{net.fd});
+
+  ::close(TAKES_THE_NUMBER);
+  ::close(pipeFds[0]);
+  ::close(pipeFds[1]);
 }
 
 /**

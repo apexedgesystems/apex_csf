@@ -24,10 +24,10 @@ High-performance, connection-oriented TCP socket implementation with epoll-based
 
 ## 1. Quick Reference
 
-| Component         | Purpose                             | RT-Safe I/O                                            |
-| ----------------- | ----------------------------------- | ------------------------------------------------------ |
-| `TcpSocketServer` | Accept connections, stream I/O      | No: one nonblocking system call for each read or write |
-| `TcpSocketClient` | Connect to server, request/response | No: waits in `epoll_wait` up to its timeout            |
+| Component         | Purpose                             | RT-Safe I/O                                                                                                        |
+| ----------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TcpSocketServer` | Accept connections, stream I/O      | No: a nonblocking system call for each read or write, and an `epoll_ctl` call for a write the socket takes part of |
+| `TcpSocketClient` | Connect to server, request/response | No: waits in `epoll_wait` up to its timeout                                                                        |
 
 ### Headers
 
@@ -116,7 +116,9 @@ Single epoll instance owns all waiting (accept + client I/O) via `processEvents(
 
 The server queues nothing for a client. A write the socket cannot take whole is not finished later: `write()` returns what the kernel took and keeps neither the rest nor where it starts. What it took is in the stream for good, so a caller that sends frames and writes the next frame after a part of one has broken that client's stream: the receiver reads the next frame as the rest of the cut one. Such a caller either keeps the rest and sends it first, or closes the client. `writeAll()` makes one `write()` for each client and returns how many did not take the whole buffer, a failed send among them; the count does not say which clients, how much each took, or that the others have received anything. Its optional callback is told each such client and what its `write()` returned, and may close it.
 
-A `write()` that takes less than its buffer asks for one writable event. `processEvents()` answers it with one call of the `setOnClientWritable()` callback when the socket has room again; a write made inside the callback that again takes less asks for the next call.
+A `write()` that takes less than its buffer leaves that client a writable interest. A client has one at most: two writes cut short before the next `processEvents()` get one call of the `setOnClientWritable()` callback between them, when the socket has room again, and not one each. The caller keeps what is left of each buffer, in order, and sends it at the callback. A write made inside the callback that again takes less asks for the next call.
+
+A callback may close any client, its own or another, with `closeConnection()`, and so may the caller between two calls of `processEvents()`; it is not called from another thread. A pass of `processEvents()` gathers events for several clients before it tells any of them, and a closed client's descriptor number is free for the next accept. Closing a client withdraws what the running pass still holds for it, so an event gathered for a closed client is never told to a client accepted on its number. `closeConnection()` does nothing for a number that is not a client.
 
 ### Platform: Linux-Only
 
@@ -153,8 +155,9 @@ TcpSocketServer(const std::string& addr, const std::string& port);
  */
 uint8_t init(std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 
-// I/O (NOT RT-safe: one nonblocking system call each; no allocation unless a failed call
-// fills `error`)
+// I/O (NOT RT-safe: a nonblocking recv or send system call each, and write() adds an
+// epoll_ctl call when the socket takes less than the buffer; no allocation unless a failed
+// call fills `error`)
 ssize_t read(int clientfd, apex::compat::bytes_span bytes,
              std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 ssize_t write(int clientfd, apex::compat::bytes_span bytes,
@@ -163,7 +166,8 @@ ssize_t write(int clientfd, apex::compat::bytes_span bytes,
 // 64 clients. Returns how many clients did not take the whole buffer; onIncomplete is told
 // each of them and what its write() returned.
 std::size_t writeAll(apex::compat::bytes_span bytes, IncompleteWrite onIncomplete = {});
-void closeConnection(int clientfd);              // NOT RT-safe: modifies client set under lock
+// NOT RT-safe: modifies client set under lock. Event-loop thread only; no-op for a non-client.
+void closeConnection(int clientfd);
 
 // Event loop
 void processEvents(int timeoutMilliSecs);  // NOT RT-safe: blocks on epoll_wait
