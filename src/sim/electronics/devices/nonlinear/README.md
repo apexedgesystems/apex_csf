@@ -233,14 +233,20 @@ types and three temperatures (-40, 27 and 85 C). The
 grid crosses body bias from -3 V to 0.3 V, gate voltage from 0 to 5 V and
 drain voltage from -2 to 5 V. At every point the drain current, `gm`, `gds`,
 `gmbs`, the turn-on and saturation voltages and both junction currents agree
-with ngspice's device to 1e-9 relative, which the test requires. The largest
+with ngspice's device to 1e-9 of the value and 1e-18 A or S besides (1e-12 V
+for the two voltages), which is what the test allows. The largest
 differences measured, relative to the larger value and to at least 1 pA or
 1 pS:
 
 | Cards                          | Drain current | `gm`, `gds`, `gmbs` |
 | ------------------------------ | ------------- | ------------------- |
 | 14 without a limiting velocity | 7.9e-12       | 7.9e-12             |
-| 3 with `VMAX`                  | 5.5e-13       | 2.1e-11             |
+| 2 with `VMAX` and `NFS`        | 4.5e-13       | 2.7e-11             |
+| 1 with `VMAX` and no `NFS`     | 1.4e-08       | 3.3e-08             |
+
+The last row is on a drain current below 0.1 nA and a `gmbs` below 0.1 nS.
+The two models differ there by no more than 1.1e-18 A and S, which is within
+the absolute allowance.
 
 **Behaviour shared with ngspice's device.** The model reproduces these, so
 a result here is the result ngspice gives:
@@ -439,8 +445,8 @@ relative to the larger value and to at least 1 pA, 1 pS or 1 mV:
 
 | Quantity                        | Largest difference |
 | ------------------------------- | ------------------ |
-| Drain current                   | 5.4e-14            |
-| `gm`, `gds`, `gmbs`             | 6.9e-12            |
+| Drain current                   | 5.3e-14            |
+| `gm`, `gds`, `gmbs`             | 6.5e-12            |
 | Turn-on and saturation voltages | 2.7e-14            |
 | Junction currents               | 1.3e-13            |
 
