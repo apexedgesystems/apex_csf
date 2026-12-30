@@ -1340,6 +1340,157 @@ TEST(ApexInterfaceTest, AClientThatSendsWithEveryReceiveStreamTakenIsClosed) {
   EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
 }
 
+/// One life of an interface: a client leaves the first part of a PING and is still connected
+/// when the interface shuts down. Configured again on the next port, the interface answers
+/// the next client's NOOP, and answers nothing else: the part went with the shutdown.
+void aPartOfACommandEndsWithTheShutdown(CommandsFromClients& net, std::uint16_t sequence) {
+  const auto PART_OF =
+      net.framed(CommandsFromClients::PING, sequence, std::vector<std::uint8_t>(18, 0x11));
+  TcpSocketClient* const LEAVES_A_PART = net.connect();
+  ASSERT_NE(LEAVES_A_PART, nullptr);
+  ASSERT_TRUE(net.send(LEAVES_A_PART, PART_OF, 0, net.firstPart()));
+  ASSERT_EQ(net.iface.shutdown(), Status::SUCCESS);
+  net.clients.clear();
+
+  ++net.tun.port;
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  TcpSocketClient* const NEXT = net.connect();
+  ASSERT_NE(NEXT, nullptr);
+  const auto NEXT_SEQUENCE = static_cast<std::uint16_t>(sequence + 1);
+  const auto WHOLE = net.framed(CommandsFromClients::NOOP, NEXT_SEQUENCE, {});
+  ASSERT_TRUE(net.send(NEXT, WHOLE, 0, WHOLE.size()));
+  EXPECT_EQ(net.answers(NEXT),
+            (std::vector<Answer>{{true, CommandsFromClients::NOOP, NEXT_SEQUENCE, {}}}));
+}
+
+/** @test What a client had sent of a command does not outlive a shutdown. One interface
+ * object is shut down with a part read and configured again, under SLIP, then under COBS,
+ * with a second shutdown and a configuration that fails in between: each time the next
+ * client's command gets its own answer and no other. */
+TEST(ApexInterfaceTest, APartOfACommandDoesNotOutliveAShutdown) {
+  CommandsFromClients net(6247, FramingType::SLIP);
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  aPartOfACommandEndsWithTheShutdown(net, 1);
+  if (::testing::Test::HasFatalFailure()) {
+    return;
+  }
+
+  // The client that was just answered leaves a part too; the interface is shut down twice,
+  // and its next configuration fails on a port that is taken.
+  const auto PART_OF =
+      net.framed(CommandsFromClients::PING, 3, std::vector<std::uint8_t>(18, 0x22));
+  ASSERT_TRUE(net.send(net.clients.back().get(), PART_OF, 0, net.firstPart()));
+  ASSERT_EQ(net.iface.shutdown(), Status::SUCCESS);
+  ASSERT_EQ(net.iface.shutdown(), Status::SUCCESS);
+  net.clients.clear();
+  {
+    ++net.tun.port;
+    apex::protocols::tcp::TcpSocketServer taken("127.0.0.1", std::to_string(net.tun.port));
+    std::string err;
+    ASSERT_EQ(taken.init(err), apex::protocols::tcp::TCP_SERVER_SUCCESS) << err;
+    ASSERT_EQ(net.iface.configure(net.tun), Status::ERROR_CREATE_SERVER);
+  }
+
+  net.tun.framing = FramingType::COBS;
+  ++net.tun.port;
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  TcpSocketClient* const AFTER_THE_FAILURE = net.connect();
+  ASSERT_NE(AFTER_THE_FAILURE, nullptr);
+  const auto WHOLE = net.framed(CommandsFromClients::NOOP, 4, {});
+  ASSERT_TRUE(net.send(AFTER_THE_FAILURE, WHOLE, 0, WHOLE.size()));
+  EXPECT_EQ(net.answers(AFTER_THE_FAILURE),
+            (std::vector<Answer>{{true, CommandsFromClients::NOOP, 4, {}}}));
+  net.clients.clear();
+  net.step();
+
+  aPartOfACommandEndsWithTheShutdown(net, 5);
+  EXPECT_EQ(net.iface.rxClientsRefused(), 0U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/// Every receive stream is taken, each by a client that has sent a part, when the interface
+/// shuts down. Configured again, it reads from as many clients again: each sends a part,
+/// then the rest, and each is answered with its own payload. None is refused.
+void everyReceiveStreamIsFreeAfterAShutdown(std::uint16_t port, FramingType framing) {
+  CommandsFromClients net(port, framing);
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  const std::size_t PART = net.firstPart();
+  const auto LEFT = net.framed(CommandsFromClients::PING, 50, std::vector<std::uint8_t>(18, 0x11));
+  for (std::size_t i = 0; i < ApexInterface::RX_STREAMS_MAX; ++i) {
+    TcpSocketClient* const CLIENT = net.connect();
+    ASSERT_NE(CLIENT, nullptr);
+    ASSERT_TRUE(net.send(CLIENT, LEFT, 0, PART));
+  }
+  ASSERT_EQ(net.iface.rxClientsRefused(), 0U);
+  ASSERT_EQ(net.iface.shutdown(), Status::SUCCESS);
+  net.clients.clear();
+
+  ++net.tun.port;
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  std::vector<TcpSocketClient*> senders;
+  std::vector<std::vector<std::uint8_t>> frames;
+  std::vector<Answer> expected;
+  for (std::size_t i = 0; i < ApexInterface::RX_STREAMS_MAX; ++i) {
+    const std::vector<std::uint8_t> ECHO(18, static_cast<std::uint8_t>(0x40 + i));
+    const auto SEQUENCE = static_cast<std::uint16_t>(i + 1);
+    frames.push_back(net.framed(CommandsFromClients::PING, SEQUENCE, ECHO));
+    expected.push_back({true, CommandsFromClients::PING, SEQUENCE, ECHO});
+    senders.push_back(net.connect());
+    ASSERT_NE(senders.back(), nullptr);
+    ASSERT_TRUE(net.send(senders.back(), frames.back(), 0, PART));
+  }
+  for (std::size_t i = 0; i < senders.size(); ++i) {
+    ASSERT_TRUE(net.send(senders[i], frames[i], PART, frames[i].size() - PART));
+  }
+  EXPECT_EQ(net.answers(senders.back()), expected);
+  EXPECT_EQ(net.iface.rxClientsRefused(), 0U);
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test A shutdown frees every receive stream, under SLIP. */
+TEST(ApexInterfaceTest, SlipEveryReceiveStreamIsFreeAfterAShutdown) {
+  everyReceiveStreamIsFreeAfterAShutdown(6254, FramingType::SLIP);
+}
+
+/** @test A shutdown frees every receive stream, under COBS. */
+TEST(ApexInterfaceTest, CobsEveryReceiveStreamIsFreeAfterAShutdown) {
+  everyReceiveStreamIsFreeAfterAShutdown(6256, FramingType::COBS);
+}
+
+/// A and B have each sent the first part of a PING when A's connection ends. B sends the
+/// rest of its own and is answered with its own payload: A's close took A's part alone.
+void aClientsCloseLeavesAnothersPartAlone(std::uint16_t port, FramingType framing) {
+  CommandsFromClients net(port, framing);
+  ASSERT_EQ(net.iface.configure(net.tun), Status::SUCCESS);
+  TcpSocketClient* const A = net.connect();
+  TcpSocketClient* const B = net.connect();
+  ASSERT_NE(A, nullptr);
+  ASSERT_NE(B, nullptr);
+  const std::vector<std::uint8_t> ECHO_B(18, 0x22);
+  const auto A_FRAME =
+      net.framed(CommandsFromClients::PING, 1, std::vector<std::uint8_t>(18, 0x11));
+  const auto B_FRAME = net.framed(CommandsFromClients::PING, 2, ECHO_B);
+  const std::size_t PART = net.firstPart();
+  ASSERT_TRUE(net.send(A, A_FRAME, 0, PART));
+  ASSERT_TRUE(net.send(B, B_FRAME, 0, PART));
+
+  net.clients.front().reset();
+  net.step();
+  ASSERT_TRUE(net.send(B, B_FRAME, PART, B_FRAME.size() - PART));
+  EXPECT_EQ(net.answers(B), (std::vector<Answer>{{true, CommandsFromClients::PING, 2, ECHO_B}}));
+  EXPECT_EQ(net.iface.shutdown(), Status::SUCCESS);
+}
+
+/** @test One client's close does not take another client's unfinished command, under SLIP. */
+TEST(ApexInterfaceTest, SlipAClientsCloseLeavesAnothersPartAlone) {
+  aClientsCloseLeavesAnothersPartAlone(6258, FramingType::SLIP);
+}
+
+/** @test One client's close does not take another client's unfinished command, under COBS. */
+TEST(ApexInterfaceTest, CobsAClientsCloseLeavesAnothersPartAlone) {
+  aClientsCloseLeavesAnothersPartAlone(6259, FramingType::COBS);
+}
+
 /** @test A multicast gives up the reference of every recipient it could not reach. One of two
  * inboxes is kept full (its component is never resolved, so no drain empties it), and the
  * multicast to both and to an unknown component is repeated more times than the pool has

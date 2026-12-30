@@ -331,15 +331,19 @@ decoder state and frame storage. One client's unfinished frame is never
 continued by another client's bytes, and several clients may send at once.
 
 A stream is taken at a client's first bytes and freed when its connection
-closes, whichever side closed it. There are `RX_STREAMS_MAX` (8) streams of
-`FRAME_BUFFER_MAX` (8,192) bytes, held in the interface itself, so nothing
-is allocated for a client. A client that sends when every stream is taken
-is closed and counted by `rxClientsRefused()`. A client that only listens
-takes no stream: the limit is on senders, not on connections.
+closes, whichever side closed it, or when the interface shuts down. A
+client holds its stream for as long as it is connected, between commands
+too. There are `RX_STREAMS_MAX` (8) streams of `FRAME_BUFFER_MAX` (8,192)
+bytes, held in the interface itself, so nothing is allocated for a client.
+A client that sends when every stream is taken is closed and counted by
+`rxClientsRefused()`: a deployment keeps at most eight clients that send
+commands connected, and disconnects the ones that are idle. A client that
+only listens takes no stream: the limit is on senders, not on connections.
 
 A class that derives from `InterfaceBase` is given the client with each
 read (`processBytesRx(serverId, client, rxData)`) and told when a client's
-connection has closed (`clientClosed(serverId, client)`). Returning false
+connection has closed (`clientClosed(serverId, client)`); `shutdown()`
+closes every client still connected and tells each one. Returning false
 from `processBytesRx()` closes the client.
 
 ### System Opcodes (0x0000-0x00FF)
@@ -549,7 +553,7 @@ iface.freezeQueues();
 
 | Directory    | Type                   | Tests | Runs with `make test` |
 | ------------ | ---------------------- | ----- | --------------------- |
-| `apex/utst/` | Unit tests             | 77    | Yes (one disabled)    |
+| `apex/utst/` | Unit tests             | 82    | Yes (one disabled)    |
 | `apex/ptst/` | Performance benchmarks | 28    | No (manual)           |
 
 ### Test Organization

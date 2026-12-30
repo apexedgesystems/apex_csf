@@ -113,9 +113,10 @@ public:
   [[nodiscard]] virtual Status configureSockets(const SocketConfiguration& cfg) noexcept;
 
   /**
-   * @brief Tear down servers and clear pipes/buffers. Idempotent.
+   * @brief Tear down servers and clear pipes/buffers. Idempotent. Every TCP client still
+   *        connected is closed and told to the implementation (clientClosed()).
    * @return Status result.
-   * @note NOT RT-safe: Closes sockets, deallocates pipes.
+   * @note NOT RT-safe: Closes sockets, deallocates pipes, allocates the list of clients.
    */
   [[nodiscard]] virtual Status shutdown() noexcept;
 
@@ -230,6 +231,9 @@ protected:
   /**
    * @brief Hook: a client's connection has ended. What an implementation kept for that
    *        client is dropped here; the number may name another connection afterwards.
+   *        shutdown() ends the connection of every client still there and calls this for
+   *        each, so nothing kept for a client reaches the next configuration. An interface
+   *        destroyed without shutdown() calls it for none.
    * @param serverId Server index.
    * @param client   The connection, as its server named it.
    */
