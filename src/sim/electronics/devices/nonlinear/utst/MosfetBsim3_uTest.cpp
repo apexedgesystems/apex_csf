@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 
@@ -820,6 +821,41 @@ TEST(MosfetBsim3Test, PrepareTakesJunctionCurrentsFromAreaAndPerimeter) {
   device = prepared(card, {.w = 1.0e-6, .l = 0.5e-6});
   EXPECT_DOUBLE_EQ(device.isDrain, 1.0e-14);
   EXPECT_DOUBLE_EQ(device.isSource, 1.0e-14);
+}
+
+/**
+ * @test A device temperature or a TNOM that is not a finite number of kelvins above zero
+ *       is refused, each by itself, and the device left alone; a cold device is taken.
+ */
+TEST(MosfetBsim3Test, PrepareRefusesATemperatureNotAboveZero) {
+  const double INFINITE = std::numeric_limits<double>::infinity();
+  const double NOT_A_NUMBER = std::numeric_limits<double>::quiet_NaN();
+  for (const double KELVIN : {0.0, -1.0, INFINITE, -INFINITE, NOT_A_NUMBER}) {
+    for (const bool NOMINAL : {false, true}) {
+      for (const bool SHORT_CHANNEL : {false, true}) {
+        MosfetBsim3Model card = SHORT_CHANNEL ? shortChannelCard() : MosfetBsim3Model{};
+        MosfetBsim3Instance instance = SHORT_CHANNEL ? SHORT : SQUARE;
+        (NOMINAL ? card.tnom : instance.temp) = KELVIN;
+        MosfetBsim3Device device;
+        device.leff = -1.0;
+        EXPECT_FALSE(MosfetBsim3::prepare(card, instance, device))
+            << KELVIN << " K as " << (NOMINAL ? "TNOM" : "the device's");
+        EXPECT_EQ(device.leff, -1.0) << KELVIN << " K as " << (NOMINAL ? "TNOM" : "the device's");
+      }
+    }
+  }
+
+  // -55 degrees Celsius.
+  MosfetBsim3Instance cold = SQUARE;
+  cold.temp = 218.15;
+  MosfetBsim3Device device;
+  ASSERT_TRUE(MosfetBsim3::prepare({}, cold, device));
+  const auto AT = MosfetBsim3::evaluate(1.0, 2.0, 0.0, 0.0, device);
+  EXPECT_GT(AT.channel.id, 0.0);
+  for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs, AT.ibd,
+                             AT.ibs, AT.gbd, AT.gbs}) {
+    EXPECT_TRUE(std::isfinite(VALUE));
+  }
 }
 
 /** @test A card or a geometry that cannot be a device is refused and the device left alone. */

@@ -209,7 +209,10 @@ stop-time check each catch it alone.
 
 ngspice's BSIM3 device writes its parameter check to `b3v33check.log` in the
 working directory each time a `LEVEL=8` card is loaded, through the wrapper
-as anywhere else. The BSIM3 comparison removes the file when a card is done.
+as anywhere else. The BSIM3 comparison runs each card in a working directory
+of its own, made under the system's temporary directory and removed when the
+card is done, so it neither writes the file into the directory it is started
+in nor removes one from it.
 
 #### Data Sources
 

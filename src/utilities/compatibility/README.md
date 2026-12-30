@@ -141,7 +141,8 @@ Compiler portability macros for hot-path, inlining and branch prediction hints.
 
 int processPacket() COMPAT_HOT;
 
-// A part two hot functions share: its body goes into each of them.
+// A part two hot functions share. GCC and Clang put its body into each of
+// them; on another compiler it is plain inline.
 COMPAT_ALWAYS_INLINE double threshold(double bias) { return 0.7 + 0.1 * bias; }
 
 if (COMPAT_LIKELY(packetValid)) {

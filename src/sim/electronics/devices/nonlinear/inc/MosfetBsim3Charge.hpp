@@ -22,16 +22,19 @@
  * terminal is the difference of two of them and no charge is lost over a
  * cycle of the voltages.
  *
- * RT-safety: RT-safe (no allocations, pure math).
+ * RT-safety: RT-safe (no allocations, pure math), the stamp into a sparse
+ * system through entries declared beforehand.
  * Thread-safety: Safe (no shared state).
  */
 
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetCharge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetOperatingPoint.hpp"
+#include "src/utilities/compatibility/inc/compat_attributes.hpp"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 
 namespace sim::electronics::devices::nonlinear {
 
@@ -64,7 +67,11 @@ struct MosfetBsim3ChargeCarried {
  * @brief The current into each of three terminals at the end of a step, linear in the
  *        four terminal voltages: siemens times the voltages, plus amperes.
  *
- * The source terminal carries minus the three's sum.
+ * The source terminal carries minus the three's sum, and each current's
+ * slope with the bulk voltage is minus its slopes with the other three, as a
+ * current that depends on voltage differences alone has it.
+ * mosfetBsim3ChargeStep() fills a step so, and the stamp of a device with
+ * terminals on one net takes the bulk's column from the other three.
  */
 struct MosfetBsim3ChargeStep {
   enum Terminal : std::size_t { GATE, BULK, DRAIN };
@@ -202,13 +209,14 @@ inline void mosfetBsim3ChargeCarryOn(MosfetBsim3ChargeState& state,
 
 /* ----------------------------- Stamping ----------------------------- */
 
-/// The stamp of a step's terminal currents, into a sparse system or a folded stamp.
+/// The stamp of a step's terminal currents for a device on four nets of its own, into a
+/// sparse system or a folded stamp.
 /// @note RT-safe.
 template <typename System>
-inline void stampMosfetBsim3ChargeInto(System& mna, const MosfetEntries& entries,
-                                       const MosfetGateEntries& gate, NetID drainNet, NetID gateNet,
-                                       NetID sourceNet, NetID bulkNet,
-                                       const MosfetBsim3ChargeStep& step) noexcept {
+COMPAT_ALWAYS_INLINE void stampMosfetBsim3ChargeApart(System& mna, const MosfetEntries& entries,
+                                                      const MosfetGateEntries& gate, NetID drainNet,
+                                                      NetID gateNet, NetID sourceNet, NetID bulkNet,
+                                                      const MosfetBsim3ChargeStep& step) noexcept {
   const auto& E = entries.entry;
   const std::array<double, 4>& ofGate = step.siemens[MosfetBsim3ChargeStep::GATE];
   const std::array<double, 4>& ofBulk = step.siemens[MosfetBsim3ChargeStep::BULK];
@@ -226,12 +234,172 @@ inline void stampMosfetBsim3ChargeInto(System& mna, const MosfetEntries& entries
   mna.addCurrent(drainNet, sourceNet, -step.amperes[MosfetBsim3ChargeStep::DRAIN]);
 }
 
+/// The stamp of a step's terminal currents for a device whose bulk is on its source's net
+/// and whose drain and gate are on nets of their own: the gate's row and the drain's by
+/// the three nets, and the row of the net the source and the bulk are on, which is minus
+/// those two.
+/// @note RT-safe.
+template <typename System>
+COMPAT_ALWAYS_INLINE void
+stampMosfetBsim3ChargeBulkOnSource(System& mna, const MosfetEntries& entries,
+                                   const MosfetGateEntries& gate, NetID drainNet, NetID gateNet,
+                                   NetID sourceNet, const MosfetBsim3ChargeStep& step) noexcept {
+  constexpr std::size_t DRAIN = MosfetEntries::COLUMN_DRAIN;
+  constexpr std::size_t GATE = MosfetEntries::COLUMN_GATE;
+  constexpr std::size_t SOURCE = MosfetEntries::COLUMN_SOURCE;
+  const auto& E = entries.entry;
+  const std::array<double, 4>& ofGate = step.siemens[MosfetBsim3ChargeStep::GATE];
+  const std::array<double, 4>& ofDrain = step.siemens[MosfetBsim3ChargeStep::DRAIN];
+  // A row's slope with the voltage of the net the source and the bulk are on is minus
+  // its slopes with the other two.
+  const double GATES = ofGate[DRAIN] + ofGate[GATE];
+  const double DRAINS = ofDrain[DRAIN] + ofDrain[GATE];
+  mna.addToEntry(gate.entry[DRAIN], ofGate[DRAIN]);
+  mna.addToEntry(gate.entry[GATE], ofGate[GATE]);
+  mna.addToEntry(gate.entry[SOURCE], -GATES);
+  mna.addToEntry(E[MosfetEntries::ROW_DRAIN][DRAIN], ofDrain[DRAIN]);
+  mna.addToEntry(E[MosfetEntries::ROW_DRAIN][GATE], ofDrain[GATE]);
+  mna.addToEntry(E[MosfetEntries::ROW_DRAIN][SOURCE], -DRAINS);
+  mna.addToEntry(E[MosfetEntries::ROW_SOURCE][DRAIN], -(ofGate[DRAIN] + ofDrain[DRAIN]));
+  mna.addToEntry(E[MosfetEntries::ROW_SOURCE][GATE], -(ofGate[GATE] + ofDrain[GATE]));
+  mna.addToEntry(E[MosfetEntries::ROW_SOURCE][SOURCE], GATES + DRAINS);
+  mna.addCurrent(gateNet, sourceNet, -step.amperes[MosfetBsim3ChargeStep::GATE]);
+  mna.addCurrent(drainNet, sourceNet, -step.amperes[MosfetBsim3ChargeStep::DRAIN]);
+}
+
+/**
+ * @brief The stamp of a step's terminal currents for a device with terminals on one
+ *        net: one value for each pair of the device's nets, and one current for each
+ *        net the source is not on.
+ *
+ * Terminals on one net share a row and a column of the system. The step's
+ * rows are summed by net and its columns by net, and each sum is added
+ * once, at the entry of the first terminal on the net. The sums leave out
+ * the rows of the terminals on the source's net and the columns of those on
+ * the bulk's, because those two are by definition minus the rest: the
+ * source's row is minus the other three's sum, so the row of the net the
+ * source is on is minus the rows of the other nets; and a step's slope with
+ * the bulk voltage is minus the other three's sum, so the column of the net
+ * the bulk is on is minus the columns of the other nets. Nothing is added
+ * only to be taken away again: a device with all four terminals on one net
+ * adds nothing, and a current between two terminals on one net adds nothing
+ * to it.
+ *
+ * @note RT-safe.
+ */
+template <typename System>
+inline void stampMosfetBsim3ChargeTied(System& mna, const MosfetEntries& entries,
+                                       const MosfetGateEntries& gate, MosfetTies ties,
+                                       NetID drainNet, NetID gateNet, NetID sourceNet,
+                                       NetID bulkNet, const MosfetBsim3ChargeStep& step) noexcept {
+  constexpr std::size_t TERMINALS = 4;
+  // The three terminals a step holds a row for, by MosfetEntries::Column, and the three
+  // voltages its slopes are independent in.
+  constexpr std::array<std::size_t, 3> ROW_TERMINAL = {
+      MosfetEntries::COLUMN_GATE, MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_DRAIN};
+  constexpr std::array<std::size_t, 3> FREE_COLUMN = {
+      MosfetEntries::COLUMN_DRAIN, MosfetEntries::COLUMN_GATE, MosfetEntries::COLUMN_SOURCE};
+  const std::array<NetID, TERMINALS> NET = {drainNet, gateNet, sourceNet, bulkNet};
+  // Each terminal's row of entries, by MosfetEntries::Column.
+  const std::array<const std::array<MnaSystemSparse::EntryId, 4>*, TERMINALS> ROW = {
+      &entries.entry[MosfetEntries::ROW_DRAIN], &gate.entry,
+      &entries.entry[MosfetEntries::ROW_SOURCE], &entries.entry[MosfetEntries::ROW_BULK]};
+
+  // The first terminal on each terminal's net: a net goes by it.
+  std::array<std::size_t, TERMINALS> first{};
+  for (std::size_t t = 0; t < TERMINALS; ++t) {
+    first[t] = t;
+    for (std::size_t u = 0; u < t; ++u) {
+      if (ties.same(u, t)) {
+        first[t] = u;
+        break;
+      }
+    }
+  }
+  const std::size_t OF_SOURCE = first[MosfetEntries::COLUMN_SOURCE];
+  const std::size_t OF_BULK = first[MosfetEntries::COLUMN_BULK];
+
+  // The rows by net and in each the columns by net, without the source's net among the
+  // rows and the bulk's among the columns.
+  std::array<std::array<double, TERMINALS>, TERMINALS> sum{};
+  std::array<double, TERMINALS> amperes{};
+  for (std::size_t k = 0; k < ROW_TERMINAL.size(); ++k) {
+    const std::size_t NET_OF_ROW = first[ROW_TERMINAL[k]];
+    if (NET_OF_ROW == OF_SOURCE) {
+      continue;
+    }
+    amperes[NET_OF_ROW] += step.amperes[k];
+    for (const std::size_t COLUMN : FREE_COLUMN) {
+      const std::size_t NET_OF_COLUMN = first[COLUMN];
+      if (NET_OF_COLUMN != OF_BULK) {
+        sum[NET_OF_ROW][NET_OF_COLUMN] += step.siemens[k][COLUMN];
+      }
+    }
+  }
+
+  // Each sum once, and with it what it takes from the bulk's column and the source's row.
+  std::array<double, TERMINALS> ofSource{};
+  double corner = 0.0;
+  for (std::size_t net = 0; net < TERMINALS; ++net) {
+    if (first[net] != net || net == OF_SOURCE) {
+      continue;
+    }
+    double ofBulk = 0.0;
+    for (std::size_t other = 0; other < TERMINALS; ++other) {
+      if (first[other] != other || other == OF_BULK) {
+        continue;
+      }
+      mna.addToEntry((*ROW[net])[other], sum[net][other]);
+      ofBulk -= sum[net][other];
+      ofSource[other] -= sum[net][other];
+    }
+    mna.addToEntry((*ROW[net])[OF_BULK], ofBulk);
+    corner -= ofBulk;
+    // What the net's terminals take in leaves it and arrives at the source's.
+    mna.addCurrent(NET[net], sourceNet, -amperes[net]);
+  }
+  for (std::size_t other = 0; other < TERMINALS; ++other) {
+    if (first[other] != other || other == OF_BULK) {
+      continue;
+    }
+    mna.addToEntry((*ROW[OF_SOURCE])[other], ofSource[other]);
+  }
+  mna.addToEntry((*ROW[OF_SOURCE])[OF_BULK], corner);
+}
+
+/// The ties of a device whose bulk is on its source's net and that has no other two
+/// terminals on one net.
+inline constexpr std::uint8_t MOSFET_BSIM3_BULK_ON_SOURCE =
+    MosfetTies::bit(MosfetEntries::COLUMN_SOURCE, MosfetEntries::COLUMN_BULK);
+
+/// The stamp of a step's terminal currents by the device's ties: the body for four
+/// nets, the one for a bulk on the source, or the one for any other terminals on one
+/// net.
+/// @note RT-safe.
+template <typename System>
+COMPAT_ALWAYS_INLINE void
+stampMosfetBsim3ChargeInto(System& mna, const MosfetEntries& entries, const MosfetGateEntries& gate,
+                           MosfetTies ties, NetID drainNet, NetID gateNet, NetID sourceNet,
+                           NetID bulkNet, const MosfetBsim3ChargeStep& step) noexcept {
+  if (ties.none()) {
+    stampMosfetBsim3ChargeApart(mna, entries, gate, drainNet, gateNet, sourceNet, bulkNet, step);
+  } else if (ties.pairs == MOSFET_BSIM3_BULK_ON_SOURCE) {
+    stampMosfetBsim3ChargeBulkOnSource(mna, entries, gate, drainNet, gateNet, sourceNet, step);
+  } else {
+    stampMosfetBsim3ChargeTied(mna, entries, gate, ties, drainNet, gateNet, sourceNet, bulkNet,
+                               step);
+  }
+}
+
 /**
  * @brief Stamp a step's terminal currents into a sparse system through the device's
  *        declared entries.
  *
  * Each of the three terminals' rows takes its current; the source's row
- * takes minus their sum, so what enters the device leaves it.
+ * takes minus their sum, so what enters the device leaves it. A device with
+ * terminals on one net (the entries' `ties`) adds one value for each pair of
+ * its nets, summed before it is added, and nothing for a current between
+ * terminals on one net.
  *
  * @param mna System the entries were declared in.
  * @param entries The device's entries, from declareMosfetEntries() for these nets.
@@ -243,20 +411,43 @@ inline void stampMosfetBsim3Charge(MnaSystemSparse& mna, const MosfetEntries& en
                                    const MosfetGateEntries& gate, NetID drainNet, NetID gateNet,
                                    NetID sourceNet, NetID bulkNet,
                                    const MosfetBsim3ChargeStep& step) noexcept {
-  stampMosfetBsim3ChargeInto(mna, entries, gate, drainNet, gateNet, sourceNet, bulkNet, step);
+  stampMosfetBsim3ChargeInto(mna, entries, gate, entries.ties, drainNet, gateNet, sourceNet,
+                             bulkNet, step);
 }
 
 /**
  * @brief Add a step's terminal currents to a folded stamp.
  * @param folded What the device adds at this iterate, so far.
+ * @param ties The device's terminals on one net: its declared entries' `ties`.
  * @param step The currents, from mosfetBsim3ChargeStep().
  * @note RT-safe.
  */
-inline void stampMosfetBsim3Charge(MosfetFoldedStamp& folded,
-                                   const MosfetBsim3ChargeStep& step) noexcept {
-  stampMosfetBsim3ChargeInto(folded, MosfetFoldedStamp::entries(), foldedMosfetGateEntries(),
-                             MosfetFoldedStamp::DRAIN, MosfetFoldedStamp::GATE,
-                             MosfetFoldedStamp::SOURCE, MosfetFoldedStamp::BULK, step);
+COMPAT_ALWAYS_INLINE void stampMosfetBsim3Charge(MosfetFoldedStamp& folded, MosfetTies ties,
+                                                 const MosfetBsim3ChargeStep& step) noexcept {
+  constexpr MosfetEntries ENTRIES = MosfetFoldedStamp::entries();
+  constexpr MosfetGateEntries GATE_ROW = foldedMosfetGateEntries();
+  if (ties.none()) {
+    stampMosfetBsim3ChargeApart(folded, ENTRIES, GATE_ROW, MosfetFoldedStamp::DRAIN,
+                                MosfetFoldedStamp::GATE, MosfetFoldedStamp::SOURCE,
+                                MosfetFoldedStamp::BULK, step);
+  } else if (ties.pairs == MOSFET_BSIM3_BULK_ON_SOURCE) {
+    stampMosfetBsim3ChargeBulkOnSource(folded, ENTRIES, GATE_ROW, MosfetFoldedStamp::DRAIN,
+                                       MosfetFoldedStamp::GATE, MosfetFoldedStamp::SOURCE, step);
+  } else {
+    // The general body is a call, and a stamp handed to a call lives in memory. It
+    // writes one of its own, added here, so that the caller's stamp stays in registers
+    // on the two paths above.
+    MosfetFoldedStamp byNets;
+    stampMosfetBsim3ChargeTied(byNets, ENTRIES, GATE_ROW, ties, MosfetFoldedStamp::DRAIN,
+                               MosfetFoldedStamp::GATE, MosfetFoldedStamp::SOURCE,
+                               MosfetFoldedStamp::BULK, step);
+    for (std::size_t entry = 0; entry < folded.siemens.size(); ++entry) {
+      folded.siemens[entry] += byNets.siemens[entry];
+    }
+    for (std::size_t net = 0; net < folded.amperes.size(); ++net) {
+      folded.amperes[net] += byNets.amperes[net];
+    }
+  }
 }
 
 } // namespace sim::electronics::devices::nonlinear

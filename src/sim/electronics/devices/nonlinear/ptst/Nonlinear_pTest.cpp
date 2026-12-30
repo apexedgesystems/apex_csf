@@ -16,6 +16,7 @@
 #include "src/sim/electronics/devices/nonlinear/inc/BjtEbersMoll.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeShockley.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3Charge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetCharge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel1.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel2.hpp"
@@ -40,6 +41,7 @@ using sim::electronics::devices::nonlinear::declareMosfetGateEntries;
 using sim::electronics::devices::nonlinear::DiodeShockley;
 using sim::electronics::devices::nonlinear::DiodeShockleyParams;
 using sim::electronics::devices::nonlinear::MosfetBsim3;
+using sim::electronics::devices::nonlinear::MosfetBsim3ChargeStep;
 using sim::electronics::devices::nonlinear::MosfetBsim3Device;
 using sim::electronics::devices::nonlinear::MosfetBsim3Instance;
 using sim::electronics::devices::nonlinear::MosfetBsim3Model;
@@ -58,6 +60,7 @@ using sim::electronics::devices::nonlinear::MosfetLevel3Device;
 using sim::electronics::devices::nonlinear::MosfetLevel3Instance;
 using sim::electronics::devices::nonlinear::MosfetLevel3Model;
 using sim::electronics::devices::nonlinear::MosfetOperatingPoint;
+using sim::electronics::devices::nonlinear::stampMosfetBsim3Charge;
 using sim::electronics::devices::nonlinear::stampMosfetCharge;
 using sim::electronics::devices::nonlinear::stampMosfetFolded;
 using sim::electronics::devices::nonlinear::stampMosfetOperatingPoint;
@@ -680,6 +683,128 @@ PERF_TEST(NonlinearPerf, MosfetBsim3StoredEveryEffect_2242) {
       MosfetBsim3Instance{
           .w = 1.0e-6, .l = 0.18e-6, .ad = 0.5e-12, .as = 0.8e-12, .pd = 0.6e-6, .ps = 3.6e-6},
       "every effect", "mosfet_bsim3_stored_every_effect_2242");
+}
+
+/** @brief How a stamped BSIM3 device's four terminals are wired. */
+enum class Bsim3Wiring { FOUR_NETS, BULK_ON_SOURCE, GATE_ON_DRAIN };
+
+/**
+ * @brief The stamp of a BSIM3 device's charge step into a sparse system.
+ *
+ * One step with a value of its own in every place, stamped for each device
+ * through its declared entries, or summed into a folded stamp and added from
+ * it. A device with its bulk on its source or its gate on its drain is
+ * stamped by its three nets.
+ */
+template <typename Perf>
+static void bsim3ChargeStamps(Perf& perf, bool folds, Bsim3Wiring wiring, const char* what,
+                              const char* label) {
+  const std::size_t COUNT = 2242;
+  const std::size_t NET_COUNT = 64;
+  struct Stamped {
+    NetID drain;
+    NetID gate;
+    NetID source;
+    NetID bulk;
+    MosfetEntries entries;
+    MosfetGateEntries gateRow;
+  };
+
+  MosfetBsim3ChargeStep step;
+  double value = 1.0e-3;
+  for (auto& row : step.siemens) {
+    for (const std::size_t COLUMN :
+         {MosfetEntries::COLUMN_DRAIN, MosfetEntries::COLUMN_GATE, MosfetEntries::COLUMN_SOURCE}) {
+      row[COLUMN] = value;
+      value = -1.3 * value + 2.0e-4;
+    }
+    row[MosfetEntries::COLUMN_BULK] =
+        -(row[MosfetEntries::COLUMN_DRAIN] + row[MosfetEntries::COLUMN_GATE] +
+          row[MosfetEntries::COLUMN_SOURCE]);
+  }
+  step.amperes = {2.0e-4, -5.0e-4, 1.1e-3};
+
+  MnaSystemSparse sparse(NET_COUNT);
+  std::vector<Stamped> devices(COUNT);
+  for (std::size_t k = 0; k < COUNT; ++k) {
+    Stamped& d = devices[k];
+    const auto FIRST = static_cast<NetID>(1 + 4 * (k % 15));
+    d.drain = FIRST;
+    d.gate = wiring == Bsim3Wiring::GATE_ON_DRAIN ? d.drain : FIRST + 1;
+    d.source = FIRST + 2;
+    d.bulk = wiring == Bsim3Wiring::BULK_ON_SOURCE ? d.source : FIRST + 3;
+    d.entries = declareMosfetEntries(sparse, d.drain, d.gate, d.source, d.bulk);
+    d.gateRow = declareMosfetGateEntries(sparse, d.drain, d.gate, d.source, d.bulk);
+  }
+
+  std::printf("\n=== BSIM3 charge stamps, %s (%zu devices) ===\n", what, COUNT);
+
+  const auto BATCH = [&] {
+    for (const Stamped& d : devices) {
+      if (folds) {
+        MosfetFoldedStamp folded;
+        stampMosfetBsim3Charge(folded, d.entries.ties, step);
+        stampMosfetFolded(sparse, d.entries, d.gateRow, d.drain, d.gate, d.source, d.bulk, folded);
+      } else {
+        stampMosfetBsim3Charge(sparse, d.entries, d.gateRow, d.drain, d.gate, d.source, d.bulk,
+                               step);
+      }
+    }
+  };
+
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+
+  auto result = perf.throughputLoop(BATCH, label);
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+}
+
+/** @brief A BSIM3 charge step through declared entries, each device on four nets. */
+PERF_TEST(NonlinearPerf, MosfetBsim3ChargeStampEntries_2242) {
+  UB_PERF_GUARD(perf);
+  bsim3ChargeStamps(perf, false, Bsim3Wiring::FOUR_NETS, "entries, four nets",
+                    "mosfet_bsim3_charge_stamp_entries_2242");
+}
+
+/** @brief A BSIM3 charge step through declared entries, each device's bulk on its source. */
+PERF_TEST(NonlinearPerf, MosfetBsim3ChargeStampEntriesBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  bsim3ChargeStamps(perf, false, Bsim3Wiring::BULK_ON_SOURCE, "entries, bulk on source",
+                    "mosfet_bsim3_charge_stamp_entries_bulk_on_source_2242");
+}
+
+/** @brief A BSIM3 charge step through declared entries, each device's gate on its drain. */
+PERF_TEST(NonlinearPerf, MosfetBsim3ChargeStampEntriesGateOnDrain_2242) {
+  UB_PERF_GUARD(perf);
+  bsim3ChargeStamps(perf, false, Bsim3Wiring::GATE_ON_DRAIN, "entries, gate on drain",
+                    "mosfet_bsim3_charge_stamp_entries_gate_on_drain_2242");
+}
+
+/** @brief A BSIM3 charge step summed into a folded stamp and added, each device on four nets. */
+PERF_TEST(NonlinearPerf, MosfetBsim3ChargeStampFolded_2242) {
+  UB_PERF_GUARD(perf);
+  bsim3ChargeStamps(perf, true, Bsim3Wiring::FOUR_NETS, "folded, four nets",
+                    "mosfet_bsim3_charge_stamp_folded_2242");
+}
+
+/** @brief A BSIM3 charge step summed into a folded stamp and added, bulk on the source. */
+PERF_TEST(NonlinearPerf, MosfetBsim3ChargeStampFoldedBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  bsim3ChargeStamps(perf, true, Bsim3Wiring::BULK_ON_SOURCE, "folded, bulk on source",
+                    "mosfet_bsim3_charge_stamp_folded_bulk_on_source_2242");
+}
+
+/** @brief A BSIM3 charge step summed into a folded stamp and added, gate on the drain. */
+PERF_TEST(NonlinearPerf, MosfetBsim3ChargeStampFoldedGateOnDrain_2242) {
+  UB_PERF_GUARD(perf);
+  bsim3ChargeStamps(perf, true, Bsim3Wiring::GATE_ON_DRAIN, "folded, gate on drain",
+                    "mosfet_bsim3_charge_stamp_folded_gate_on_drain_2242");
 }
 
 /* ----------------------------- DiodeShockley ----------------------------- */

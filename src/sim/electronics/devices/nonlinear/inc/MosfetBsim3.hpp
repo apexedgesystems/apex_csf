@@ -416,9 +416,10 @@ struct MosfetBsim3 {
    *         velocity at temperature not positive; NGATE negative or above
    *         1e25; DVT1, DVT1W, DSUB, DROUT, DELTA or IJTH negative; W0 or B1
    *         equal to -Weff. Refused besides: MOBMOD outside 1 to 3, M, NJ or
-   *         MULU0 not positive, PSCBE1 negative with PSCBE2 positive, and a
+   *         MULU0 not positive, PSCBE1 negative with PSCBE2 positive, a
    *         channel doping at or below the intrinsic concentration, which
-   *         leaves no surface potential. Of the charge: CLC negative and a
+   *         leaves no surface potential, and a device temperature or TNOM
+   *         that is not a finite number of kelvins above zero. Of the charge: CLC negative and a
    *         length or width of the charge not positive after its offsets,
    *         as the model refuses them, and a CAPMOD other than 3.
    *         `device` is then not written.
@@ -432,6 +433,10 @@ struct MosfetBsim3 {
     const double TOXM = model.toxm.value_or(model.tox);
     if (!(model.tox > 0.0) || !(TOXM > 0.0) || !(instance.m > 0.0) || !(instance.mulu0 > 0.0) ||
         !(model.nj > 0.0) || model.ijth < 0.0 || model.mobMod < 1 || model.mobMod > 3) {
+      return false;
+    }
+    if (!MosfetSpicePhysics::isTemperature(instance.temp) ||
+        !MosfetSpicePhysics::isTemperature(model.tnom)) {
       return false;
     }
     const double COX = EPS_OXIDE / model.tox;

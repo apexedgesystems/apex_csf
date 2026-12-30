@@ -37,6 +37,10 @@ entry that begins with **Breaking:**.
   [#234](https://github.com/apexedgesystems/apex_csf/pull/234),
   [#235](https://github.com/apexedgesystems/apex_csf/pull/235),
   [#236](https://github.com/apexedgesystems/apex_csf/pull/236))
+- `COMPAT_ALWAYS_INLINE` in `compat_attributes.hpp` asks GCC and Clang to
+  inline a function into each of its callers whatever its size, and is plain
+  `inline` on other compilers.
+  ([#236](https://github.com/apexedgesystems/apex_csf/pull/236))
 - `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
   network of on/off transistors by events, with no matrix and no time step.
   ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))

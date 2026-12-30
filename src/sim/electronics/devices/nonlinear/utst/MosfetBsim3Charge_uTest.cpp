@@ -7,6 +7,7 @@
 
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3Charge.hpp"
 
+#include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
 
 #include <gtest/gtest.h>
@@ -15,7 +16,10 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <set>
+#include <vector>
 
+using sim::electronics::algorithms::mna::MnaSystem;
 using sim::electronics::algorithms::mna::MnaSystemSparse;
 using sim::electronics::algorithms::mna::NetID;
 using sim::electronics::devices::nonlinear::declareMosfetEntries;
@@ -38,6 +42,7 @@ using sim::electronics::devices::nonlinear::MosfetFoldedStamp;
 using sim::electronics::devices::nonlinear::MosfetGateEntries;
 using sim::electronics::devices::nonlinear::MosfetOperatingPoint;
 using sim::electronics::devices::nonlinear::stampMosfetBsim3Charge;
+using sim::electronics::devices::nonlinear::stampMosfetBsim3ChargeInto;
 using sim::electronics::devices::nonlinear::stampMosfetFolded;
 using sim::electronics::devices::nonlinear::stampMosfetOperatingPoint;
 
@@ -427,8 +432,9 @@ TEST(MosfetBsim3ChargeTest, StampCarriesEachTerminalsCurrentAndReturnsThemByTheS
  * @test A folded stamp of a BSIM3 device added to a system is the stamps it sums: a step's
  *       terminal currents and the device's linearization, summed and added through
  *       stampMosfetFolded(), solve to the nets of a system the two were stamped into one
- *       after the other, on four nets of its own, with the bulk on the source, and with
- *       the source and the bulk on ground. The device moves a net by a millivolt at least.
+ *       after the other, on four nets of its own, with the bulk on the source, with the
+ *       source and the bulk on ground, and with the gate on the drain. The device moves
+ *       a net by a millivolt at least.
  */
 TEST(MosfetBsim3ChargeTest, FoldedStampSolvesLikeTheStampsItSums) {
   struct Wiring {
@@ -465,8 +471,10 @@ TEST(MosfetBsim3ChargeTest, FoldedStampSolvesLikeTheStampsItSums) {
   at.gbd = 4.0e-4;
   const Volts AT = {1.5, 2.0, 0.2, -0.1};
 
-  for (const Wiring& w : {Wiring{"four nets", 1, 2, 3, 4}, Wiring{"bulk on source", 1, 2, 3, 3},
-                          Wiring{"source and bulk on ground", 1, 2, 0, 0}}) {
+  for (const Wiring& w :
+       {Wiring{"four nets", 1, 2, 3, 4}, Wiring{"bulk on source", 1, 2, 3, 3},
+        Wiring{"source and bulk on ground", 1, 2, 0, 0}, Wiring{"gate on drain", 2, 2, 3, 4},
+        Wiring{"gate on drain and bulk on source", 1, 1, 3, 3}}) {
     SCOPED_TRACE(w.name);
     MnaSystemSparse alone(6);
     LOAD(alone);
@@ -494,8 +502,8 @@ TEST(MosfetBsim3ChargeTest, FoldedStampSolvesLikeTheStampsItSums) {
         declareMosfetGateEntries(summed, w.drain, w.gate, w.source, w.bulk);
     LOAD(summed);
     MosfetFoldedStamp folded;
-    stampMosfetBsim3Charge(folded, STEP);
     stampMosfetOperatingPoint(folded, ENTRIES.ties, AT[0], AT[1], AT[2], AT[3], at);
+    stampMosfetBsim3Charge(folded, ENTRIES.ties, STEP);
     stampMosfetFolded(summed, ENTRIES, GATE_ROW, w.drain, w.gate, w.source, w.bulk, folded);
     ASSERT_TRUE(summed.factorize());
     const auto SUMMED = summed.solve();
@@ -535,4 +543,298 @@ TEST(MosfetBsim3ChargeTest, StampWithSourceAndBulkOnGroundCarriesTheOtherTwo) {
   const Volts AT = {1.7, -0.6, 0.0, 0.0};
   EXPECT_NEAR(-RESULT.branchCurrents[0], into(STEP, MosfetBsim3ChargeStep::DRAIN, AT), 1e-14);
   EXPECT_NEAR(-RESULT.branchCurrents[1], into(STEP, MosfetBsim3ChargeStep::GATE, AT), 1e-14);
+}
+
+/* ----------------------------- Terminals on one net ----------------------------- */
+
+namespace {
+
+/// The row a step holds for a terminal, by MosfetEntries::Column; none for the source.
+constexpr int NO_ROW = -1;
+constexpr int rowOf(std::size_t terminal) {
+  switch (terminal) {
+  case MosfetEntries::COLUMN_GATE:
+    return MosfetBsim3ChargeStep::GATE;
+  case MosfetEntries::COLUMN_BULK:
+    return MosfetBsim3ChargeStep::BULK;
+  case MosfetEntries::COLUMN_DRAIN:
+    return MosfetBsim3ChargeStep::DRAIN;
+  default:
+    return NO_ROW;
+  }
+}
+
+/// A step that is one branch between two terminals: into the first and out of the
+/// second, siemens times the voltage from the first to the second, plus amperes.
+MosfetBsim3ChargeStep branchStep(std::size_t from, std::size_t to, double siemens, double amperes) {
+  MosfetBsim3ChargeStep step;
+  if (rowOf(from) != NO_ROW) {
+    const auto ROW = static_cast<std::size_t>(rowOf(from));
+    step.siemens[ROW][from] = siemens;
+    step.siemens[ROW][to] = -siemens;
+    step.amperes[ROW] = amperes;
+  }
+  if (rowOf(to) != NO_ROW) {
+    const auto ROW = static_cast<std::size_t>(rowOf(to));
+    step.siemens[ROW][from] = -siemens;
+    step.siemens[ROW][to] = siemens;
+    step.amperes[ROW] = -amperes;
+  }
+  return step;
+}
+
+/// A step with a value of its own in every place a step is free in: each current's
+/// slope with the bulk voltage is minus its other three, as mosfetBsim3ChargeStep() has it.
+MosfetBsim3ChargeStep freeStep() {
+  MosfetBsim3ChargeStep step = distinctStep();
+  for (const auto TERMINAL : TERMINALS) {
+    step.siemens[TERMINAL][MosfetEntries::COLUMN_BULK] =
+        -(step.siemens[TERMINAL][MosfetEntries::COLUMN_DRAIN] +
+          step.siemens[TERMINAL][MosfetEntries::COLUMN_GATE] +
+          step.siemens[TERMINAL][MosfetEntries::COLUMN_SOURCE]);
+  }
+  return step;
+}
+
+/// How a step reaches a system.
+enum class Route { NOTHING, DIRECT, FOLDED };
+
+/// Nets 1 to 3 each with a load to ground and the current that puts a volt across it,
+/// and a device's step between four of the nets by a route. The three nets' voltages.
+std::array<double, 3> loadedSolve(const std::array<NetID, 4>& nets, double load,
+                                  const MosfetBsim3ChargeStep& step, Route route) {
+  MnaSystemSparse mna(4);
+  const MosfetEntries ENTRIES = declareMosfetEntries(mna, nets[0], nets[1], nets[2], nets[3]);
+  const MosfetGateEntries GATE_ROW =
+      declareMosfetGateEntries(mna, nets[0], nets[1], nets[2], nets[3]);
+  for (NetID net = 1; net < 4; ++net) {
+    mna.addConductance(mna.declareConductance(net, 0), load);
+    mna.addCurrentInto(net, load);
+  }
+  if (route == Route::DIRECT) {
+    stampMosfetBsim3Charge(mna, ENTRIES, GATE_ROW, nets[0], nets[1], nets[2], nets[3], step);
+  } else if (route == Route::FOLDED) {
+    MosfetFoldedStamp folded;
+    stampMosfetBsim3Charge(folded, ENTRIES.ties, step);
+    stampMosfetFolded(mna, ENTRIES, GATE_ROW, nets[0], nets[1], nets[2], nets[3], folded);
+  }
+  if (!mna.factorize()) {
+    ADD_FAILURE() << "not factorized";
+    return {};
+  }
+  const auto RESULT = mna.solve();
+  if (!RESULT.success || RESULT.nodeVoltages.size() < 4) {
+    ADD_FAILURE() << "not solved";
+    return {};
+  }
+  return {RESULT.nodeVoltages[1], RESULT.nodeVoltages[2], RESULT.nodeVoltages[3]};
+}
+
+} // namespace
+
+/**
+ * @test A current between two terminals on one net adds nothing to a system. Beside a
+ *       picosiemens and a picoampere on each net, a branch of 100 S and of 16384 S
+ *       with 3 A between each pair of terminals, the pair on one net, leaves every net
+ *       at the volt its load gives it, bit for bit, through the entries and folded.
+ */
+TEST(MosfetBsim3ChargeTest, CurrentBetweenTerminalsOnOneNetAddsNothing) {
+  struct Tie {
+    const char* name;
+    std::array<NetID, 4> nets; // Drain, gate, source, bulk.
+    std::size_t from;
+    std::size_t to;
+  };
+  constexpr std::size_t D = MosfetEntries::COLUMN_DRAIN;
+  constexpr std::size_t G = MosfetEntries::COLUMN_GATE;
+  constexpr std::size_t S = MosfetEntries::COLUMN_SOURCE;
+  constexpr std::size_t B = MosfetEntries::COLUMN_BULK;
+  constexpr double LOAD = 1.0e-12;
+  for (const Tie& tie :
+       {Tie{"gate on source, drain and bulk on ground", {0, 1, 1, 0}, G, S},
+        Tie{"gate on drain", {2, 2, 1, 3}, G, D}, Tie{"gate on bulk", {1, 2, 3, 2}, G, B},
+        Tie{"bulk on source", {1, 3, 2, 2}, B, S}, Tie{"drain on source", {2, 1, 2, 3}, D, S},
+        Tie{"drain on bulk", {2, 1, 3, 2}, D, B},
+        Tie{"every terminal on one net", {2, 2, 2, 2}, G, D}}) {
+    SCOPED_TRACE(tie.name);
+    const auto WITHOUT = loadedSolve(tie.nets, LOAD, {}, Route::NOTHING);
+    for (const double SIEMENS : {100.0, 16384.0}) {
+      const MosfetBsim3ChargeStep STEP = branchStep(tie.from, tie.to, SIEMENS, 3.0);
+      for (const Route ROUTE : {Route::DIRECT, Route::FOLDED}) {
+        SCOPED_TRACE(ROUTE == Route::DIRECT ? "through the entries" : "folded");
+        const auto WITH = loadedSolve(tie.nets, LOAD, STEP, ROUTE);
+        for (std::size_t k = 0; k < 3; ++k) {
+          EXPECT_EQ(WITH[k], WITHOUT[k]) << SIEMENS << " S, net " << k + 1;
+          EXPECT_DOUBLE_EQ(WITHOUT[k], 1.0);
+        }
+      }
+    }
+  }
+
+  // Every term of a step, a million times its size, with every terminal on one net.
+  MosfetBsim3ChargeStep large = freeStep();
+  for (const auto TERMINAL : TERMINALS) {
+    for (double& siemens : large.siemens[TERMINAL]) {
+      siemens *= 1.0e9;
+    }
+    large.amperes[TERMINAL] *= 1.0e6;
+  }
+  for (const Route ROUTE : {Route::DIRECT, Route::FOLDED}) {
+    const auto WITH = loadedSolve({2, 2, 2, 2}, LOAD, large, ROUTE);
+    for (std::size_t k = 0; k < 3; ++k) {
+      EXPECT_DOUBLE_EQ(WITH[k], 1.0) << "net " << k + 1;
+    }
+  }
+}
+
+/**
+ * @test A step stamped with terminals on shared nets solves like the same step on four
+ *       nets of its own that ideal sources tie to those nets: through the entries and
+ *       folded, with one pair, two pairs and three terminals on a net and with
+ *       terminals on ground. In each the device moves a net by a millivolt at least.
+ */
+TEST(MosfetBsim3ChargeTest, StepOnSharedNetsSolvesLikeTheDeviceTiedThere) {
+  struct Wiring {
+    const char* name;
+    std::array<NetID, 4> nets; // Drain, gate, source, bulk.
+  };
+  const auto LOAD = [](auto& mna) {
+    mna.addVoltageSource(1, 0, 5.0);
+    mna.addConductance(1, 2, 1.0e-3);
+    mna.addConductance(2, 3, 2.0e-3);
+    mna.addConductance(3, 0, 5.0e-4);
+  };
+  const MosfetBsim3ChargeStep STEP = freeStep();
+
+  MnaSystem alone(4);
+  LOAD(alone);
+  const auto ALONE = alone.solve();
+  ASSERT_TRUE(ALONE.success);
+
+  for (const Wiring& w :
+       {Wiring{"bulk on source", {2, 1, 3, 3}},
+        Wiring{"bulk on source, drain on the supply", {1, 2, 3, 3}},
+        Wiring{"gate on drain, source and bulk on ground", {2, 2, 0, 0}},
+        Wiring{"gate on source", {2, 3, 3, 1}}, Wiring{"gate on drain", {2, 2, 3, 1}},
+        Wiring{"drain on source", {2, 1, 2, 3}}, Wiring{"bulk on drain", {2, 1, 3, 2}},
+        Wiring{"gate on bulk", {1, 2, 3, 2}},
+        Wiring{"gate on drain and bulk on source", {2, 2, 3, 3}},
+        Wiring{"gate, source and bulk on one net", {2, 3, 3, 3}},
+        Wiring{"drain, gate and bulk on one net", {2, 2, 3, 2}},
+        Wiring{"drain on ground", {0, 1, 2, 3}}}) {
+    SCOPED_TRACE(w.name);
+    // The device on nets 4 to 7 of its own, each current written out as what its
+    // slopes and its constant say, and the four nets tied to where the wiring puts them.
+    MnaSystem tied(8);
+    LOAD(tied);
+    constexpr NetID OWN_SOURCE = 4 + MosfetEntries::COLUMN_SOURCE;
+    for (const auto TERMINAL : TERMINALS) {
+      const NetID OWN =
+          TERMINAL == MosfetBsim3ChargeStep::GATE
+              ? 4 + MosfetEntries::COLUMN_GATE
+              : (TERMINAL == MosfetBsim3ChargeStep::BULK ? 4 + MosfetEntries::COLUMN_BULK
+                                                         : 4 + MosfetEntries::COLUMN_DRAIN);
+      for (std::size_t column = 0; column < 4; ++column) {
+        tied.addTransconductance(OWN, OWN_SOURCE, static_cast<NetID>(4 + column), 0,
+                                 STEP.siemens[TERMINAL][column]);
+      }
+      tied.addCurrent(OWN, OWN_SOURCE, -STEP.amperes[TERMINAL]);
+    }
+    for (std::size_t terminal = 0; terminal < 4; ++terminal) {
+      tied.addVoltageSource(static_cast<NetID>(4 + terminal), w.nets[terminal], 0.0);
+    }
+    const auto TIED = tied.solve();
+    ASSERT_TRUE(TIED.success);
+
+    double moved = 0.0;
+    for (const Route ROUTE : {Route::DIRECT, Route::FOLDED}) {
+      SCOPED_TRACE(ROUTE == Route::DIRECT ? "through the entries" : "folded");
+      MnaSystemSparse mna(4);
+      const MosfetEntries ENTRIES =
+          declareMosfetEntries(mna, w.nets[0], w.nets[1], w.nets[2], w.nets[3]);
+      const MosfetGateEntries GATE_ROW =
+          declareMosfetGateEntries(mna, w.nets[0], w.nets[1], w.nets[2], w.nets[3]);
+      LOAD(mna);
+      if (ROUTE == Route::DIRECT) {
+        stampMosfetBsim3Charge(mna, ENTRIES, GATE_ROW, w.nets[0], w.nets[1], w.nets[2], w.nets[3],
+                               STEP);
+      } else {
+        MosfetFoldedStamp folded;
+        stampMosfetBsim3Charge(folded, ENTRIES.ties, STEP);
+        stampMosfetFolded(mna, ENTRIES, GATE_ROW, w.nets[0], w.nets[1], w.nets[2], w.nets[3],
+                          folded);
+      }
+      ASSERT_TRUE(mna.factorize());
+      const auto RESULT = mna.solve();
+      ASSERT_TRUE(RESULT.success);
+      for (std::size_t net = 1; net < 4; ++net) {
+        EXPECT_NEAR(RESULT.nodeVoltages[net], TIED.nodeVoltages[net],
+                    1.0e-9 * std::abs(TIED.nodeVoltages[net]) + 1.0e-12)
+            << "net " << net;
+        moved = std::max(moved, std::abs(RESULT.nodeVoltages[net] - ALONE.nodeVoltages[net]));
+      }
+    }
+    EXPECT_GT(moved, 1.0e-3);
+  }
+}
+
+/** A system that keeps what a stamp writes to it. */
+struct Written {
+  struct Current {
+    NetID from;
+    NetID to;
+  };
+  std::vector<MnaSystemSparse::EntryId> entries;
+  std::vector<Current> currents;
+
+  void addToEntry(MnaSystemSparse::EntryId entry, double /*value*/) { entries.push_back(entry); }
+  void addCurrent(NetID from, NetID to, double /*amperes*/) { currents.push_back({from, to}); }
+};
+
+/**
+ * @test A device with terminals on shared nets writes one value for each pair of its
+ *       nets, each to an entry of its own, and one current from each net that does not
+ *       hold the source to the one that does: none from a net to itself.
+ */
+TEST(MosfetBsim3ChargeTest, StepOnSharedNetsIsWrittenOnceForEachPairOfNets) {
+  struct Wiring {
+    const char* name;
+    std::array<NetID, 4> nets; // Drain, gate, source, bulk.
+  };
+  const MosfetBsim3ChargeStep STEP = freeStep();
+
+  for (const Wiring& w :
+       {Wiring{"bulk on source", {2, 1, 3, 3}}, Wiring{"gate on source", {2, 3, 3, 1}},
+        Wiring{"gate on drain", {2, 2, 3, 1}}, Wiring{"drain on source", {2, 1, 2, 3}},
+        Wiring{"bulk on drain", {2, 1, 3, 2}}, Wiring{"gate on bulk", {1, 2, 3, 2}},
+        Wiring{"gate on drain and bulk on source", {2, 2, 3, 3}},
+        Wiring{"gate, source and bulk on one net", {2, 3, 3, 3}},
+        Wiring{"drain, gate and bulk on one net", {2, 2, 3, 2}},
+        Wiring{"every terminal on one net", {2, 2, 2, 2}}}) {
+    SCOPED_TRACE(w.name);
+    MnaSystemSparse mna(4);
+    const MosfetEntries ENTRIES =
+        declareMosfetEntries(mna, w.nets[0], w.nets[1], w.nets[2], w.nets[3]);
+    const MosfetGateEntries GATE_ROW =
+        declareMosfetGateEntries(mna, w.nets[0], w.nets[1], w.nets[2], w.nets[3]);
+    const std::size_t NETS = std::set<NetID>(w.nets.begin(), w.nets.end()).size();
+    const NetID SOURCE_NET = w.nets[MosfetEntries::COLUMN_SOURCE];
+
+    Written written;
+    stampMosfetBsim3ChargeInto(written, ENTRIES, GATE_ROW, ENTRIES.ties, w.nets[0], w.nets[1],
+                               w.nets[2], w.nets[3], STEP);
+
+    EXPECT_EQ(written.entries.size(), NETS * NETS);
+    EXPECT_EQ(
+        std::set<MnaSystemSparse::EntryId>(written.entries.begin(), written.entries.end()).size(),
+        NETS * NETS);
+    ASSERT_EQ(written.currents.size(), NETS - 1);
+    std::set<NetID> left;
+    for (const Written::Current& current : written.currents) {
+      EXPECT_EQ(current.to, SOURCE_NET);
+      EXPECT_NE(current.from, SOURCE_NET);
+      left.insert(current.from);
+    }
+    EXPECT_EQ(left.size(), NETS - 1);
+  }
 }

@@ -21,11 +21,12 @@
 #endif
 
 /// @def COMPAT_ALWAYS_INLINE
-/// @brief Put a function's body in each of its callers whatever its size.
+/// @brief Ask for a function's body in each of its callers whatever its size.
 ///
 /// For a part of a hot function that a second function shares: left to its own judgment a
-/// compiler may call a body it would have kept in place had there been one caller. Goes
-/// before the declaration; the function is `inline` with it.
+/// compiler may call a body it would have kept in place had there been one caller. GCC and
+/// Clang take the request as `always_inline`. Any other compiler gets plain `inline` and
+/// decides for itself. Goes before the declaration; the function is `inline` with it.
 #if defined(__GNUC__) || defined(__clang__)
 #define COMPAT_ALWAYS_INLINE inline __attribute__((always_inline))
 #else

@@ -372,9 +372,9 @@ A `MosfetFoldedStamp` is everything one device adds to a sparse system at
 an iterate, summed: a value for each of the sixteen entries of its four
 rows and a current into each of its four nets. `stampMosfetOperatingPoint`,
 `stampMosfetCharge` and `stampMosfetBsim3Charge` each have a form that adds
-to one in place of a system, the first two given the device's ties so that
-the same terms are left out, and `stampMosfetFolded()` adds the sums to a
-system through the device's declared entries. A device whose linearization
+to one in place of a system, given the device's ties so that the same terms
+are left out, and `stampMosfetFolded()` adds the sums to a system through
+the device's declared entries. A device whose linearization
 and charge step hold over several iterates is summed once and added at
 each, twenty adds an iterate. The system solves to the same voltages
 either way, to rounding: the sums are the same terms added in another
@@ -634,6 +634,20 @@ alone. `stampMosfetBsim3Charge()` writes the three rows and the source's,
 which is minus their sum, through the device's `MosfetEntries` and the four
 entries of its gate row.
 
+A device with terminals on one net is stamped by nets: the rows of the
+terminals on a net are summed, then their columns, and each sum is added
+once. The row of the net the source is on is taken as minus the rows of the
+terminals off it, and the column of the net the bulk is on as minus the
+columns of the terminals off it, which is what the two sums are by the
+step's own definition. So no value is added to an entry only to be taken
+away again: a current between two terminals on one net adds nothing, and a
+device with all four on one net adds nothing at all. The stamp relies on a
+step's slope with the bulk voltage being minus its other three, as
+`mosfetBsim3ChargeStep()` makes it. A device with its bulk on its source and
+its drain and gate on nets of their own has a body of its own, nine values
+and two currents written out; any other device with terminals on one net
+takes the general one.
+
 A step solved with currents linear from one evaluation, without a new one
 at the voltages it arrived at, has moved the charges along that evaluation's
 line there, not the model's own. `mosfetBsim3StoredAlong()` gives them, and
@@ -777,7 +791,8 @@ a result here is the result ngspice gives:
 device refuses (listed in the header). It refuses besides, where ngspice's
 device has no check: `MOBMOD` outside 1 to 3, `M`, `NJ` or `MULU0` not
 positive, `PSCBE1` negative with `PSCBE2` positive, a channel doping at
-or below the intrinsic concentration, and a `CAPMOD` other than 3.
+or below the intrinsic concentration, a device temperature or `TNOM` that is
+not a finite number of kelvins above zero, and a `CAPMOD` other than 3.
 
 ### BJT family
 

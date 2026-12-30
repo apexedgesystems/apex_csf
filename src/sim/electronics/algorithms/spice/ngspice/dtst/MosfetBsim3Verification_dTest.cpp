@@ -27,11 +27,16 @@
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetSpiceCard.hpp"
 
 #include <fmt/core.h>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <cmath>
-#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <system_error>
 
 using sim::electronics::algorithms::spice::ngspice::NgspiceStatus;
 using sim::electronics::algorithms::spice::ngspice::NgspiceWrapper;
@@ -162,20 +167,67 @@ bool ngspiceAt(NgspiceWrapper& ngspice, const MosfetBsim3Model& card, const std:
   return true;
 }
 
-/// Hold one card against ngspice over the grid.
-/// ngspice's BSIM3 device writes its parameter check to this file in the
-/// working directory each time it loads a card. A comparison leaves none
-/// behind.
-struct CheckLogRemoval {
-  CheckLogRemoval() = default;
-  CheckLogRemoval(const CheckLogRemoval&) = delete;
-  CheckLogRemoval& operator=(const CheckLogRemoval&) = delete;
-  ~CheckLogRemoval() { static_cast<void>(std::remove("b3v33check.log")); }
+/// The file ngspice's BSIM3 device writes its parameter check to, in the working
+/// directory, each time it loads a card.
+constexpr const char* CHECK_LOG = "b3v33check.log";
+
+/**
+ * @brief A working directory made for one user and removed after it.
+ *
+ * Makes a directory of a name no other process has under the system's
+ * temporary directory and makes it the working directory. On destruction
+ * the working directory is the one it was before, and the check file and
+ * the directory are removed: nothing is written into, or removed from, a
+ * directory this did not make.
+ */
+class OwnWorkingDirectory {
+public:
+  OwnWorkingDirectory() {
+    std::error_code error;
+    before_ = std::filesystem::current_path(error);
+    if (error) {
+      return;
+    }
+    std::string name =
+        (std::filesystem::temp_directory_path(error) / "apex_bsim3_check_XXXXXX").string();
+    if (error || ::mkdtemp(name.data()) == nullptr) {
+      return;
+    }
+    own_ = name;
+    std::filesystem::current_path(own_, error);
+    entered_ = !error;
+  }
+  OwnWorkingDirectory(const OwnWorkingDirectory&) = delete;
+  OwnWorkingDirectory& operator=(const OwnWorkingDirectory&) = delete;
+  ~OwnWorkingDirectory() {
+    std::error_code error;
+    if (entered_) {
+      std::filesystem::current_path(before_, error);
+    }
+    if (!own_.empty()) {
+      std::filesystem::remove(own_ / CHECK_LOG, error);
+      std::filesystem::remove(own_, error);
+    }
+  }
+
+  /// Whether the working directory is the one made here.
+  [[nodiscard]] bool entered() const noexcept { return entered_; }
+
+  /// The directory made here.
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return own_; }
+
+private:
+  std::filesystem::path before_;
+  std::filesystem::path own_;
+  bool entered_ = false;
 };
 
+/// Hold one card against ngspice over the grid, in a working directory of the
+/// comparison's own, entered before ngspice can open its check file.
 void compareCard(const MosfetBsim3Model& card, const MosfetBsim3Instance& instance) {
   ASSERT_TRUE(NgspiceWrapper::isLibngspiceAvailable()) << "libngspice not available";
-  const CheckLogRemoval REMOVAL;
+  const OwnWorkingDirectory OWN;
+  ASSERT_TRUE(OWN.entered()) << "no working directory of the comparison's own";
   NgspiceWrapper ngspice;
   const std::string PARAMETERS = spiceCardText(card);
 
@@ -334,6 +386,54 @@ constexpr MosfetBsim3Instance SHORT{.w = 1.0e-6, .l = 0.18e-6};
 
 /** @test A card with nothing given, on the default 5 um square device. */
 TEST(MosfetBsim3Verification, Defaults) { compareCard({}, {}); }
+
+namespace {
+
+/// What a file holds.
+std::string bytesOf(const std::filesystem::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+/// A comparison that stops at its first check: a card with no oxide is no device.
+void compareACardThatIsRefused() {
+  MosfetBsim3Model card;
+  card.tox = 0.0;
+  compareCard(card, {});
+}
+
+} // namespace
+
+/**
+ * @test A comparison leaves the directory it is started in as it found it: a file there
+ *       of the name ngspice writes keeps its bytes, nothing is added, and the working
+ *       directory is that directory again, after a comparison that ran and after one
+ *       that stopped at a failed check.
+ */
+TEST(MosfetBsim3Verification, ComparisonLeavesTheStartingDirectoryAlone) {
+  const OwnWorkingDirectory START;
+  ASSERT_TRUE(START.entered());
+  const std::string KEPT = "a file of the caller's\n";
+  {
+    std::ofstream(START.path() / CHECK_LOG, std::ios::binary) << KEPT;
+  }
+  const auto HOLDS_THE_FILE_ALONE = [&START, &KEPT] {
+    std::size_t entries = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(START.path())) {
+      static_cast<void>(entry);
+      ++entries;
+    }
+    return entries == 1 && bytesOf(START.path() / CHECK_LOG) == KEPT &&
+           std::filesystem::equivalent(std::filesystem::current_path(), START.path());
+  };
+  ASSERT_TRUE(HOLDS_THE_FILE_ALONE());
+
+  compareCard({}, {});
+  EXPECT_TRUE(HOLDS_THE_FILE_ALONE()) << "after a comparison that ran";
+
+  EXPECT_FATAL_FAILURE(compareACardThatIsRefused(), "prepare");
+  EXPECT_TRUE(HOLDS_THE_FILE_ALONE()) << "after a comparison that stopped";
+}
 
 /** @test The defaults as a P-channel device, three in parallel. */
 TEST(MosfetBsim3Verification, DefaultsPChannelInParallel) {
