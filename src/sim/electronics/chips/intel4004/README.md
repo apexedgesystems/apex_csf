@@ -158,6 +158,12 @@ safe (cached LU, bounded NR iterations).
 
 ## L2: Engineered Physics
 
+Where this section says BSIM3 it means the grid's own `ReducedMosfetBsim3`
+(`grid/inc/ReducedMosfetBsim3.hpp`): a minimal model that keeps BSIM3's
+smooth overdrive, not the BSIM3v3 model. `ReducedMosfetLevel2`, beside it,
+is the reduced model the grid's physics tests compare against. Neither reads
+SPICE model cards or implements the standard model's parameter set.
+
 L2 is **physics-authoritative**: every transistor runs a real device
 model (Level 1 Shichman-Hodges or BSIM3), so the chip's analog circuits
 actually evolve during each cycle instead of being pinned to L0 truth.
@@ -296,8 +302,8 @@ whether `OprCaptureCell` could be retired: the OPR cell is a
 **two-stage** cross-coupled latch (D-bus -> N1011 pass-gate -> N0998/
 N0999 cross-coupled inverter pair -> OPR.x/~OPR.x cross-coupled inverter
 pair), while OPA is a single-stage cell with one direct pass-gate from
-D-bus. With BSIM3 weak-inversion at `n_factor=2.5` (+101 mV overdrive
-per cell) the OPA cells flip cleanly; the OPR cells need to flip
+D-bus. With the reduced model's weak inversion at `n_factor=2.5` the OPA
+cells flip cleanly; the OPR cells need to flip
 _twice in series_ and the second flip lands in the metastable region.
 Sweeping `n_factor` from 2.5 through 4.0 produces non-monotonic results
 (some bits flip, others regress) -- increasing overdrive shifts the
@@ -348,13 +354,13 @@ table from the last byte's L1 state.
 
 ## Dependencies
 
-| Library                                      | Used by                             |
-| -------------------------------------------- | ----------------------------------- |
-| `sim_electronics_circuit`                    | `grid/`, `gate/`                    |
-| `sim_electronics_devices_composite`          | `grid/`                             |
-| `sim_electronics_devices_nonlinear`          | `grid/` (MosfetLevel1, MosfetBsim3) |
-| `sim_electronics_chips_intel4004_netlist`    | `grid/`, `gate/`                    |
-| `sim_electronics_chips_intel4004_behavioral` | `grid/` (L0-authoritative for L1)   |
+| Library                                      | Used by                           |
+| -------------------------------------------- | --------------------------------- |
+| `sim_electronics_circuit`                    | `grid/`, `gate/`                  |
+| `sim_electronics_devices_composite`          | `grid/`                           |
+| `sim_electronics_devices_nonlinear`          | `grid/` (MosfetLevel1)            |
+| `sim_electronics_chips_intel4004_netlist`    | `grid/`, `gate/`                  |
+| `sim_electronics_chips_intel4004_behavioral` | `grid/` (L0-authoritative for L1) |
 
 ---
 
@@ -401,6 +407,6 @@ verification.
 ## See Also
 
 - [Circuit](../../circuit/README.md) -- construction API
-- [devices/nonlinear](../../devices/nonlinear/README.md) -- MosfetLevel1, MosfetBsim3
+- [devices/nonlinear](../../devices/nonlinear/README.md) -- MosfetLevel1
 - [algorithms/spice/ngspice](../../algorithms/spice/ngspice/README.md) -- ngspice integration used for L1 validation
 - `demos/apex_cpu_sim_demo/` -- end-to-end demo

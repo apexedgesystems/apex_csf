@@ -18,7 +18,7 @@ suitable for Newton-Raphson stamping.
 4. [Module Reference](#4-module-reference)
    - [Diode family](#diode-family) - Shockley, SPICE, Schottky, Zener
    - [JFET family](#jfet-family) - Shichman, Level 2
-   - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 2, Level 3, BSIM3
+   - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 3
    - [BJT family](#bjt-family) - Ebers-Moll
 5. [Common Patterns](#5-common-patterns)
 6. [Real-Time Considerations](#6-real-time-considerations)
@@ -39,8 +39,7 @@ suitable for Newton-Raphson stamping.
 | How do I model a JFET?                                       | `JfetShichman` (3-region) or `JfetLevel2` (adds gate leakage) |
 | How do I model a digital MOSFET switch?                      | `MosfetBinarySwitch`                                          |
 | How do I model an analog MOSFET?                             | `MosfetLevel1` (Shichman-Hodges)                              |
-| How do I capture short-channel effects?                      | `MosfetLevel2` or `MosfetLevel3`                              |
-| How do I model moderate-inversion conduction?                | `MosfetBsim3`                                                 |
+| How do I capture short-channel effects?                      | `MosfetLevel3`                                                |
 | How do I model a bipolar transistor?                         | `BjtEbersMoll`                                                |
 
 ### Selection by Circuit Type
@@ -49,7 +48,7 @@ suitable for Newton-Raphson stamping.
 | ---------------------- | ------------------------------------- | ------------------------------------------------ |
 | Intel 4004 CPU         | `MosfetBinarySwitch` / `MosfetLevel1` | Digital logic, 2,242 transistors, speed critical |
 | Bipolar op-amp (LM741) | `BjtEbersMoll`                        | 4-region BJT model                               |
-| CMOS op-amp            | `MosfetLevel1` / `MosfetBsim3`        | Smooth I-V plus moderate-inversion behavior      |
+| CMOS op-amp            | `MosfetLevel1`                        | Three-region analog model                        |
 | Power supply rectifier | `DiodeShockley` / `DiodeSpice`        | Exponential diode characteristic                 |
 | Voltage reference      | `ZenerDiode`                          | Breakdown-region regulation                      |
 
@@ -142,23 +141,19 @@ static void stamp(MnaSystem& mna, NetID drain, NetID gate, NetID source,
 
 ### MOSFET family
 
-**Headers:** `MosfetBinarySwitch.hpp`, `MosfetLevel1.hpp`, `MosfetLevel2.hpp`,
-`MosfetLevel3.hpp`, `MosfetBsim3.hpp`
+**Headers:** `MosfetBinarySwitch.hpp`, `MosfetLevel1.hpp`, `MosfetLevel3.hpp`
 
-| Model                | Captures                       | When to use                          |
-| -------------------- | ------------------------------ | ------------------------------------ |
-| `MosfetBinarySwitch` | ON / OFF resistor only         | Fastest digital simulation           |
-| `MosfetLevel1`       | Shichman-Hodges 3-region       | Default analog model                 |
-| `MosfetLevel2`       | Geometry, velocity saturation  | Short-channel analog                 |
-| `MosfetLevel3`       | DIBL, short-channel effects    | Submicron / low-voltage              |
-| `MosfetBsim3`        | Moderate-inversion, Meyer caps | Cross-coupled latches, dynamic logic |
+| Model                | Captures                    | When to use                |
+| -------------------- | --------------------------- | -------------------------- |
+| `MosfetBinarySwitch` | ON / OFF resistor only      | Fastest digital simulation |
+| `MosfetLevel1`       | Shichman-Hodges 3-region    | Default analog model       |
+| `MosfetLevel3`       | DIBL, short-channel effects | Submicron / low-voltage    |
 
-All MOSFET models provide `current`, `transconductance`, `outputConductance`
-(plus `bodyTransconductance` for the bias-aware models). Every one but
-`MosfetBsim3` has a `stamp` entry point that writes the linearized stamp
-into a dense `MnaSystem`; `MosfetBsim3` gives the values and leaves the
-stamping to its caller. `MosfetLevel1BatchCuda.cuh` exposes a CUDA batch
-evaluator for large device arrays.
+`MosfetLevel1` and `MosfetLevel3` provide `current`, `transconductance` and
+`outputConductance` (`MosfetLevel3` adds `bulkTransconductance`), and every
+model has a `stamp` entry point that writes the linearized stamp into a dense
+`MnaSystem`. `MosfetLevel1BatchCuda.cuh` exposes a CUDA batch evaluator for
+large device arrays.
 
 ### BJT family
 
@@ -252,9 +247,6 @@ ZenerDiode::stamp(mna, anode, cathode, /*vDiode=*/-5.5, params);
 
 - Build parameter structs once during configuration and pass them by
   const reference through the RT loop.
-- For dynamic-logic circuits (e.g. Intel 4004 latch core), prefer
-  `MosfetBsim3` so moderate-inversion conduction is captured rather than
-  rounded to zero.
 
 ---
 

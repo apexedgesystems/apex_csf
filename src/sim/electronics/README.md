@@ -6,8 +6,8 @@
 
 Apex's electronics simulation suite. Provides everything needed to build
 and analyse analog and digital circuits at user-selectable fidelity,
-from a single-line boolean truth table up to full BSIM3 transistor
-physics.
+from a single-line boolean truth table to analog device models and
+chip-scale circuits.
 
 ---
 
@@ -82,22 +82,27 @@ delegates simulation to the algorithms layer. Every model in `devices/`,
 
 ### devices/
 
-| Module                                       | Captures                                                   |
-| -------------------------------------------- | ---------------------------------------------------------- |
-| [linear](devices/linear/README.md)           | R / L / C primitives plus reactance / impedance helpers    |
-| [nonlinear](devices/nonlinear/README.md)     | Diodes, MOSFETs (binary switch through BSIM3), JFETs, BJTs |
-| [composite](devices/composite/README.md)     | CMOS composite primitives (Inverter, NAND, NOR)            |
-| [descriptors](devices/descriptors/README.md) | Topology-only descriptors with no attached physics         |
+| Module                                       | Captures                                                     |
+| -------------------------------------------- | ------------------------------------------------------------ |
+| [linear](devices/linear/README.md)           | R / L / C primitives plus reactance / impedance helpers      |
+| [nonlinear](devices/nonlinear/README.md)     | Diodes, MOSFETs (binary switch through Level 3), JFETs, BJTs |
+| [composite](devices/composite/README.md)     | CMOS composite primitives (Inverter, NAND, NOR)              |
+| [descriptors](devices/descriptors/README.md) | Topology-only descriptors with no attached physics           |
 
 #### MOSFET ladder
 
-| Header                   | Fidelity                                       | Pick when                                              |
-| ------------------------ | ---------------------------------------------- | ------------------------------------------------------ |
-| `MosfetBinarySwitch.hpp` | ON / OFF switch                                | Initialization, warmup, digital-only logic             |
-| `MosfetLevel1.hpp`       | Shichman-Hodges 3-region                       | General analog work                                    |
-| `MosfetLevel2.hpp`       | SPICE Level 2 (geometry + velocity saturation) | Short-channel circuits                                 |
-| `MosfetLevel3.hpp`       | SPICE Level 3 (DIBL + short-channel)           | Sub-micron / low-voltage analog                        |
-| `MosfetBsim3.hpp`        | BSIM3 (smooth `Vgst_eff` across all regions)   | Moderate-inversion accuracy (Intel 4004 L2 latch core) |
+| Header                   | Fidelity                          | Pick when                                  |
+| ------------------------ | --------------------------------- | ------------------------------------------ |
+| `MosfetBinarySwitch.hpp` | ON / OFF switch                   | Initialization, warmup, digital-only logic |
+| `MosfetLevel1.hpp`       | Shichman-Hodges 3-region          | General analog work                        |
+| `MosfetLevel3.hpp`       | Reduced model after SPICE Level 3 | Sub-micron / low-voltage analog            |
+
+The Intel 4004 grid's second level has two reduced MOSFET models of its own,
+`ReducedMosfetLevel2` and `ReducedMosfetBsim3`, in
+[chips/intel4004/grid/inc](chips/intel4004/README.md). They are neither the
+SPICE Level 2 model nor BSIM3: they do not read SPICE model cards and do not
+implement those models' parameter sets. They are not part of the device
+library.
 
 #### Diode ladder
 
