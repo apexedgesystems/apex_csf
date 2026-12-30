@@ -48,7 +48,10 @@ namespace {
 /**
  * @brief RAII echo server for performance tests.
  *
- * Runs an event loop thread that echoes received data back to clients.
+ * Runs an event loop thread that echoes received data back to clients. The server tells a
+ * client readable once for each arrival, so the callback reads until a read comes back short
+ * of its buffer: a payload larger than the buffer is echoed whole. An echo the client's socket
+ * does not take whole is counted, and a case checks the count after its runs.
  */
 class EchoServerFixture {
 public:
@@ -83,21 +86,75 @@ public:
 
   TcpSocketServer& server() { return server_; }
 
+  /// Echoes of which the client's socket took less than was read.
+  std::size_t echoesCutShort() const noexcept { return cutShort_.load(std::memory_order_relaxed); }
+
 private:
   static void echoCallback(void* ctx, int clientfd) noexcept {
     auto* self = static_cast<EchoServerFixture*>(ctx);
     std::array<uint8_t, 4096> buf{};
-    ssize_t nread = self->server_.read(clientfd, buf, 0);
-    if (nread > 0) {
-      apex::compat::bytes_span out(buf.data(), static_cast<size_t>(nread));
-      (void)self->server_.write(clientfd, out);
+    for (;;) {
+      const ssize_t NREAD = self->server_.read(clientfd, buf, 0);
+      if (NREAD <= 0) {
+        return;
+      }
+      apex::compat::bytes_span out(buf.data(), static_cast<size_t>(NREAD));
+      if (self->server_.write(clientfd, out) != NREAD) {
+        self->cutShort_.fetch_add(1, std::memory_order_relaxed);
+      }
+      // A read that did not fill the buffer emptied the socket; what comes later is told anew.
+      if (static_cast<size_t>(NREAD) < buf.size()) {
+        return;
+      }
     }
   }
 
   TcpSocketServer server_;
   std::thread ioThread_;
   std::atomic_bool running_{false};
+  std::atomic<std::size_t> cutShort_{0};
 };
+
+/// What a case's echoes came to: how many did not come back whole, and the last reason.
+struct EchoCount {
+  std::size_t failed{0};
+  std::string lastError;
+};
+
+/// One echo: the whole payload out and as many bytes back, into `echoBuf`. Counts the echo and
+/// returns false when the write or a read fails or times out. After a failure the stream no
+/// longer lines up with the payloads and every later echo would wait out its timeout, so a
+/// case stops echoing at the first one: its figure is then of nothing, and the case fails.
+template <typename Buffer>
+bool echoOnce(TcpSocketClient& client, const std::vector<uint8_t>& payload, Buffer& echoBuf,
+              EchoCount& count) {
+  if (count.failed != 0) {
+    return false;
+  }
+  if (client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000,
+                   count.lastError) != static_cast<ssize_t>(payload.size())) {
+    ++count.failed;
+    return false;
+  }
+  size_t total = 0;
+  while (total < payload.size()) {
+    const ssize_t NR = client.read(
+        apex::compat::mutable_bytes_span(echoBuf.data() + total, echoBuf.size() - total), 1000,
+        count.lastError);
+    if (NR <= 0) {
+      ++count.failed;
+      return false;
+    }
+    total += static_cast<size_t>(NR);
+  }
+  return true;
+}
+
+/// After a case's runs: every echo came back whole and the server cut none short.
+void expectEveryEchoWhole(const EchoCount& count, const EchoServerFixture& server) {
+  EXPECT_EQ(count.failed, 0U) << count.lastError;
+  EXPECT_EQ(server.echoesCutShort(), 0U);
+}
 
 std::vector<uint8_t> generatePayload(size_t size) {
   std::vector<uint8_t> payload(size);
@@ -130,24 +187,15 @@ PERF_TEST(TcpSocketPerf, EchoLatencySmall) {
   auto payload = generatePayload(PAYLOAD_SIZE);
   std::array<uint8_t, 128> echoBuf{};
 
+  EchoCount echoes;
   perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      std::string writeErr, readErr;
-      (void)client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-      (void)client.read(echoBuf, 1000, readErr);
+    for (int i = 0; i < perf.cycles() && echoOnce(client, payload, echoBuf, echoes); ++i) {
     }
   });
 
-  auto result = perf.throughputLoop(
-      [&] {
-        std::string writeErr, readErr;
-        ssize_t nw =
-            client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-        ASSERT_GT(nw, 0) << writeErr;
-        ssize_t nr = client.read(echoBuf, 1000, readErr);
-        ASSERT_GT(nr, 0) << readErr;
-      },
-      "echo_64B");
+  auto result =
+      perf.throughputLoop([&] { (void)echoOnce(client, payload, echoBuf, echoes); }, "echo_64B");
+  expectEveryEchoWhole(echoes, server);
 
   std::printf("\n[EchoLatencySmall] %zu bytes\n", PAYLOAD_SIZE);
   std::printf("  Round-trip: %.3f us (median), %.3f us (p10), %.3f us (p90)\n", result.stats.median,
@@ -177,12 +225,9 @@ PERF_TEST(TcpSocketPerf, EchoLatencyMedium) {
   auto payload = generatePayload(PAYLOAD_SIZE);
   std::vector<uint8_t> echoBuf(PAYLOAD_SIZE * 2);
 
+  EchoCount echoes;
   perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      std::string writeErr, readErr;
-      (void)client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-      (void)client.read(apex::compat::mutable_bytes_span(echoBuf.data(), echoBuf.size()), 1000,
-                        readErr);
+    for (int i = 0; i < perf.cycles() && echoOnce(client, payload, echoBuf, echoes); ++i) {
     }
   });
 
@@ -192,17 +237,9 @@ PERF_TEST(TcpSocketPerf, EchoLatencyMedium) {
       .bytesAllocated = 0,
   };
 
-  auto result = perf.throughputLoop(
-      [&] {
-        std::string writeErr, readErr;
-        ssize_t nw =
-            client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-        ASSERT_GT(nw, 0) << writeErr;
-        ssize_t nr = client.read(apex::compat::mutable_bytes_span(echoBuf.data(), echoBuf.size()),
-                                 1000, readErr);
-        ASSERT_GT(nr, 0) << readErr;
-      },
-      "echo_1KB", memProfile);
+  auto result = perf.throughputLoop([&] { (void)echoOnce(client, payload, echoBuf, echoes); },
+                                    "echo_1KB", memProfile);
+  expectEveryEchoWhole(echoes, server);
 
   std::printf("\n[EchoLatencyMedium] %zu bytes\n", PAYLOAD_SIZE);
   std::printf("  Round-trip: %.3f us (median), %.3f us (p10), %.3f us (p90)\n", result.stats.median,
@@ -233,19 +270,9 @@ PERF_TEST(TcpSocketPerf, EchoLatencyLarge) {
   auto payload = generatePayload(PAYLOAD_SIZE);
   std::vector<uint8_t> echoBuf(PAYLOAD_SIZE * 2);
 
+  EchoCount echoes;
   perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      std::string writeErr, readErr;
-      (void)client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-      size_t totalRead = 0;
-      while (totalRead < PAYLOAD_SIZE) {
-        ssize_t nr = client.read(apex::compat::mutable_bytes_span(echoBuf.data() + totalRead,
-                                                                  echoBuf.size() - totalRead),
-                                 1000, readErr);
-        if (nr <= 0)
-          break;
-        totalRead += static_cast<size_t>(nr);
-      }
+    for (int i = 0; i < perf.cycles() && echoOnce(client, payload, echoBuf, echoes); ++i) {
     }
   });
 
@@ -255,25 +282,9 @@ PERF_TEST(TcpSocketPerf, EchoLatencyLarge) {
       .bytesAllocated = 0,
   };
 
-  auto result = perf.throughputLoop(
-      [&] {
-        std::string writeErr, readErr;
-        ssize_t nw =
-            client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-        ASSERT_GT(nw, 0) << writeErr;
-
-        size_t totalRead = 0;
-        while (totalRead < PAYLOAD_SIZE) {
-          ssize_t nr = client.read(apex::compat::mutable_bytes_span(echoBuf.data() + totalRead,
-                                                                    echoBuf.size() - totalRead),
-                                   1000, readErr);
-          if (nr <= 0)
-            break;
-          totalRead += static_cast<size_t>(nr);
-        }
-        ASSERT_GE(totalRead, PAYLOAD_SIZE) << "Incomplete echo";
-      },
-      "echo_16KB", memProfile);
+  auto result = perf.throughputLoop([&] { (void)echoOnce(client, payload, echoBuf, echoes); },
+                                    "echo_16KB", memProfile);
+  expectEveryEchoWhole(echoes, server);
 
   std::printf("\n[EchoLatencyLarge] %zu bytes\n", PAYLOAD_SIZE);
   std::printf("  Round-trip: %.3f us (median), %.3f us (p10), %.3f us (p90)\n", result.stats.median,
@@ -330,10 +341,20 @@ PERF_TEST(TcpSocketPerf, WriteThroughput) {
 
   auto payload = generatePayload(PAYLOAD_SIZE);
 
+  // A write that fails or times out is counted, and the writes stop at the first: each
+  // further one would wait out its timeout.
+  std::size_t failedWrites = 0;
+  std::string writeErr;
+  auto writeOnce = [&] {
+    if (failedWrites == 0 && client.write(apex::compat::bytes_span(payload.data(), payload.size()),
+                                          1000, writeErr) != static_cast<ssize_t>(PAYLOAD_SIZE)) {
+      ++failedWrites;
+    }
+    return failedWrites == 0;
+  };
+
   perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
-      std::string writeErr;
-      (void)client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
+    for (int i = 0; i < perf.cycles() && writeOnce(); ++i) {
     }
   });
 
@@ -343,14 +364,8 @@ PERF_TEST(TcpSocketPerf, WriteThroughput) {
       .bytesAllocated = 0,
   };
 
-  volatile ssize_t sink = 0;
-  auto result = perf.throughputLoop(
-      [&] {
-        std::string writeErr;
-        sink =
-            client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-      },
-      "write_1KB", memProfile);
+  auto result = perf.throughputLoop([&] { (void)writeOnce(); }, "write_1KB", memProfile);
+  EXPECT_EQ(failedWrites, 0U) << writeErr;
 
   std::printf("\n[WriteThroughput] %zu bytes per write\n", PAYLOAD_SIZE);
   std::printf("  Latency: %.3f us (median)\n", result.stats.median);
@@ -360,8 +375,6 @@ PERF_TEST(TcpSocketPerf, WriteThroughput) {
   running = false;
   server.stop();
   ioThread.join();
-
-  (void)sink;
 }
 
 /* ----------------------------- Multi-Client ----------------------------- */
@@ -392,14 +405,11 @@ PERF_TEST(TcpSocketPerf, MultiClientEcho) {
   auto payload = generatePayload(PAYLOAD_SIZE);
   std::vector<uint8_t> echoBuf(PAYLOAD_SIZE * 2);
 
+  EchoCount echoes;
   perf.warmup([&] {
-    for (int i = 0; i < perf.cycles(); ++i) {
+    for (int i = 0; i < perf.cycles() && echoes.failed == 0; ++i) {
       for (auto& client : clients) {
-        std::string writeErr, readErr;
-        (void)client->write(apex::compat::bytes_span(payload.data(), payload.size()), 1000,
-                            writeErr);
-        (void)client->read(apex::compat::mutable_bytes_span(echoBuf.data(), echoBuf.size()), 1000,
-                           readErr);
+        (void)echoOnce(*client, payload, echoBuf, echoes);
       }
     }
   });
@@ -409,16 +419,10 @@ PERF_TEST(TcpSocketPerf, MultiClientEcho) {
       [&] {
         auto& client = clients[clientIdx];
         clientIdx = (clientIdx + 1) % NUM_CLIENTS;
-
-        std::string writeErr, readErr;
-        ssize_t nw =
-            client->write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-        ASSERT_GT(nw, 0) << writeErr;
-        ssize_t nr = client->read(apex::compat::mutable_bytes_span(echoBuf.data(), echoBuf.size()),
-                                  1000, readErr);
-        ASSERT_GT(nr, 0) << readErr;
+        (void)echoOnce(*client, payload, echoBuf, echoes);
       },
       "multi_client");
+  expectEveryEchoWhole(echoes, server);
 
   std::printf("\n[MultiClientEcho] %zu clients, %zu bytes\n", NUM_CLIENTS, PAYLOAD_SIZE);
   std::printf("  Round-trip: %.3f us (median), %.3f us (p10), %.3f us (p90)\n", result.stats.median,
@@ -462,18 +466,8 @@ PERF_TEST(TcpSocketPerf, PayloadScaling) {
     auto payload = generatePayload(test.size);
     std::vector<uint8_t> echoBuf(test.size * 2);
 
-    for (int i = 0; i < 100; ++i) {
-      std::string writeErr, readErr;
-      (void)client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000, writeErr);
-      size_t total = 0;
-      while (total < test.size) {
-        ssize_t nr = client.read(
-            apex::compat::mutable_bytes_span(echoBuf.data() + total, echoBuf.size() - total), 1000,
-            readErr);
-        if (nr <= 0)
-          break;
-        total += static_cast<size_t>(nr);
-      }
+    EchoCount echoes;
+    for (int i = 0; i < 100 && echoOnce(client, payload, echoBuf, echoes); ++i) {
     }
 
     ub::PerfConfig cfg = ub::detail::getPerfConfig();
@@ -481,22 +475,10 @@ PERF_TEST(TcpSocketPerf, PayloadScaling) {
     std::string testName = "TcpSocketPerf.PayloadScaling/" + std::string(test.name);
     ub::PerfCase subPerf{testName, cfg};
 
-    auto result = subPerf.throughputLoop(
-        [&] {
-          std::string writeErr, readErr;
-          (void)client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000,
-                             writeErr);
-          size_t total = 0;
-          while (total < test.size) {
-            ssize_t nr = client.read(
-                apex::compat::mutable_bytes_span(echoBuf.data() + total, echoBuf.size() - total),
-                1000, readErr);
-            if (nr <= 0)
-              break;
-            total += static_cast<size_t>(nr);
-          }
-        },
-        test.name);
+    auto result = subPerf.throughputLoop([&] { (void)echoOnce(client, payload, echoBuf, echoes); },
+                                         test.name);
+    EXPECT_EQ(echoes.failed, 0U) << test.name << ": " << echoes.lastError;
+    EXPECT_EQ(server.echoesCutShort(), 0U) << test.name;
 
     double mbPerSec = (result.callsPerSecond * test.size * 2) / 1e6;
     std::printf("%-8s %-12.1f %-15.0f %-12.1f\n", test.name, result.stats.median,
