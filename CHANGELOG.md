@@ -337,10 +337,22 @@ entry that begins with **Breaking:**.
   bytes came from and returns `bool`, where false closes that client. An
   override becomes `bool processBytesRx(serverId, client, rxData)`.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- `ApexInterface` reads from up to eight TCP clients that send
-  (`RX_STREAMS_MAX`). A client that sends while eight others hold a receive
-  stream is closed and counted by `rxClientsRefused()`; clients that only
-  listen are not limited. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `ApexInterface` reads commands from at most eight TCP clients
+  (`RX_STREAMS_MAX`). A client holds a receive stream from the first byte it
+  sends until it disconnects; a ninth that sends is closed and counted by
+  `rxClientsRefused()`. Clients that only listen take none. Disconnect command
+  clients that are idle, or keep at most eight that send. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** Rebuild everything that uses `TcpSocketServer`,
+  `TcpSocketClient`, `InterfaceBase` or `ApexInterface`, native TCP callers and
+  interface consumers alike: their layouts changed and `InterfaceBase` has a
+  new virtual. `ApexInterface` is about 66 KB larger on x86-64. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `Concurrency_PTEST` case names changed; a `--gtest_filter` that names an old
+  one matches nothing. `Latch.CountdownLatency` is `Latch.Round`,
+  `SpinLock.VsMutex` is `SpinLock.StdMutexReference` beside `Contended`,
+  `ThreadPoolLockFree.BoundedQueueRejection` is `RefusedEnqueue`, and
+  `RingBuffer.VsSPSCQueue` is the two `SingleThreadThroughput` cases. Both
+  `EnqueueToLiveWorkers` cases and `Barrier.GenerationQuery` are removed with
+  no replacement. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
   out has one consumer, the interface's own drain. Post through the pointer and
   read its state; do not pop from it.
@@ -666,10 +678,11 @@ entry that begins with **Breaking:**.
   dropped and the callback did not run again.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `TcpSocketServer` tells no client an event gathered for a client that was
-  closed earlier in the same `processEvents()` call and whose descriptor number
-  the new client was accepted on; such an event could close the new client.
-  `closeConnection()` does nothing for a number that is not a client and is
-  called on the event-loop thread. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+  closed while a `processEvents()` call still held it and whose descriptor
+  number the new client was accepted on; such an event could close the new
+  client. `closeConnection()` does nothing for a number that is not a client,
+  tells and closes a client once when its closed callback closes it again, and
+  is called on the event-loop thread. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `TcpSocketClient::write()` waits for room in a full socket; it waited for
   incoming data, and timed out unless some arrived.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
@@ -677,8 +690,9 @@ entry that begins with **Breaking:**.
   clients of one server could be given the same local port, and one of them
   then received no reply. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `ApexInterface` keeps the unfinished frame of each TCP client apart. The part
-  a client left when it disconnected was read into the next client's first
-  frame, and the frames of two clients that sent at once were mixed.
+  a client left when it disconnected, or when the interface shut down, was read
+  into the next client's first frame, and the frames of two clients that sent
+  at once were mixed.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `ApexInterface` answers a `PING` whose payload is over six bytes without
   copying between overlapping buffers.

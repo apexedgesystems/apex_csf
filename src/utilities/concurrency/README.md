@@ -267,7 +267,10 @@ record made so far and starts the pool's record again. The record is a
 fixed part of the pool: it keeps the first sixteen failures since the last
 collection with their label and code and counts the ones after them, so a
 failing task allocates nothing and a pool nobody collects from does not
-grow.
+grow. A caller reads `dropped` as well as `errors`: of a failure past the
+sixteenth only the count is left, and no later collection brings back its
+label or code. Collecting more often keeps a slow run of failures whole; it
+does not keep a burst of more than sixteen between two collections.
 
 #### Start-up
 
@@ -1170,6 +1173,12 @@ describe those hosts and that build. No figure here is a budget.
 - **Pi 4**: a Raspberry Pi 4, four Cortex-A72 cores, Linux 6.18, as it
   boots: the `ondemand` governor and nothing pinned. Each figure is the
   median of five runs of 15 repeats.
+
+Two questions have no row. No case times an enqueue while the workers are
+free to take tasks at their own pace: the pool cases time an enqueue to
+workers held busy, an enqueue the pool refuses, a task's whole trip, a
+wake and a drain. No case times a read of a barrier's generation: the
+barrier case times whole phases.
 
 ### One thread
 

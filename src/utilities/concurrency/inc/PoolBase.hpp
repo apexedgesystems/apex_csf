@@ -55,7 +55,10 @@ struct TaskError {
  *        CAPACITY with their label and code, and a count of the rest.
  *
  * The record is a fixed part of the pool, so a task that fails allocates
- * nothing and a pool whose errors nobody collects does not grow.
+ * nothing and a pool whose errors nobody collects does not grow. Of a
+ * failure past the first CAPACITY only the count is kept: a caller reads
+ * `dropped`, and no later collection brings back that failure's label or
+ * code.
  */
 struct TaskErrors {
   static constexpr std::size_t CAPACITY = 16; ///< Failures kept with their label and code.
