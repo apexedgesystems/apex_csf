@@ -215,7 +215,7 @@ enum class TransientStatus : std::uint8_t {
   ERROR_INVALID_CONFIG = 1, ///< Invalid configuration parameters.
   ERROR_DC_FAILED = 2,      ///< DC operating point solve failed.
   ERROR_STEP_FAILED = 3,    ///< Time step solve failed.
-  ERROR_CONVERGENCE = 4     ///< Nonlinear iteration did not converge and convergence is required.
+  ERROR_CONVERGENCE = 4     ///< A Newton iteration that had to converge did not.
 };
 
 } // namespace sim::electronics::algorithms::transient

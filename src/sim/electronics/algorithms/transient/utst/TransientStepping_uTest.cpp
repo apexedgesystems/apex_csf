@@ -521,6 +521,151 @@ TEST(TransientSteppingTest, RequiredConvergenceRefusesTheStep) {
   EXPECT_EQ(RESULT.unconvergedSteps, 1U);
 }
 
+/**
+ * @test A Newton step that fails keeps no factors for a later step to solve
+ *       with, whichever way it fails.
+ *
+ * 5 V through 1 kohm into 1 nF, and a net with nothing on it but 1 kohm to
+ * the capacitor's. A linear sparse step of 1 us keeps its factors: the net
+ * is at 2.5 V. A Newton step of another length, whose source turns its sign
+ * at every iterate, fails, and has factorized matrices of its own on the
+ * way: refused because convergence is required, cut down to the shortest
+ * attempt, or ended by an iterate that leaves the last net's row empty. The
+ * linear step of 1 us that follows is solved from its own matrix: 1 mS of
+ * C/dt beside the 1 mS resistor takes the net halfway from 2.5 V to 5 V.
+ */
+TEST(TransientSteppingTest, FailedNewtonStepKeepsNoFactorsForALaterStep) {
+  enum class Failure { REFUSED, CUT_TO_THE_SHORTEST, UNSOLVABLE };
+  for (const Failure WAY : {Failure::REFUSED, Failure::CUT_TO_THE_SHORTEST, Failure::UNSOLVABLE}) {
+    SCOPED_TRACE(static_cast<int>(WAY));
+    TransientSolver solver(4);
+    solver.setSparse(true);
+    solver.companions().addCapacitor(2, 0, 1e-9);
+    bool unsettled = false;
+    int unsettledStamps = 0;
+    double volts = 5.0;
+    solver.setStatefulStampCallbackSparse(
+        [&](MnaSystemSparse& mna, double /*seconds*/, const std::vector<double>& /*iterate*/) {
+          if (unsettled) {
+            ++unsettledStamps;
+            volts = -volts;
+          }
+          mna.addVoltageSource(1, 0, volts);
+          mna.addConductance(1, 2, 1e-3);
+          if (!(WAY == Failure::UNSOLVABLE && unsettled && unsettledStamps == 2)) {
+            mna.addConductance(2, 3, 1e-3);
+          }
+        });
+    TransientState state;
+    state.resize(4, 1);
+
+    ASSERT_EQ(solver.step(1e-6, state), TransientStatus::SUCCESS);
+    EXPECT_NEAR(state.voltage(2), 2.5, 1e-12);
+
+    solver.setAlwaysReanalyze(true);
+    solver.setRequireConvergence(WAY == Failure::REFUSED);
+    solver.setStepCutting(WAY == Failure::CUT_TO_THE_SHORTEST);
+    unsettled = true;
+    ASSERT_EQ(solver.step(3e-6, state), WAY == Failure::UNSOLVABLE
+                                            ? TransientStatus::ERROR_STEP_FAILED
+                                            : TransientStatus::ERROR_CONVERGENCE);
+    EXPECT_NEAR(state.voltage(2), 2.5, 1e-12);
+
+    solver.setAlwaysReanalyze(false);
+    unsettled = false;
+    volts = 5.0;
+    ASSERT_EQ(solver.step(1e-6, state), TransientStatus::SUCCESS);
+    EXPECT_NEAR(state.voltage(2), 3.75, 1e-12);
+  }
+}
+
+/**
+ * @test An operating point that is not found leaves no factors for a later
+ *       step either: its stages factorize the same matrix object with an
+ *       added conductance and no capacitor in it.
+ */
+TEST(TransientSteppingTest, OperatingPointNotFoundKeepsNoFactorsForALaterStep) {
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  solver.companions().addCapacitor(2, 0, 1e-9);
+  bool unsettled = false;
+  double volts = 5.0;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*seconds*/, const std::vector<double>& /*iterate*/) {
+        if (unsettled) {
+          volts = -volts; // a source no iterate agrees with, at any scale above nothing
+        }
+        mna.addVoltageSource(1, 0, volts * solver.sourceScale());
+        mna.addConductance(1, 2, 1e-3);
+      });
+  TransientState state;
+  state.resize(3, 1);
+
+  ASSERT_EQ(solver.step(1e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.voltage(2), 2.5, 1e-12);
+
+  unsettled = true;
+  ASSERT_EQ(solver.computeOperatingPoint(state), TransientStatus::ERROR_CONVERGENCE);
+  EXPECT_NEAR(state.voltage(2), 2.5, 1e-12);
+  EXPECT_DOUBLE_EQ(solver.time(), 1e-6);
+
+  unsettled = false;
+  volts = 5.0;
+  ASSERT_EQ(solver.step(1e-6, state), TransientStatus::SUCCESS);
+  EXPECT_NEAR(state.voltage(2), 3.75, 1e-12);
+}
+
+/**
+ * @test What a step that fails leaves of a state its caller had written to.
+ *
+ * A source whose sign turns at every iterate drives a divider, so no
+ * iterate settles. The caller writes voltages and a current of its own into
+ * the state. A step that ends because an iterate cannot be solved (a second
+ * iterate whose middle net has an empty row, after a first that solved)
+ * gives the state back as it came. One refused for want of convergence, or
+ * cut down to the shortest attempt, shows the voltages the solver holds
+ * (0 V here, no step having been taken) and the current the caller wrote.
+ * No way leaves an iterate in the state.
+ */
+TEST(TransientSteppingTest, FailedStepLeavesNoIterateInTheState) {
+  enum class Failure { REFUSED, CUT_TO_THE_SHORTEST, UNSOLVABLE };
+  for (const Failure WAY : {Failure::REFUSED, Failure::CUT_TO_THE_SHORTEST, Failure::UNSOLVABLE}) {
+    SCOPED_TRACE(static_cast<int>(WAY));
+    TransientSolver solver(3);
+    solver.setSparse(true);
+    solver.setAlwaysReanalyze(true);
+    solver.setRequireConvergence(WAY == Failure::REFUSED);
+    solver.setStepCutting(WAY == Failure::CUT_TO_THE_SHORTEST);
+    double volts = 1.0;
+    int stamps = 0;
+    solver.setStatefulStampCallbackSparse(
+        [&](MnaSystemSparse& mna, double /*seconds*/, const std::vector<double>& /*iterate*/) {
+          ++stamps;
+          volts = -volts;
+          mna.addVoltageSource(1, 0, volts);
+          mna.addConductance(1, 0, 1e-3);
+          if (!(WAY == Failure::UNSOLVABLE && stamps % 2 == 0)) {
+            mna.addConductance(1, 2, 1e-3);
+            mna.addConductance(2, 0, 1e-3);
+          }
+        });
+    TransientState state;
+    state.resize(3, 1);
+    const std::vector<double> WRITTEN = {0.0, 0.75, 0.25};
+    const std::vector<double> HELD = {0.0, 0.0, 0.0};
+    state.nodeVoltages = WRITTEN;
+    state.branchCurrents[0] = 0.125;
+
+    EXPECT_EQ(solver.step(1e-6, state), WAY == Failure::UNSOLVABLE
+                                            ? TransientStatus::ERROR_STEP_FAILED
+                                            : TransientStatus::ERROR_CONVERGENCE);
+    EXPECT_GT(stamps, 1);
+    EXPECT_EQ(state.nodeVoltages, WAY == Failure::UNSOLVABLE ? WRITTEN : HELD);
+    ASSERT_EQ(state.branchCurrents.size(), 1U);
+    EXPECT_EQ(state.branchCurrents[0], 0.125);
+  }
+}
+
 /** @test The iteration limit and the two tolerances are settings of the solver. */
 TEST(TransientSteppingTest, NewtonLimitAndTolerancesAreSettings) {
   // The limit: three iterations of the step with no fixed point.
@@ -778,8 +923,10 @@ TEST(TransientSteppingTest, LastIterateAllowedComesFromMeasuredFactors) {
  *   6 mS with 6 mS * 5 / 3 V + 10 / 3 mA: (5 + 40 / 3) mA / 7 mS =
  *   55 / 21 V. Taken with 3 nF, the first step's current would read 10 mA
  *   and the second step would end at 25 / 7 V.
- * - GEAR2: its first step is backward Euler's. Then 3 / 2 * 3 mS with
- *   3 mS * (2 * 2.5 V - 0 / 2): 20 mA / 5.5 mS = 40 / 11 V.
+ * - GEAR2: its first step is backward Euler's, and moved 1 nF * 2.5 V =
+ *   2.5 nC. Then 3 / 2 * 3 mS with (3 / 2 * 3 nF * 2.5 V + 2.5 nC / 2) / dt
+ *   = 12.5 mA: 17.5 mA / 5.5 mS = 35 / 11 V. Taken with 3 nF, the first
+ *   step would have moved 7.5 nC and the second would end at 40 / 11 V.
  */
 TEST(TransientSteppingTest, ReactiveElementsAreStampedOnceForANewtonStep) {
   struct Case {
@@ -791,7 +938,7 @@ TEST(TransientSteppingTest, ReactiveElementsAreStampedOnceForANewtonStep) {
   for (const Case& CASE :
        {Case{IntegrationMethod::BACKWARD_EULER, 2.5, 2.5e-3, 3.125},
         Case{IntegrationMethod::TRAPEZOIDAL, 5.0 / 3.0, 1.0 / 300.0, 55.0 / 21.0},
-        Case{IntegrationMethod::GEAR2, 2.5, 2.5e-3, 40.0 / 11.0}}) {
+        Case{IntegrationMethod::GEAR2, 2.5, 2.5e-3, 35.0 / 11.0}}) {
     SCOPED_TRACE(static_cast<int>(CASE.method));
     TransientSolver solver(3);
     solver.setSparse(true);
@@ -960,4 +1107,39 @@ TEST(TransientSteppingTest, InductorAloneIsStampedForANewtonStep) {
 
   ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
   EXPECT_NEAR(state.nodeVoltages[2], 2.5, 1e-9);
+}
+
+/**
+ * @test stepCount() counts every step() and failedStepCount() the ones that did not return
+ *       SUCCESS, and reset() clears both.
+ */
+TEST(TransientSteppingTest, EveryStepIsCountedAndTheFailedOnesApart) {
+  TransientSolver solver(2);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  bool broken = false;
+  // A second ideal source on the net: no factorization.
+  solver.setStatefulStampCallbackSparse(
+      [&broken](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        mna.addVoltageSource(1, 0, 5.0);
+        if (broken) {
+          mna.addVoltageSource(1, 0, 3.0);
+        }
+      });
+  TransientState state;
+  state.resize(2, 2);
+  for (int k = 0; k < 3; ++k) {
+    ASSERT_EQ(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  }
+  EXPECT_EQ(solver.stepCount(), 3U);
+  EXPECT_EQ(solver.failedStepCount(), 0U);
+
+  broken = true;
+  EXPECT_NE(solver.step(1.0e-6, state), TransientStatus::SUCCESS);
+  EXPECT_EQ(solver.stepCount(), 4U);
+  EXPECT_EQ(solver.failedStepCount(), 1U);
+
+  solver.reset();
+  EXPECT_EQ(solver.stepCount(), 0U);
+  EXPECT_EQ(solver.failedStepCount(), 0U);
 }

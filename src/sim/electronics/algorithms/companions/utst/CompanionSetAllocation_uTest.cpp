@@ -110,3 +110,29 @@ TEST(CompanionSetAllocationTest, HeldStampAndUpdateAllocateNothingOnceTheRecordH
     EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
   }
 }
+
+/**
+ * @test stampAllDeclaredHeld allocates on its first call, for its record
+ *       and its entries, and on none after it while no companion is moved;
+ *       updateAllHeld allocates nothing.
+ */
+TEST(CompanionSetAllocationTest, DeclaredHeldStampAllocatesOnlyOnItsFirstCall) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  CompanionSet set = chain();
+  MnaSystemSparse mna(NETS);
+  const std::vector<double> SOLVED(NETS, 1.0);
+  {
+    AllocationCount count;
+    set.stampAllDeclaredHeld(mna, DT);
+    EXPECT_GT(AllocationCount::stop(), 0U);
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    AllocationCount count;
+    set.updateAllHeld(SOLVED);
+    mna.clear();
+    set.stampAllDeclaredHeld(mna, DT);
+    EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
+  }
+}

@@ -18,6 +18,7 @@ models for reactive elements and a configurable integration scheme.
    - [TransientSolver](#transientsolver) - Top-level driver
    - [TransientConfig](#transientconfig) - Run knobs
    - [TransientState / TransientResult / TransientStatus](#transientstate--transientresult--transientstatus)
+   - [TransientObserver / NetRecorder](#transientobserver--netrecorder) - Step reports and a record of nets
    - [IntegrationMethod](#integrationmethod) - Discretization choice
    - [TransientCuda](#transientcuda) - Free-function GPU step
 5. [Common Patterns](#5-common-patterns)
@@ -135,6 +136,32 @@ void setNewtonIterationLimit(std::size_t iterations) noexcept;                //
 void setRequireConvergence(bool require) noexcept;                            // off
 [[nodiscard]] std::size_t newtonIterationCount() const noexcept;
 [[nodiscard]] std::size_t unconvergedStepCount() const noexcept;
+void setNewtonDampingVolts(double volts) noexcept;                            // 5
+[[nodiscard]] double newtonDampingVolts() const noexcept;
+
+// Step cutting for those steps
+void setStepCutting(bool enable) noexcept;                                    // off
+void setMaxVoltageStep(double volts, std::vector<bool> ignore = {});          // 0: no bound
+void setFirstAttempt(double seconds) noexcept;                                // next step() only
+[[nodiscard]] std::size_t rejectedAttemptCount() const noexcept;       // did not converge
+[[nodiscard]] std::size_t voltageStepRejectionCount() const noexcept;  // over the bound
+[[nodiscard]] std::size_t unsettledNet() const noexcept;
+[[nodiscard]] double      unsettledVolts() const noexcept;
+
+// For the stamp callback, and for what is asked of a solution
+[[nodiscard]] double sourceScale() const noexcept;
+void deferConvergence() noexcept;
+void setAcceptCallback(std::function<bool(const std::vector<double>& solved)> cb);
+void restartIterations() noexcept;
+
+// Operating point of a nonlinear circuit
+TransientStatus computeOperatingPoint(TransientState& state, double gminFloor = 1e-12);
+void setOperatingPointMoveLimit(double volts) noexcept;                       // 0: none
+
+// Reports
+void setObserver(TransientObserver* observer) noexcept;                       // not owned
+[[nodiscard]] std::size_t stepCount() const noexcept;
+[[nodiscard]] std::size_t failedStepCount() const noexcept;
 
 TransientResult run(const TransientConfig& config, bool recordHistory = false);
 TransientStatus step(double dt, TransientState& state);
@@ -142,7 +169,7 @@ TransientStatus stepDual(double dt, int stateIdx, TransientState& state);
 TransientStatus computeDC(TransientState& state);
 
 [[nodiscard]] double time() const noexcept;
-void reset() noexcept;  // time, companions, kept factors, Newton counters
+void reset() noexcept;  // time, companions, kept factors, every count, a cap not taken
 ```
 
 `run()` divides the span into steps of `tStep` and, when the span is not a
@@ -153,10 +180,12 @@ steps leaves over. What the span leaves within the tolerance of a whole
 count is not a step: 1e-9 of a step, or the count's own rounding where
 that is larger. A count that is a whole number is taken as it stands.
 
-A Newton step that reaches its iteration limit without converging is
-accepted and counted by `unconvergedStepCount()`. With
-`setRequireConvergence(true)` it is refused: `ERROR_CONVERGENCE`, with time,
-companions and node voltages as before the step, and `run()` ends there.
+Without step cutting, a Newton step that reaches its iteration limit
+without converging is accepted and counted by `unconvergedStepCount()`.
+With `setRequireConvergence(true)` it is refused: `ERROR_CONVERGENCE`, with
+time, companions, node voltages and branch currents as before the step,
+and `run()` ends there. With step cutting it is cut into shorter attempts
+(see "Nonlinear Step" below).
 `setNewtonTolerances()` returns true and sets both tolerances, or returns
 false and changes neither when one of them is negative or not finite.
 
@@ -168,8 +197,11 @@ callback writes to the set while the step is being solved does not enter
 that step. A changed value or net is in the equations from the next step; a
 changed history is replaced by the step's own; an element that is added
 starts with the next step, as it was added. The pre-batch callback runs
-before the stamp, and what it changes is in the step it precedes. The pivot
-growth of a kept pivot order is
+before the stamp, and what it changes is in the step it precedes. The
+attempt-accepted callback (`setAttemptAcceptedCallback`) runs once for each
+attempt that is accepted, with its length, and not for one that is
+discarded: a caller that keeps a history beside the solver's advances it
+there. The pivot growth of a kept pivot order is
 measured for the iterate that settles and for the last iterate allowed,
 not at every iteration; an iterate that stops moving on factors that fail
 the measure has not settled, and the next iteration pivots anew.
@@ -232,9 +264,78 @@ enum class TransientStatus : std::uint8_t {
   ERROR_INVALID_CONFIG = 1,
   ERROR_DC_FAILED = 2,
   ERROR_STEP_FAILED = 3,
-  ERROR_CONVERGENCE = 4,  // a Newton step did not converge and convergence is required
+  ERROR_CONVERGENCE = 4,  // a Newton iteration that had to converge did not
 };
 ```
+
+`ERROR_CONVERGENCE` is what a Newton step that does not converge returns
+when convergence is required or step cutting is on, and what
+`computeOperatingPoint()` returns when its stages cannot be made to
+converge. Neither leaves factors for a later step: the next one
+factorizes anew. No step that fails leaves an iterate in the state. One
+that ends with `ERROR_STEP_FAILED` gives the state back as it stood after
+the last attempt it accepted, and as it was passed where it accepted none.
+One that ends with `ERROR_CONVERGENCE` shows the node voltages the solver
+holds, whatever its caller had written into the state, beside the source
+currents the state came with.
+
+### TransientObserver / NetRecorder
+
+**Headers:** `TransientObserver.hpp`, `NetRecorder.hpp`
+**Purpose:** What a solver reports of its steps, and a record of chosen nets.
+
+```cpp
+enum class StepOutcome : std::uint8_t { CONVERGED, UNCONVERGED, FAILED };
+const char* toString(StepOutcome outcome) noexcept;
+
+class TransientObserver {
+public:
+  virtual void onStep(double time, double dt, StepOutcome outcome,
+                      std::size_t newtonIterations,
+                      const std::vector<double>& nodeVoltages);
+  virtual void onAttemptRejected(double time, double attemptLength);
+};
+
+class NetRecorder final : public TransientObserver {
+public:
+  struct Sample {
+    double time; StepOutcome outcome; std::size_t newtonIterations;
+    std::string mark; std::vector<double> values;   // one per watched net
+  };
+
+  std::size_t watch(std::string label, mna::NetID net);   // column of the net
+  void sampleEvery(std::size_t n) noexcept;               // 1; 0: marked steps only
+  void reserve(std::size_t samples);
+  void mark(std::string name);                            // names the next sample
+  void clear() noexcept;                                  // samples and counts
+
+  const std::vector<Sample>&      samples() const noexcept;
+  const std::vector<std::string>& labels() const noexcept;
+  std::size_t stepCount() const noexcept;
+  std::size_t convergedCount() const noexcept;
+  std::size_t unconvergedCount() const noexcept;
+  std::size_t failedCount() const noexcept;
+  std::size_t rejectedAttemptCount() const noexcept;
+  std::size_t newtonIterationCount() const noexcept;
+  void writeCsv(std::ostream& out) const;
+};
+```
+
+A solver with an observer (`setObserver`) calls `onStep` once at the end
+of every `step()`, whatever the path and the status, and
+`onAttemptRejected` for every attempt step cutting discards, whether it
+did not converge or moved a net further than the bound. Both have empty
+defaults. The solver does not own the observer; without one a step makes
+no call. `stepDual()` reports nothing.
+
+`NetRecorder` keeps the voltage of each watched net after every step, or
+after every n-th, with the step's outcome and iteration count, and counts
+the outcomes of all steps whether sampled or not. A marked step is
+sampled whatever the interval. `writeCsv` writes
+`time,outcome,newton_iterations,mark` and one column per watched net,
+with 17 significant digits; a label or a mark that holds a comma, a quote
+or a line break is the caller's to avoid. A net outside the circuit reads
+0 V.
 
 ### IntegrationMethod
 
@@ -341,6 +442,86 @@ solver.setStatefulStampCallback(
   });
 ```
 
+### Nonlinear Step (Newton Loop with Step Cutting)
+
+A circuit whose parts depend on the voltages being solved for is stepped
+with the sparse path and a stamp that linearizes every part at the
+Newton iterate it is given. A step is then a loop: stamp, solve, compare
+with the last iterate, repeat until no net moves by more than the
+tolerance (at most ten iterations).
+
+```cpp
+TransientSolver solver(netCount);
+solver.setSparse(true);
+solver.setAlwaysReanalyze(true);
+solver.setStepCutting(true);
+solver.setStatefulStampCallbackSparse(
+  [&](MnaSystemSparse& mna, double time, const std::vector<double>& iterate) {
+    // every source and every part, linearized at `iterate`
+  });
+
+if (solver.step(dt, state) == TransientStatus::ERROR_CONVERGENCE) {
+  // state and solver.time() are those of the last attempt that converged;
+  // solver.unsettledNet() is where the loop was furthest from settling.
+}
+```
+
+| With step cutting | A step whose Newton loop does not converge                                                                 |
+| ----------------- | ---------------------------------------------------------------------------------------------------------- |
+| Off (default)     | is accepted as it stands, returns `SUCCESS`, and is counted by `unconvergedStepCount()`                    |
+| On                | is discarded and covered in shorter attempts: an eighth of the one that failed, doubling after an easy one |
+
+A shorter attempt makes each net's capacitor dominate its row of the
+matrix, which brings a state far from the solution back within Newton's
+reach. The shortest attempt is the step's first attempt (the step, or the
+cap of `setFirstAttempt()`) divided by 262,144. An attempt of that length
+that still does not converge ends the step with
+`ERROR_CONVERGENCE`: nothing unconverged is ever accepted with step
+cutting on. That happens where shortening changes nothing, a net with no
+capacitance or a source that jumps, and the caller is told which net
+(`unsettledNet()`, `unsettledVolts()`).
+
+Attempt lengths follow Newton's iteration alone: an eighth after an
+attempt that does not settle, twice after one that settles in fewer than
+five iterations. Nothing estimates the integration's error, so step
+cutting makes a step solvable and the caller's `dt` sets how accurate it
+is.
+
+`setMaxVoltageStep(volts)` adds a bound for a caller that wants more than
+that: a converged attempt in which a net moved further than the bound is
+discarded and retried shorter in proportion (between a half and a
+sixteenth of its length), and attempts double only after one that moved
+every net by less than half the bound. Attempts then shorten while the
+circuit switches and lengthen while it rests. Nets marked in `ignore` are
+left out, for a net a source steps. An attempt at the shortest length is
+accepted whatever it moved. `setFirstAttempt(seconds)` makes the first
+attempt of the next step no longer than that, for the step that follows a
+source's edge. Both act with step cutting on: without it a step is one
+attempt of its length whatever a net moves in it, and a cap set then is
+left for the first step taken with step cutting.
+
+Three things let a stamp and its caller say more than "no net moved". A
+stamp that limited a junction voltage calls `deferConvergence()`: the
+system it stamped is not the circuit's at the iterate, and the iteration
+goes on. `setAcceptCallback()` is asked when every net has settled and
+says whether the parts agree with the solved voltages; where it does not,
+the iteration goes on from that solution. A callback that changed what is
+solved calls `restartIterations()`: the attempt's count of iterations
+starts again and the reactive elements are stamped again.
+`setNewtonDampingVolts()` is the largest move of a net in one iteration
+of a step (an update that would move a net further is scaled down as a
+whole).
+
+`computeOperatingPoint()` solves the same stamp with capacitors open and
+inductors shorted, by Newton iteration under a conductance to ground that
+is stepped down to nothing. Where that does not converge it starts again
+from 0 V with the sources at nothing and raises them in stages; the stamp
+takes part by multiplying each of its sources by `sourceScale()`. It names
+the net the same way when both fail, and leaves the state and the solver's
+voltages as they were. `setOperatingPointMoveLimit(volts)` keeps a net from
+moving further than that in one of its iterations, for a net that almost
+nothing sets.
+
 ### GPU Step, or the CPU Solver
 
 `stepCuda` works on pieces the caller holds: the system, the companions,
@@ -376,8 +557,9 @@ if (cuda::available() && gpuWs.prepare(netCount + sourceCount)) {
 ### RT-Safe Functions
 
 - `TransientSolver::time`, `reset`, `invalidateCache`,
-  `setIntegrationMethod`, `integrationMethod`, the Newton settings and
-  counters
+  `setIntegrationMethod`, `integrationMethod`, the Newton and step-cutting
+  settings and counters, `sourceScale`, `deferConvergence`,
+  `restartIterations`, `setObserver`
 
 ### NOT RT-Safe Functions
 
@@ -397,6 +579,11 @@ if (cuda::available() && gpuWs.prepare(netCount + sourceCount)) {
   allocation-free
 - `setStampCallback` and the other callback setters (a `std::function` is
   moved in and may allocate)
+- `TransientSolver::computeOperatingPoint` (allocates, analyses and
+  factorizes at every stage)
+- `TransientSolver::setMaxVoltageStep` (takes a vector)
+- `NetRecorder::watch`, `mark`, `reserve`, `writeCsv`, and `onStep` for a
+  step it samples (each sample allocates its values)
 - `CompanionSet::addCapacitor`, `addInductor` (grow internal vectors)
 - `TransientSolver::run` (may allocate `history`)
 - `cuda::stepCuda`, `cuda::evaluateCapacitorsCuda` (device alloc + transfers)

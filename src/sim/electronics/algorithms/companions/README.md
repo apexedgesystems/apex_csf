@@ -80,6 +80,11 @@ companions.updateAll(RESULT.nodeVoltages, dt, IntegrationMethod::BACKWARD_EULER)
 - **Steps of any length.** GEAR2 weighs its two steps of history by their
   lengths (`gear2Weights`), so a step of another length, such as a last step
   shortened to land on the end time, keeps the method's order.
+- **A capacitance set anew for a step.** What a capacitor keeps of its last
+  step is the charge that step moved (GEAR2) and the current it ended with
+  (TRAPEZOIDAL), each with the capacitance it then had. A `capacitance` set
+  before a step enters that step's terms and leaves the history as the last
+  step wrote it.
 - **Starting.** An element as constructed, after `reset()`, after
   `setInitialVoltage()` / `setInitialCurrent()`, or after
   `initializeFromDC()` has one value behind it (the capacitor's voltage or
@@ -109,7 +114,7 @@ struct CapacitorCompanion {
   NetID negNet;          ///< Negative terminal net
   double capacitance;    ///< Farads
   double prevVoltage;    ///< Voltage at the end of the last step
-  double prev2Voltage;   ///< Voltage at the end of the step before it (GEAR2)
+  double lastCharge;     ///< Charge the last step moved onto it (GEAR2)
   double current;        ///< Current at the end of the last step (TRAPEZOIDAL, output)
   double prevStep;       ///< Length of the last step; 0 before any (GEAR2)
 };
@@ -219,6 +224,7 @@ void stampConductanceAll(MnaSystem& mna, double dt, IntegrationMethod method) co
 void stampCurrentAll(MnaSystem& mna, double dt, IntegrationMethod method) const;
 void stampAllDeclared(MnaSystemSparse& mna, double dt, IntegrationMethod method);
 void stampAllHeld(MnaSystemSparse& mna, double dt, IntegrationMethod method);
+void stampAllDeclaredHeld(MnaSystemSparse& mna, double dt, IntegrationMethod method);
 
 void updateAll(const std::vector<double>& nodeVoltages, double dt, IntegrationMethod method);
 void updateAllHeld(const std::vector<double>& nodeVoltages) noexcept;
@@ -258,6 +264,12 @@ one update. It belongs to the set: a copy has it too, and a move takes it
 and leaves the set moved from without one. `stampAllHeld` allocates when the
 set has grown since its last call, and otherwise as `stampAll` into a sparse
 system does.
+
+`stampAllDeclaredHeld` keeps the same record and stamps through declared
+entries as `stampAllDeclared` does: `updateAllHeld` is its update too. It is
+the held stamp for a system assembled many times from one stamp, as over the
+Newton iterations of a step. It allocates when the set has grown since its
+last call, and otherwise as `stampAllDeclared` does.
 
 `conductanceFactor` is the factor the method puts on C/dt for a step taken
 now: 1, 2, and for GEAR2 3/2 unless the step before had another length.
@@ -392,6 +404,8 @@ companions.capacitor(0).setInitialVoltage(5.0);
   nets since
 - `CompanionSet::stampAllHeld` after its first call and until elements are
   added, under `stampAll`'s condition for a sparse system
+- `CompanionSet::stampAllDeclaredHeld` after its first call and until
+  elements are added, under `stampAllDeclared`'s condition
 
 ### NOT RT-Safe Functions
 
@@ -401,6 +415,9 @@ companions.capacitor(0).setInitialVoltage(5.0);
   were changed (declares entries)
 - `CompanionSet::stampAllHeld` on its first call and on the first after
   elements were added (its record grows)
+- `CompanionSet::stampAllDeclaredHeld` on its first call and on the first
+  after elements were added (its record grows), and on a call that declares
+  entries
 - `cuda::evaluateCapacitorsCuda`, `evaluateInductorsCuda` (device alloc + copy)
 
 ### Recommended Configuration

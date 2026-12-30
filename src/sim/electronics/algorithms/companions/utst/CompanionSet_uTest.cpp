@@ -374,7 +374,7 @@ TEST(CompanionSetTest, ResetZerosAllHistory) {
   set.addCapacitor(/*posNet=*/1, /*negNet=*/0, /*capacitance=*/1e-6);
   set.addInductor(/*posNet=*/2, /*negNet=*/0, /*inductance=*/1e-3);
   set.capacitor(0).prevVoltage = 1.0;
-  set.capacitor(0).prev2Voltage = 0.5;
+  set.capacitor(0).lastCharge = 0.5e-6;
   set.capacitor(0).current = 1e-3;
   set.inductor(0).prevCurrent = 0.05;
   set.inductor(0).prev2Current = 0.02;
@@ -385,7 +385,7 @@ TEST(CompanionSetTest, ResetZerosAllHistory) {
   set.reset();
 
   EXPECT_DOUBLE_EQ(set.capacitor(0).prevVoltage, 0.0);
-  EXPECT_DOUBLE_EQ(set.capacitor(0).prev2Voltage, 0.0);
+  EXPECT_DOUBLE_EQ(set.capacitor(0).lastCharge, 0.0);
   EXPECT_DOUBLE_EQ(set.capacitor(0).current, 0.0);
   EXPECT_DOUBLE_EQ(set.inductor(0).prevCurrent, 0.0);
   EXPECT_DOUBLE_EQ(set.inductor(0).prev2Current, 0.0);
@@ -400,16 +400,16 @@ TEST(CompanionSetTest, ResetZerosAllHistory) {
 TEST(CompanionSetTest, InitializeFromDCSeedsCapacitorVoltage) {
   CompanionSet set;
   set.addCapacitor(/*posNet=*/2, /*negNet=*/1, /*capacitance=*/1e-6);
-  set.capacitor(0).current = 1e-4;     // what an earlier run left
-  set.capacitor(0).prev2Voltage = 0.3; // likewise
-  set.capacitor(0).prevStep = 1e-3;    // likewise
+  set.capacitor(0).current = 1e-4;      // what an earlier run left
+  set.capacitor(0).lastCharge = 0.3e-6; // likewise
+  set.capacitor(0).prevStep = 1e-3;     // likewise
 
   const std::vector<double> V_DC = {0.0, 0.7, 1.5}; // node 0=GND, 1=0.7V, 2=1.5V
   set.initializeFromDC(V_DC);
 
-  // V_pos - V_neg = 1.5 - 0.7 = 0.8, with a flat history and no current.
+  // V_pos - V_neg = 1.5 - 0.7 = 0.8, with no charge moved and no current.
   EXPECT_DOUBLE_EQ(set.capacitor(0).prevVoltage, 0.8);
-  EXPECT_DOUBLE_EQ(set.capacitor(0).prev2Voltage, 0.8);
+  EXPECT_DOUBLE_EQ(set.capacitor(0).lastCharge, 0.0);
   EXPECT_DOUBLE_EQ(set.capacitor(0).current, 0.0);
   EXPECT_DOUBLE_EQ(set.capacitor(0).prevStep, 0.0);
 }
@@ -733,7 +733,7 @@ CompanionSet setWithHistory(IntegrationMethod method) {
 /** @brief The history of @p actual 's first capacitor and inductor is that of @p expected 's. */
 void expectSameHistory(const CompanionSet& actual, const CompanionSet& expected) {
   EXPECT_DOUBLE_EQ(actual.capacitor(0).prevVoltage, expected.capacitor(0).prevVoltage);
-  EXPECT_DOUBLE_EQ(actual.capacitor(0).prev2Voltage, expected.capacitor(0).prev2Voltage);
+  EXPECT_DOUBLE_EQ(actual.capacitor(0).lastCharge, expected.capacitor(0).lastCharge);
   EXPECT_DOUBLE_EQ(actual.capacitor(0).current, expected.capacitor(0).current);
   EXPECT_DOUBLE_EQ(actual.capacitor(0).prevStep, expected.capacitor(0).prevStep);
   EXPECT_DOUBLE_EQ(actual.inductor(0).prevCurrent, expected.inductor(0).prevCurrent);
@@ -827,6 +827,101 @@ TEST(CompanionSetTest, HeldStampsTakeTheStepFromWhatWasStamped) {
     EXPECT_DOUBLE_EQ(written.capacitor(1).prevVoltage, 0.0);
     EXPECT_DOUBLE_EQ(written.capacitor(1).current, 0.0);
     EXPECT_DOUBLE_EQ(written.capacitor(1).prevStep, 0.0);
+  }
+}
+
+/**
+ * @test By each method, stampAllDeclaredHeld stamps what stampAll does and
+ *       updateAllHeld leaves the history updateAll does, on the first call
+ *       for a system and on one that declares nothing.
+ */
+TEST(CompanionSetTest, DeclaredHeldStampsStampAndUpdateLikeStampAllAndUpdateAll) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::BACKWARD_EULER, IntegrationMethod::TRAPEZOIDAL,
+        IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    CompanionSet direct = setWithHistory(METHOD);
+    CompanionSet held = setWithHistory(METHOD);
+    sim::electronics::algorithms::mna::MnaSystemSparse directMna(4);
+    sim::electronics::algorithms::mna::MnaSystemSparse heldMna(4);
+
+    for (const double DT : {2.5e-7, 1e-6}) {
+      SCOPED_TRACE(DT);
+      const auto SOLVE = [](sim::electronics::algorithms::mna::MnaSystemSparse& mna) {
+        mna.addVoltageSource(1, 0, 10.0);
+        mna.addConductance(1, 2, 1e-3);
+        mna.addConductance(2, 3, 1e-3);
+        EXPECT_TRUE(mna.factorize());
+        return mna.solve().nodeVoltages;
+      };
+      directMna.clear();
+      direct.stampAll(directMna, DT, METHOD);
+      const std::vector<double> DIRECT = SOLVE(directMna);
+      heldMna.clear();
+      held.stampAllDeclaredHeld(heldMna, DT, METHOD);
+      const std::vector<double> HELD = SOLVE(heldMna);
+
+      for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+        EXPECT_NEAR(HELD[n], DIRECT[n], 1e-12 * std::abs(DIRECT[n])) << "net " << n;
+      }
+      EXPECT_GT(std::abs(DIRECT[2] - DIRECT[3]), 1e-3);
+
+      direct.updateAll(HELD, DT, METHOD);
+      held.updateAllHeld(HELD);
+      expectSameHistory(held, direct);
+      EXPECT_DOUBLE_EQ(held.capacitor(0).prevStep, DT);
+    }
+  }
+}
+
+/**
+ * @test updateAllHeld takes the step from what stampAllDeclaredHeld
+ *       stamped: an element written to after the stamp, and one moved to
+ *       other nets, leave the history of a set nothing was written to, and
+ *       the next stamp is between the new nets.
+ */
+TEST(CompanionSetTest, DeclaredHeldStampsTakeTheStepFromWhatWasStamped) {
+  for (const IntegrationMethod METHOD :
+       {IntegrationMethod::BACKWARD_EULER, IntegrationMethod::TRAPEZOIDAL,
+        IntegrationMethod::GEAR2}) {
+    SCOPED_TRACE(static_cast<int>(METHOD));
+    CompanionSet untouched = setWithHistory(METHOD);
+    CompanionSet written = setWithHistory(METHOD);
+    const double DT = 2.5e-7;
+    const std::vector<double> SOLVED = {0.0, 5.0, 3.0, 0.25};
+    sim::electronics::algorithms::mna::MnaSystemSparse untouchedMna(4);
+    sim::electronics::algorithms::mna::MnaSystemSparse mna(4);
+
+    untouched.stampAllDeclaredHeld(untouchedMna, DT, METHOD);
+    untouched.updateAllHeld(SOLVED);
+
+    written.stampAllDeclaredHeld(mna, DT, METHOD);
+    written.capacitor(0).capacitance = 6e-9;
+    written.capacitor(0).posNet = 1;
+    written.capacitor(0).prevVoltage = 9.0;
+    written.inductor(0).inductance = 3e-3;
+    written.inductor(0).negNet = 1;
+    written.inductor(0).prevCurrent = 9.0;
+    written.addCapacitor(1, 0, 1e-9);
+    written.updateAllHeld(SOLVED);
+
+    expectSameHistory(written, untouched);
+    EXPECT_DOUBLE_EQ(written.capacitor(0).prevVoltage, 2.75);
+    EXPECT_DOUBLE_EQ(written.inductor(0).voltage, 0.25);
+    EXPECT_DOUBLE_EQ(written.capacitor(1).prevStep, 0.0);
+
+    // The next stamp is the moved set's own: it solves as a direct stamp of it does.
+    CompanionSet direct = written;
+    const auto DIRECT = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& m) {
+      direct.stampAll(m, DT, METHOD);
+    });
+    const auto HELD = solveDivider([&](sim::electronics::algorithms::mna::MnaSystemSparse& m) {
+      written.stampAllDeclaredHeld(m, DT, METHOD);
+    });
+    ASSERT_EQ(DIRECT.size(), HELD.size());
+    for (std::size_t n = 0; n < DIRECT.size(); ++n) {
+      EXPECT_NEAR(HELD[n], DIRECT[n], 1e-12 * std::abs(DIRECT[n]) + 1e-15) << "net " << n;
+    }
   }
 }
 

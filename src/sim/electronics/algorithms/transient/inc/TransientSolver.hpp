@@ -25,13 +25,16 @@
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
 #include "src/sim/electronics/algorithms/companions/inc/CompanionModels.hpp"
 #include "src/sim/electronics/algorithms/transient/inc/TransientConfig.hpp"
+#include "src/sim/electronics/algorithms/transient/inc/TransientObserver.hpp"
 
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace sim::electronics::algorithms::transient {
@@ -128,13 +131,16 @@ public:
    * @brief Access companion models for adding reactive elements.
    *
    * A sparse step solved by Newton iteration stamps the reactive elements
-   * once, before its first iteration, and is accepted from what it stamped.
-   * What a stamp callback writes to the set while the step is being solved
-   * does not enter that step: a changed value or net is in the equations
-   * from the next step, a changed history is replaced by the step's own,
-   * and an element that is added starts with the next step, as it was
-   * added. The pre-batch callback runs before the stamp: what it changes
-   * is in the step it precedes.
+   * once for each attempt at it, before the attempt's first iteration, and
+   * is accepted from what it stamped. What a stamp callback writes to the
+   * set while the step is being solved does not enter that step: a changed
+   * value or net is in the equations from the next step, a changed history
+   * is replaced by the step's own, and an element that is added starts
+   * with the next step, as it was added. The pre-batch callback runs
+   * before the stamp: what it changes is in the attempt it precedes. An
+   * accept callback that changes an element and calls restartIterations()
+   * has the elements stamped again: its change is in the solve that
+   * follows.
    *
    * @return Reference to companion set.
    * @note RT-safe: accessor.
@@ -217,6 +223,130 @@ public:
    */
   TransientStatus computeDC(TransientState& state);
 
+  /**
+   * @brief Find the operating point of a nonlinear circuit by gmin stepping.
+   *
+   * Capacitors open, inductors shorted. Newton iteration from the present
+   * voltages, with a conductance to ground added on every net: first large
+   * enough to make any state easy to solve, then a tenth of that, and so on
+   * down to @p gminFloor, then none. Each stage starts from the solution of
+   * the one before, so no stage is far from its answer. This is the gmin
+   * stepping of SPICE3, taken from the start and not only after a plain
+   * iteration fails, for a state too far from the solution to start a
+   * transient from.
+   *
+   * A stage that does not converge in OPERATING_POINT_ITERATIONS is retried
+   * from the last solution with a smaller reduction (the square root of the
+   * one that failed), until the reduction is too small to matter.
+   *
+   * Where that fails, the sources are stepped instead: with every source
+   * at nothing every net is at 0 V, and from there the sources are raised
+   * in stages to their values, each stage from the solution of the one
+   * before, with @p gminFloor in. This is the source stepping SPICE3 falls
+   * back to. It is what a circuit of several high-gain amplifiers needs,
+   * whose state changes abruptly at one value of the added conductance and
+   * smoothly with its supplies. It rests on the stamp callback scaling its
+   * sources by sourceScale(); a stamp that does not gains nothing from it.
+   *
+   * The last stage starts from the solution with @p gminFloor still in,
+   * which is the operating point to within that conductance's current, so
+   * its Newton step lands far inside the convergence tolerance.
+   *
+   * On success the solution is in @p state, becomes the solver's previous
+   * voltages, and initializes the capacitors and inductors.
+   *
+   * @param state Receives the operating point.
+   * @param gminFloor Smallest conductance stepped through before it is
+   *        removed; the first stage uses 1e10 times this.
+   * @return SUCCESS; ERROR_CONVERGENCE if the stages cannot be made to
+   *         converge; ERROR_DC_FAILED if a stage's matrix cannot be
+   *         factorized or its solution is not finite. On an error the
+   *         solver's state is as it was.
+   * @pre The sparse stamp callback is set (setStatefulStampCallbackSparse).
+   * @note NOT RT-safe.
+   */
+  TransientStatus computeOperatingPoint(TransientState& state, double gminFloor = 1e-12);
+
+  /**
+   * @brief For a stamp callback: the fraction of its value every source is to be given.
+   *
+   * 1 except inside computeOperatingPoint() while it raises the sources in
+   * stages. A stamp multiplies each source's value by it.
+   * @note RT-safe.
+   */
+  [[nodiscard]] double sourceScale() const noexcept { return sourceScale_; }
+
+  /**
+   * @brief For a stamp callback: say that the solve it is stamping for cannot be the converged
+   * one.
+   *
+   * A device that limits a junction voltage is linearized at the limited
+   * value, not at the iterate it was handed. The solution of that system
+   * may happen to lie within tolerance of the iterate without being a
+   * solution of the circuit. A stamp that limited calls this, and the
+   * iteration goes on. It holds for the one solve.
+   * @note RT-safe.
+   */
+  void deferConvergence() noexcept { convergenceDeferred_ = true; }
+
+  /**
+   * @brief Set what is asked of a solution before it is accepted.
+   *
+   * When every net has settled, in a stage of the operating point or in an
+   * attempt at a step, the callback is given the solved voltages and says
+   * whether the parts the stamp linearized agree with them. If it does not,
+   * the iteration goes on from that solution. A net settling says that
+   * Newton's last move was small beside the net's voltage, not that the
+   * linearized equations solved there are the parts' own.
+   * @note NOT RT-safe: stores a std::function.
+   */
+  void setAcceptCallback(std::function<bool(const std::vector<double>& solved)> cb) {
+    acceptCallback_ = std::move(cb);
+  }
+
+  /**
+   * @brief From the accept callback of a step: count the solution it is sending back as a
+   * solve in itself, so that the solve that follows has an attempt's full number of
+   * iterations.
+   *
+   * For a callback that changes what is solved (a capacitance, say) and
+   * asks for the attempt to be solved again. It is for the callback to ask
+   * a bounded number of times in an attempt.
+   *
+   * The reactive elements are stamped once for an attempt and again after
+   * this call. A change made to one during an attempt without it is not
+   * part of the equations until the next attempt.
+   * @note RT-safe.
+   */
+  void restartIterations() noexcept { restartIterations_ = true; }
+
+  /**
+   * @brief Set the largest move of any net in one Newton iteration of a step (V).
+   *
+   * An update that would move a net further is scaled down as a whole. A
+   * step has a fixed number of iterations, so a net cannot travel more than
+   * that number times this voltage in one step, a source's own net included:
+   * a circuit with large voltages needs a damping voltage in proportion.
+   * @note RT-safe.
+   */
+  void setNewtonDampingVolts(double volts) noexcept { newtonDampingVolts_ = volts; }
+  [[nodiscard]] double newtonDampingVolts() const noexcept { return newtonDampingVolts_; }
+
+  /**
+   * @brief Limit how far a net may move in one Newton iteration of the operating point.
+   *
+   * Nothing in a MOSFET's equations keeps an iterate near the last one, as a
+   * junction's limiting does, and a net behind transistors that are off is
+   * set by almost nothing. Unlimited, such a net's iterate can leave the
+   * range of a double within a few iterations. With a limit a net moves at
+   * most that far in an iteration and the iteration goes on from there.
+   *
+   * @param volts The limit (V); several times the circuit's supply leaves
+   *        every iteration that was converging as it was. 0 for none.
+   * @note RT-safe.
+   */
+  void setOperatingPointMoveLimit(double volts) noexcept { operatingPointMoveLimit_ = volts; }
+
   /* ----------------------------- Accessors ----------------------------- */
 
   /**
@@ -225,6 +355,148 @@ public:
    * @note RT-safe: accessor.
    */
   [[nodiscard]] double time() const noexcept { return time_; }
+
+  /**
+   * @brief Steps taken since construction or reset().
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t stepCount() const noexcept { return stepCount_; }
+
+  /**
+   * @brief Steps that returned a status other than SUCCESS since construction or reset().
+   *
+   * A failed step leaves the state at the last attempt that was accepted,
+   * which is where it began unless step cutting took part of it, so a
+   * caller that does not read each step's status can still tell that the
+   * result is not a solve.
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t failedStepCount() const noexcept { return failedStepCount_; }
+
+  /**
+   * @brief Newton iterations taken by nonlinear steps since construction or reset().
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t newtonIterationCount() const noexcept { return newtonIterationCount_; }
+
+  /**
+   * @brief Nonlinear steps that used every allowed Newton iteration without
+   *        meeting the convergence test, since construction or reset().
+   *
+   * Counts only without step cutting, where such a step is accepted and
+   * returns SUCCESS, or is refused when convergence is required
+   * (setRequireConvergence()). Accepted, this count is how a caller learns
+   * that its result is not a converged solution. With step cutting such an
+   * attempt is cut and rejectedAttemptCount() counts it.
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t unconvergedStepCount() const noexcept { return unconvergedStepCount_; }
+
+  /**
+   * @brief Retry a nonlinear step in shorter pieces when its Newton loop does not converge.
+   *
+   * Off: a step that uses every Newton iteration is accepted as it stands
+   * and counted by unconvergedStepCount(). On: it is discarded and the
+   * interval is covered by shorter attempts, each an eighth of the one that
+   * failed, doubling again after an attempt that converges in fewer than
+   * five iterations, down to a floor of the step's first attempt / 262144
+   * (the first attempt is dt, or the cap of setFirstAttempt()). An attempt at
+   * the floor that does not converge ends the step with ERROR_CONVERGENCE: the
+   * state and time() are those of the last attempt that converged, and
+   * unsettledNet() says where the Newton loop was furthest from settling.
+   * This is the iteration-count timestep control of SPICE2, with its
+   * figures: an eighth after ten iterations that do not settle (the limit
+   * unless set), twice after fewer than five; how short an attempt may get
+   * is this solver's own figure. Attempt lengths follow the iteration's
+   * convergence, not an estimate of the integration's error: the accuracy
+   * of a step is the caller's choice of dt. The stamp and pre-step
+   * callbacks see each attempt's own length.
+   */
+  void setStepCutting(bool enable) noexcept { stepCutting_ = enable; }
+
+  /**
+   * @brief The net whose voltage differed most between the last two Newton
+   *        iterates of the last step or operating point that ended with
+   *        ERROR_CONVERGENCE.
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t unsettledNet() const noexcept { return unsettledNet_; }
+
+  /** @brief By how much that net's last two Newton iterates differed. @note RT-safe. */
+  [[nodiscard]] double unsettledVolts() const noexcept { return unsettledVolts_; }
+
+  /**
+   * @brief The sparse matrix of the sparse path, for its settings and statistics.
+   *
+   * Created here if no sparse step has run yet.
+   * @note NOT RT-safe: may allocate.
+   */
+  [[nodiscard]] sim::electronics::algorithms::mna::MnaSystemSparse& sparseMatrix() {
+    if (!sparseMna_) {
+      sparseMna_ = std::make_unique<sim::electronics::algorithms::mna::MnaSystemSparse>(netCount_);
+    }
+    return *sparseMna_;
+  }
+
+  /**
+   * @brief Bound how far any net may move in one accepted attempt of a nonlinear step.
+   *
+   * With step cutting on and a bound above zero, a converged attempt in
+   * which some net moved by more than the bound is discarded and retried
+   * shorter, in proportion to the overshoot (between a half and a
+   * sixteenth of its length), down to the same floor as step cutting; and
+   * the next attempt doubles only after one that moved every net by less
+   * than half the bound. Steps then shorten while the circuit is switching
+   * and lengthen when it is at rest, so two events a gate delay apart are
+   * not taken in one step. Zero (the default) leaves attempt lengths to
+   * the iteration count alone.
+   *
+   * Nets marked in @p ignore are not looked at: a net a source steps moves
+   * by the source's step whatever the attempt length.
+   *
+   * @param volts Largest move of a net in one attempt; 0 disables the bound.
+   * @param ignore Per net, true to leave it out; empty to look at every net.
+   */
+  void setMaxVoltageStep(double volts, std::vector<bool> ignore = {}) {
+    maxVoltageStep_ = volts;
+    voltageStepIgnore_ = std::move(ignore);
+  }
+
+  /**
+   * @brief Make the first attempt of the next nonlinear step() no longer than this.
+   *
+   * For the step that follows a source's edge: the caller knows the
+   * circuit is about to switch, and an attempt at the full step length
+   * would be iterated to the limit and cut. One step() only; attempts
+   * after the first double as usual. A step without step cutting is one
+   * attempt of its whole length and leaves the cap for the first step
+   * taken with it. A cap longer than the step changes nothing.
+   */
+  void setFirstAttempt(double seconds) noexcept { firstAttempt_ = seconds; }
+
+  /**
+   * @brief Attempts discarded because a net moved further than the bound, since construction
+   *        or reset().
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t voltageStepRejectionCount() const noexcept {
+    return voltageStepRejectionCount_;
+  }
+
+  /**
+   * @brief Attach an observer, or detach with nullptr.
+   *
+   * The observer is told how every step() ends and of every attempt step
+   * cutting discards. The solver does not own it; it has to outlive the
+   * steps it watches.
+   */
+  void setObserver(TransientObserver* observer) noexcept { observer_ = observer; }
+
+  /**
+   * @brief Attempts discarded by step cutting since construction or reset().
+   * @note RT-safe.
+   */
+  [[nodiscard]] std::size_t rejectedAttemptCount() const noexcept { return rejectedAttemptCount_; }
 
   /**
    * @brief Get net count.
@@ -236,7 +508,9 @@ public:
   /**
    * @brief Reset solver state.
    *
-   * Clears time, resets companions, prepares for new simulation.
+   * Clears time, the counts of steps, iterations and attempts, the net a
+   * failure named and a first-attempt cap not taken; resets companions and
+   * drops kept factors. The settings stay.
    * @note RT-safe: resets scalar fields only.
    */
   void reset() noexcept;
@@ -261,10 +535,31 @@ public:
 private:
   std::size_t netCount_;
   double time_ = 0.0;
+  std::size_t stepCount_ = 0;            ///< Steps taken.
+  std::size_t failedStepCount_ = 0;      ///< Steps that did not return SUCCESS.
+  std::size_t newtonIterationCount_ = 0; ///< Newton iterations of nonlinear steps.
+  std::size_t unconvergedStepCount_ = 0; ///< Nonlinear steps accepted without convergence.
+  double sourceScale_ = 1.0;             ///< What a stamp is to scale its sources by.
+  double operatingPointMoveLimit_ = 0.0; ///< Largest move of a net per iteration (V); 0: none.
+  std::size_t unsettledNet_ = 0;         ///< Furthest net of the last step that did not converge.
+  double unsettledVolts_ = 0.0;          ///< Its last change between Newton iterates.
+  std::size_t rejectedAttemptCount_ = 0; ///< Attempts discarded by step cutting.
+  bool stepCutting_ = false;             ///< Retry unconverged nonlinear steps in shorter pieces.
+  double firstAttempt_ = 0.0;            ///< Cap on the next step()'s first attempt; 0 = none.
+  double maxVoltageStep_ = 0.0;          ///< Largest move of a net per attempt; 0 = unbounded.
+  std::vector<bool> voltageStepIgnore_;  ///< Nets the bound does not look at.
+  std::size_t voltageStepRejectionCount_ = 0; ///< Attempts discarded by the bound.
+  TransientObserver* observer_ = nullptr;     ///< Told of every step; not owned.
+  static constexpr std::size_t EASY_ITERATIONS =
+      5; ///< Fewer iterations than this: next attempt doubles.
+  static constexpr std::size_t OPERATING_POINT_ITERATIONS = 100; ///< Newton limit per gmin stage.
   /// What an inductor is at an operating point: a conductance large beside the circuit's,
   /// through which its resting current is found. 1 mOhm.
   static constexpr double OPERATING_POINT_INDUCTOR_SIEMENS = 1000.0;
-
+  bool convergenceDeferred_ = false; ///< Set by a stamp that linearized away from the iterate.
+  static constexpr double STEP_CUT_FACTOR = 8.0; ///< Shortening of a failed attempt.
+  static constexpr double MIN_STEP_FRACTION =
+      1.0 / 262144.0; ///< Shortest attempt, as a fraction of the step's first.
   IntegrationMethod method_ = IntegrationMethod::BACKWARD_EULER;
   CompanionSet companions_;
   StampCallback stampCallback_;
@@ -283,10 +578,11 @@ private:
   bool useCachedLU_ = false;  // Disabled by default (enable for constant topology)
 
   // Dual-LU caching for alternating topology (clock HIGH/LOW)
-  MnaFactorizedWorkspace dualFactorizedWs_[2]; // [0]=state0, [1]=state1
-  std::unique_ptr<MnaSystem> dualCachedMna_[2];
-  double dualCachedDt_[2] = {0.0, 0.0};     ///< Step length of each state's factors.
-  double dualCachedFactor_[2] = {0.0, 0.0}; ///< Conductance factor of each state's factors.
+  std::array<MnaFactorizedWorkspace, 2> dualFactorizedWs_; // [0]=state0, [1]=state1
+  std::array<std::unique_ptr<MnaSystem>, 2> dualCachedMna_;
+  std::array<double, 2> dualCachedDt_ = {0.0, 0.0}; ///< Step length of each state's factors.
+  /// Conductance factor of each state's factors.
+  std::array<double, 2> dualCachedFactor_ = {0.0, 0.0};
   bool useDualLU_ = false;
 
   // Sparse LU solver (KLU for low-fill circuits)
@@ -299,14 +595,14 @@ private:
   bool alwaysReanalyze_ = false;    ///< Sparse steps iterate Newton, factorizing each iteration.
 
   // Newton-Raphson iteration for nonlinear transient (used with alwaysReanalyze_)
-  std::size_t nrMaxIterations_ = 10;     ///< Max NR iterations per timestep.
-  double nrVoltageTolerance_ = 1e-6;     ///< Convergence: absolute part, volts.
-  double nrRelativeTolerance_ = 1e-3;    ///< Convergence: relative part.
-  bool requireConvergence_ = false;      ///< A step that does not converge is refused.
-  std::size_t newtonIterationCount_ = 0; ///< Newton iterations of nonlinear steps.
-  std::size_t unconvergedStepCount_ = 0; ///< Nonlinear steps that did not converge.
-  std::vector<double> nrPrevIterV_;      ///< Previous NR iteration voltages (workspace).
-  std::vector<double> nrAcceptedV_;      ///< Voltages accepted before a step that may be refused.
+  std::size_t nrMaxIterations_ = 10;  ///< Max NR iterations per timestep.
+  double nrVoltageTolerance_ = 1e-6;  ///< Convergence: absolute part, volts.
+  double nrRelativeTolerance_ = 1e-3; ///< Convergence: relative part.
+  bool requireConvergence_ = false;   ///< A step that does not converge is refused.
+  double newtonDampingVolts_ = 5.0;   ///< Largest move of a net in one iteration of a step.
+  std::vector<double> nrPrevIterV_;   ///< Previous NR iteration voltages (workspace).
+  std::vector<double> nrAcceptedV_; ///< Voltages accepted before an attempt, kept where a pre-batch
+                                    ///< callback may write.
 
   /// Post-solve device limiting callback. Called after each NR matrix solve
   /// to apply per-device voltage limiting (fetlim). The callback receives
@@ -316,12 +612,21 @@ private:
   using NrLimitCallback =
       std::function<void(std::vector<double>& newV, const std::vector<double>& prevV)>;
   NrLimitCallback nrLimitCallback_;
+  std::function<bool(const std::vector<double>&)> acceptCallback_;
+  /// The state's node voltages and source currents as an attempt found them, which a discarded
+  /// attempt gives back: the last accepted attempt's, or the caller's before any.
+  std::vector<double> foundNodeVoltages_;
+  std::vector<double> foundBranchCurrents_;
+  bool restartIterations_ = false; ///< Asked for by the accept callback in hand.
 
   /// Called before each NR iteration batch (once per timestep/sub-step).
   /// Receives the actual sub-step dt (may differ from original dt due to
   /// timestep control). Used by the stamp callback to update parasitic cap
   /// conductance and reset per-timestep state.
   std::function<void(double subDt)> nrPreBatchCallback_;
+
+  /// Called after each accepted attempt of the NR path, with its length.
+  std::function<void(double seconds)> attemptAcceptedCallback_;
 
   /**
    * @brief Invoke the appropriate stamp callback.
@@ -340,6 +645,18 @@ private:
    * @return Status code.
    */
   TransientStatus solveStep(double dt, TransientState& state);
+
+  /// Newton iteration with @p gmin to ground on every net, from and into @p iterate.
+  TransientStatus solveOperatingPointStage(double gmin, std::vector<double>& iterate,
+                                           std::vector<double>& branch);
+
+  /// The operating point with @p gminFloor still in, by stepping the added conductance down.
+  TransientStatus operatingPointByGmin(double gminFloor, std::vector<double>& solution,
+                                       std::vector<double>& branch);
+
+  /// The same from every net at 0 V, by stepping the sources up.
+  TransientStatus operatingPointBySources(double gminFloor, std::vector<double>& solution,
+                                          std::vector<double>& branch);
 
   /**
    * @brief Capture LU factors from workspace after dgesv.
@@ -375,7 +692,8 @@ private:
   TransientStatus solveCachedStepSparse(double dt, TransientState& state);
 
 public:
-  /// Mutable access to previous voltages (for clock forcing).
+  /// The voltages the next step starts from: those of the last solved step, or the starting
+  /// voltages a caller writes here before the first.
   /// @note RT-safe: accessor.
   std::vector<double>& prevVoltages() { return prevVoltages_; }
   /**
@@ -479,30 +797,18 @@ public:
   /**
    * @brief Choose what a Newton step that does not converge does.
    *
-   * Off (the default): the last iterate is accepted, the step returns
+   * For a solver that does not cut its steps (setStepCutting()), which
+   * leaves a step that used every iteration with no shorter attempt to
+   * make. Off (the default): the last iterate is accepted, the step returns
    * SUCCESS and unconvergedStepCount() counts it. On: the step is not taken.
-   * It returns ERROR_CONVERGENCE with time, companions, prevVoltages() and
-   * the node voltages as they were before it, whatever a pre-batch callback
-   * wrote to prevVoltages(); the branch currents are the last iterate's.
+   * It returns ERROR_CONVERGENCE with time, companions, prevVoltages(), the
+   * node voltages and the branch currents as they were before it, whatever
+   * a pre-batch callback wrote to prevVoltages(), and unsettledNet() names
+   * the net furthest from settling.
    *
    * @note RT-safe.
    */
   void setRequireConvergence(bool require) noexcept { requireConvergence_ = require; }
-
-  /**
-   * @brief Newton iterations taken by nonlinear steps since construction or
-   *        reset().
-   * @note RT-safe.
-   */
-  [[nodiscard]] std::size_t newtonIterationCount() const noexcept { return newtonIterationCount_; }
-
-  /**
-   * @brief Nonlinear steps that reached the iteration limit without
-   *        converging, since construction or reset(): those accepted and
-   *        those refused.
-   * @note RT-safe.
-   */
-  [[nodiscard]] std::size_t unconvergedStepCount() const noexcept { return unconvergedStepCount_; }
 
   /**
    * @brief Set per-device NR voltage limiting callback.
@@ -520,6 +826,16 @@ public:
   /// @note NOT RT-safe: moves std::function (may allocate).
   void setNrPreBatchCallback(std::function<void(double)> cb) {
     nrPreBatchCallback_ = std::move(cb);
+  }
+
+  /// Set the callback for an attempt at a step that was accepted: called once
+  /// for each, with its length, after the solver has taken its solution as
+  /// prevVoltages() and updated the reactive elements. An attempt that is
+  /// discarded and retried shorter does not call it. A caller that keeps a
+  /// history of its own beside the solver's advances it here.
+  /// @note NOT RT-safe: moves std::function (may allocate).
+  void setAttemptAcceptedCallback(std::function<void(double)> cb) {
+    attemptAcceptedCallback_ = std::move(cb);
   }
 
   /**
