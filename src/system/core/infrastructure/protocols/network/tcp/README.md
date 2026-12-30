@@ -64,33 +64,60 @@ High-performance, connection-oriented TCP socket implementation with epoll-based
 
 ## 3. Performance
 
-Measured on x86_64 (clang-21, -O2), localhost echo test, 15 repeats per data point.
+Figures from the module's benchmark on two aarch64 hosts, measured
+2026-12-30 with the GCC 13 release build. Each is the median of the
+runs, with the lowest and the highest run beside it. The figures
+describe those hosts and that build. No figure here is a budget.
 
-### Echo Latency
+- **Thor**: a Jetson AGX Thor, 14 cores, Linux 6.8, pinned to six cores
+  with the clocks locked; six runs of 15 repeats.
+- **Pi 4**: a Raspberry Pi 4, four Cortex-A72 cores, Linux 6.18, as it
+  boots: the `ondemand` governor and nothing pinned; five runs of 15
+  repeats.
 
-| Payload | Median Latency | Throughput  | Jitter (CV) |
-| ------- | -------------- | ----------- | ----------- |
-| 64 B    | 11.6 us        | 86.4K msg/s | 7.7%        |
-| 1 KB    | 11.8 us        | 84.9K msg/s | 5.7%        |
+Client and server are in the benchmark's own process, on loopback: the
+server's event loop on one thread, the client's calls on another.
 
-Latency is stable for typical RT control message sizes (64-1024 bytes).
+### Echo Round Trip
 
-### Multi-Client Echo (4 clients, 256 B)
+A client `write()`, the server's echo of every byte, and the client's
+`read()` of the whole payload. Each case fails if an echo comes back
+short or the server could not write one whole.
 
-| Metric               | Value       |
-| -------------------- | ----------- |
-| Median Latency       | 11.3 us     |
-| Aggregate Throughput | 88.5K msg/s |
-| Jitter (CV)          | 5.3%        |
+| Echo                        | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| --------------------------- | ------- | ---------------------------- | ------- | ---------------------------- |
+| One client, 64 B            | 9.18 us | 7.97 to 13.4 us              | 52.2 us | 52.1 to 52.3 us              |
+| One client, 1 KB            | 10.2 us | 7.35 to 15.7 us              | 53.0 us | 53.0 to 53.3 us              |
+| One client, 16 KB           | 27.3 us | 21.7 to 34.6 us              | 98.3 us | 98.1 to 98.6 us              |
+| Four clients in turn, 256 B | 9.24 us | 7.94 to 10.5 us              | 52.7 us | 52.7 to 52.8 us              |
 
-### Write Throughput (1 KB, fire-and-forget)
+On the Thor the repeats inside one run differ by 30 to 40 percent on the
+rows of 4 KB and less, so the runs' medians spread as the table shows;
+on the Pi they differ by 4 percent at the most.
 
-| Metric     | Value        |
-| ---------- | ------------ |
-| Median     | 0.48 us      |
-| Throughput | 2.1M write/s |
-| Bandwidth  | 2,115 MB/s   |
-| Jitter     | 3.8%         |
+### Payload Size
+
+The one-client echo again, by payload. The benchmark's echo callback
+reads 4,096 bytes at a call, so a larger payload takes several reads
+and several writes.
+
+| Payload | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| ------- | ------- | ---------------------------- | ------- | ---------------------------- |
+| 32 B    | 8.94 us | 7.40 to 15.6 us              | 52.0 us | 52.0 to 52.4 us              |
+| 256 B   | 8.06 us | 7.22 to 11.7 us              | 52.4 us | 52.3 to 52.6 us              |
+| 4 KB    | 8.86 us | 7.87 to 11.5 us              | 53.9 us | 53.0 to 55.1 us              |
+| 8 KB    | 15.7 us | 13.7 to 17.8 us              | 61.5 us | 60.4 to 61.9 us              |
+| 32 KB   | 51.5 us | 45.3 to 55.8 us              | 175 us  | 173 to 175 us                |
+
+### Write Without a Reply
+
+A client `write()` of 1 KB to a server that reads and discards. The
+case fails if a write does not take the whole payload within its
+timeout.
+
+| Write          | Thor   | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| -------------- | ------ | ---------------------------- | ------- | ---------------------------- |
+| 1 KB, no reply | 983 ns | 969 to 1000 ns               | 1.91 us | 1.91 to 1.94 us              |
 
 ### Memory Footprint
 
@@ -241,7 +268,7 @@ void resetStats() noexcept;              // RT-safe
 ### Echo Server
 
 ```cpp
-#include "src/system/core/protocols/network/tcp/inc/TcpSocketServer.hpp"
+#include "src/system/core/infrastructure/protocols/network/tcp/inc/TcpSocketServer.hpp"
 
 using namespace apex::protocols::tcp;
 
@@ -252,11 +279,15 @@ struct EchoContext {
 void echoCallback(void* ctx, int clientfd) noexcept {
   auto* ec = static_cast<EchoContext*>(ctx);
   std::array<uint8_t, 4096> buf{};
-  ssize_t n = ec->server->read(clientfd, buf, 0);
-  if (n > 0) {
-    apex::compat::bytes_span out(buf.data(), static_cast<size_t>(n));
-    (void)ec->server->write(clientfd, out);
-  }
+  // One event reports an arrival, however large: read until a read comes back short.
+  ssize_t n = 0;
+  do {
+    n = ec->server->read(clientfd, buf, 0);
+    if (n > 0) {
+      apex::compat::bytes_span out(buf.data(), static_cast<size_t>(n));
+      (void)ec->server->write(clientfd, out);
+    }
+  } while (n == static_cast<ssize_t>(buf.size()));
 }
 
 int main() {
@@ -280,7 +311,7 @@ int main() {
 ### Client Request/Response
 
 ```cpp
-#include "src/system/core/protocols/network/tcp/inc/TcpSocketClient.hpp"
+#include "src/system/core/infrastructure/protocols/network/tcp/inc/TcpSocketClient.hpp"
 
 using namespace apex::protocols::tcp;
 

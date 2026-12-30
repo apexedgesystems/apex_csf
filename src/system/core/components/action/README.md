@@ -221,7 +221,7 @@ of the registered statistics block included) is not synchronized.
 ## 5. Performance
 
 Figures from the module's benchmark on two aarch64 hosts, measured
-2026-12-27 with the GCC 13 release build and glibc's allocator. Each is
+2026-12-30 with the GCC 13 release build and glibc's allocator. Each is
 the median of the runs, with the lowest and the highest run beside it.
 The figures describe those hosts and that build. No figure here is a
 budget.
@@ -240,12 +240,12 @@ default sizes below: 128 watchpoints, 32 groups, 48 sequence slots.
 
 | Scenario                                             | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
 | ---------------------------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
-| Empty cycle                                          | 140 ns  | 140 to 141 ns                | 7.1M/s    | 545 ns  | 524 to 619 ns                |
-| 128 watchpoints armed, none firing                   | 796 ns  | 788 to 804 ns                | 1.3M/s    | 3.29 us | 3.23 to 3.41 us              |
-| 128 watchpoints, 2 groups, 48 sequences, 4 actions   | 954 ns  | 948 to 960 ns                | 1.0M/s    | 4.08 us | 4.00 to 4.23 us              |
-| Full tables: 128, 32 groups, 48 sequences, 8 actions | 1.04 us | 1.03 to 1.04 us              | 966K/s    | 4.53 us | 4.49 to 4.73 us              |
-| Cascade, reset and fire: 128 WP to 32 grp to 48 seq  | 2.66 us | 2.65 to 2.76 us              | 376K/s    | 11.4 us | 11.1 to 11.5 us              |
-| Computed cascade: 16 RATE, 8 MAGNITUDE, 8 DELTA      | 1.42 us | 1.40 to 1.45 us              | 706K/s    | 5.99 us | 5.96 to 6.59 us              |
+| Empty cycle                                          | 140 ns  | 140 to 140 ns                | 7.1M/s    | 530 ns  | 520 to 689 ns                |
+| 128 watchpoints armed, none firing                   | 690 ns  | 690 to 691 ns                | 1.4M/s    | 3.06 us | 3.01 to 3.12 us              |
+| 128 watchpoints, 2 groups, 48 sequences, 4 actions   | 848 ns  | 844 to 851 ns                | 1.2M/s    | 3.89 us | 3.79 to 3.94 us              |
+| Full tables: 128, 32 groups, 48 sequences, 8 actions | 940 ns  | 936 to 945 ns                | 1.1M/s    | 4.32 us | 4.24 to 4.43 us              |
+| Cascade, reset and fire: 128 WP to 32 grp to 48 seq  | 2.50 us | 2.49 to 2.53 us              | 399K/s    | 10.9 us | 10.8 to 11.2 us              |
+| Computed cascade: 16 RATE, 8 MAGNITUDE, 8 DELTA      | 1.41 us | 1.41 to 1.43 us              | 707K/s    | 6.19 us | 5.92 to 6.56 us              |
 
 ### Compute Function Cost
 
@@ -255,29 +255,49 @@ computed its value from the datum and that nothing fired.
 
 | Function            | Thor   | Thor, lowest and highest run | Pi 4   | Pi 4, lowest and highest run |
 | ------------------- | ------ | ---------------------------- | ------ | ---------------------------- |
-| NONE                | 145 ns | 145 to 145 ns                | 573 ns | 539 to 667 ns                |
-| DELTA               | 145 ns | 145 to 154 ns                | 557 ns | 534 to 665 ns                |
-| RATE                | 145 ns | 145 to 146 ns                | 558 ns | 537 to 655 ns                |
-| MEAN                | 146 ns | 146 to 154 ns                | 556 ns | 540 to 674 ns                |
-| STALE               | 151 ns | 151 to 159 ns                | 572 ns | 556 to 692 ns                |
-| MAGNITUDE (1-field) | 147 ns | 147 to 155 ns                | 569 ns | 545 to 674 ns                |
-| MAGNITUDE (3-field) | 150 ns | 150 to 158 ns                | 595 ns | 563 to 685 ns                |
-| CUSTOM (delegate)   | 146 ns | 146 to 154 ns                | 562 ns | 540 to 667 ns                |
+| NONE                | 144 ns | 144 to 153 ns                | 531 ns | 519 to 663 ns                |
+| DELTA               | 145 ns | 145 to 151 ns                | 535 ns | 528 to 663 ns                |
+| RATE                | 145 ns | 145 to 145 ns                | 535 ns | 527 to 663 ns                |
+| MEAN                | 146 ns | 146 to 152 ns                | 536 ns | 528 to 664 ns                |
+| STALE               | 147 ns | 147 to 154 ns                | 542 ns | 534 to 671 ns                |
+| MAGNITUDE (1-field) | 147 ns | 147 to 153 ns                | 544 ns | 536 to 674 ns                |
+| MAGNITUDE (3-field) | 150 ns | 150 to 157 ns                | 559 ns | 554 to 687 ns                |
+| CUSTOM (delegate)   | 145 ns | 145 to 152 ns                | 535 ns | 529 to 662 ns                |
 
 Most of each figure is the cycle itself: 140 ns of it on the Thor and
-545 ns on the Pi with no watchpoint at all. The functions lie within
-6 ns of one another on the Thor; on the Pi their differences are
+530 ns on the Pi with no watchpoint at all. The functions lie within
+7 ns of one another on the Thor; on the Pi their differences are
 smaller than the spread between runs.
+
+### Byte Predicate Cost
+
+A pair of calls of `processCycle()` with all 128 watchpoints on one
+byte predicate, reading one byte or eight. In the first call every
+watchpoint's predicate is true and it fires; in the second it is
+false. After the runs each row checks that every watchpoint fired
+once for each pair.
+
+| Predicate, bytes read | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| --------------------- | ------- | ---------------------------- | ------- | ---------------------------- |
+| `BIT_SET`, 1          | 1.73 us | 1.72 to 1.73 us              | 7.35 us | 7.30 to 7.46 us              |
+| `BIT_SET`, 8          | 1.72 us | 1.71 to 1.72 us              | 7.30 us | 7.27 to 7.43 us              |
+| `BIT_CLEAR`, 1        | 1.72 us | 1.71 to 1.73 us              | 7.30 us | 7.28 to 7.40 us              |
+| `BIT_CLEAR`, 8        | 1.67 us | 1.67 to 1.68 us              | 7.30 us | 7.27 to 7.43 us              |
+| `CHANGED`, 1          | 2.07 us | 2.06 to 2.15 us              | 8.85 us | 8.81 to 9.00 us              |
+| `CHANGED`, 8          | 2.04 us | 2.04 to 2.05 us              | 8.86 us | 8.82 to 8.98 us              |
+
+`CHANGED` also keeps the sample it compared, which the bit predicates
+do not.
 
 ### Catalog and Trigger Latency
 
 | Operation                                  | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
 | ------------------------------------------ | ------- | ---------------------------- | ------- | ---------------------------- |
-| Catalog lookup (200 entries)               | 9.2 ns  | 8.9 to 9.6 ns                | 37.8 ns | 37.3 to 37.8 ns              |
-| RTS trigger path (200 catalog, 48 running) | 490 ns  | 490 to 492 ns                | 2.55 us | 2.54 to 3.55 us              |
-| Abort dispatch (8 pending)                 | 61.6 ns | 61.6 to 61.6 ns              | 206 ns  | 203 to 227 ns                |
-| Activate 32 watchpoints                    | 4.64 us | 4.47 to 4.79 us              | 14.9 us | 14.8 to 18.9 us              |
-| Deactivate + reactivate 1 WP               | 117 ns  | 117 to 122 ns                | 433 ns  | 419 to 627 ns                |
+| Catalog lookup (200 entries)               | 8.9 ns  | 8.9 to 9.3 ns                | 37.5 ns | 37.3 to 37.8 ns              |
+| RTS trigger path (200 catalog, 48 running) | 492 ns  | 491 to 513 ns                | 2.56 us | 2.53 to 3.62 us              |
+| Abort dispatch (8 pending)                 | 58.4 ns | 58.4 to 62.1 ns              | 211 ns  | 198 to 220 ns                |
+| Activate 32 watchpoints                    | 4.63 us | 4.47 to 4.80 us              | 15.8 us | 14.9 to 20.3 us              |
+| Deactivate + reactivate 1 WP               | 117 ns  | 116 to 122 ns                | 499 ns  | 434 to 686 ns                |
 
 ### Memory Footprint
 
@@ -319,8 +339,8 @@ smaller than the spread between runs.
 
 | Directory | Type              | Tests | Runs with `make test` |
 | --------- | ----------------- | ----- | --------------------- |
-| `utst/`   | Unit tests        | 305   | Yes                   |
-| `ptst/`   | Performance tests | 20    | No (manual)           |
+| `utst/`   | Unit tests        | 319   | Yes                   |
+| `ptst/`   | Performance tests | 21    | No (manual)           |
 
 ### Test Targets
 
