@@ -24,10 +24,10 @@ High-performance, connection-oriented TCP socket implementation with epoll-based
 
 ## 1. Quick Reference
 
-| Component         | Purpose                             | RT-Safe I/O                                                                                                        |
-| ----------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `TcpSocketServer` | Accept connections, stream I/O      | No: a nonblocking system call for each read or write, and an `epoll_ctl` call for a write the socket takes part of |
-| `TcpSocketClient` | Connect to server, request/response | No: waits in `epoll_wait` up to its timeout                                                                        |
+| Component         | Purpose                             | RT-Safe I/O                                                                                                                                                                              |
+| ----------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TcpSocketServer` | Accept connections, stream I/O      | No: nonblocking system calls. A read repeats `recv` until its buffer is full or nothing more is waiting; a write is one `send`, and an `epoll_ctl` call when the socket takes part of it |
+| `TcpSocketClient` | Connect to server, request/response | No: waits in `epoll_wait` up to its timeout                                                                                                                                              |
 
 ### Headers
 
@@ -145,7 +145,7 @@ The server queues nothing for a client. A write the socket cannot take whole is 
 
 A `write()` that takes less than its buffer leaves that client a writable interest. A client has one at most: two writes cut short before the next `processEvents()` get one call of the `setOnClientWritable()` callback between them, when the socket has room again, and not one each. The caller keeps what is left of each buffer, in order, and sends it at the callback. A write made inside the callback that again takes less asks for the next call.
 
-A callback may close any client, its own or another, with `closeConnection()`, and so may the caller between two calls of `processEvents()`; it is not called from another thread. A pass of `processEvents()` gathers events for several clients before it tells any of them, and a closed client's descriptor number is free for the next accept. Closing a client withdraws what the running pass still holds for it, so an event gathered for a closed client is never told to a client accepted on its number. `closeConnection()` does nothing for a number that is not a client.
+A callback may close any client, its own or another, with `closeConnection()`, and so may the caller between two calls of `processEvents()`; it is not called from another thread. A pass of `processEvents()` gathers events for several clients before it tells any of them, and a closed client's descriptor number is free for the next accept. Closing a client withdraws what the running pass still holds for it, so an event gathered for a closed client is never told to a client accepted on its number. A callback may also call `processEvents()` itself: the close then withdraws the client's events from every pass on the stack, the interrupted ones included. `closeConnection()` does nothing for a number that is not a client. The `setOnConnectionClosed()` callback is called once for each client, while the client is still in the set and its socket open; a `closeConnection()` for that client from inside the callback does nothing, and the close finishes when the callback returns.
 
 ### Platform: Linux-Only
 
@@ -182,9 +182,10 @@ TcpSocketServer(const std::string& addr, const std::string& port);
  */
 uint8_t init(std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 
-// I/O (NOT RT-safe: a nonblocking recv or send system call each, and write() adds an
-// epoll_ctl call when the socket takes less than the buffer; no allocation unless a failed
-// call fills `error`)
+// I/O (NOT RT-safe: nonblocking system calls. read() repeats recv until the buffer is full,
+// nothing more is waiting, the peer has closed or a call fails; write() is one send, and
+// adds an epoll_ctl call when the socket takes less than the buffer. No allocation unless
+// a failed call fills `error`)
 ssize_t read(int clientfd, apex::compat::bytes_span bytes,
              std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 ssize_t write(int clientfd, apex::compat::bytes_span bytes,
@@ -345,7 +346,7 @@ int main() {
 
 | Directory | Type | Tests | Runs with `make test` |
 | --------- | ---- | ----- | --------------------- |
-| `utst/`   | Unit | 25    | Yes                   |
+| `utst/`   | Unit | 29    | Yes                   |
 | `ptst/`   | Perf | 6     | No (manual)           |
 
 ### Test Requirements

@@ -246,6 +246,37 @@ std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes,
   return incomplete;
 }
 
+/// One batch of events being told. A callback may enter processEvents() again, so the
+/// batches form a stack, each on the frame of its call.
+struct TcpSocketServer::Pass {
+  Pass(TcpSocketServer& of, epoll_event* batch, int batchCount)
+      : server(of), events(batch), count(batchCount), outer(of.pass_) {
+    server.pass_ = this;
+  }
+  Pass(const Pass&) = delete;
+  Pass& operator=(const Pass&) = delete;
+  ~Pass() { server.pass_ = outer; }
+
+  TcpSocketServer& server;
+  epoll_event* const events;
+  const int count;
+  Pass* const outer;
+};
+
+/// A client whose closed callback is running, on the frame of the close that called it.
+struct TcpSocketServer::Closing {
+  Closing(TcpSocketServer& of, int clientfd) : server(of), fd(clientfd), outer(of.closing_) {
+    server.closing_ = this;
+  }
+  Closing(const Closing&) = delete;
+  Closing& operator=(const Closing&) = delete;
+  ~Closing() { server.closing_ = outer; }
+
+  TcpSocketServer& server;
+  const int fd;
+  Closing* const outer;
+};
+
 void TcpSocketServer::closeConnection(int clientfd) {
   // A number that is no client is not this server's to close: it may be a client closed
   // before, whose number is another descriptor by now.
@@ -255,19 +286,30 @@ void TcpSocketServer::closeConnection(int clientfd) {
       return;
     }
   }
-  // Invoke callback before cleanup (allows final reads/state inspection)
+  // The client stays in the set while its callback runs, so a close asked from inside the
+  // callback finds it there. That close is this one: it is neither told nor done twice.
+  for (const Closing* under = closing_; under != nullptr; under = under->outer) {
+    if (under->fd == clientfd) {
+      return;
+    }
+  }
+  // The callback runs before the cleanup, for final reads and inspection, and without the
+  // mutex.
   if (onConnectionClosed_) {
+    const Closing UNDER_WAY(*this, clientfd);
     onConnectionClosed_(clientfd);
   }
   {
     std::lock_guard<std::mutex> lock(clientsMutex_);
     clientsSockfds_.erase(clientfd);
   }
-  // The number is free once the descriptor is closed, and an accept later in the pass may
-  // give it to a new client. What the pass still holds for this client is withdrawn first.
-  for (int i = 0; i < passCount_; ++i) {
-    if (pass_[i].data.fd == clientfd) {
-      pass_[i].data.fd = WITHDRAWN;
+  // The number is free once the descriptor is closed, and an accept may give it to a new
+  // client. What any pass on the stack still holds for this client is withdrawn first.
+  for (const Pass* pass = pass_; pass != nullptr; pass = pass->outer) {
+    for (int i = 0; i < pass->count; ++i) {
+      if (pass->events[i].data.fd == clientfd) {
+        pass->events[i].data.fd = WITHDRAWN;
+      }
     }
   }
   (void)apex::helpers::net::epollDel(epfd_.get(), clientfd);
@@ -293,24 +335,9 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
   if (nfds <= 0)
     return;
 
-  // closeConnection() reaches the events of this pass through these two for as long as the
-  // pass lasts.
-  struct Pass {
-    Pass(TcpSocketServer& of, epoll_event* events, int count)
-        : server(of), outerEvents(of.pass_), outerCount(of.passCount_) {
-      server.pass_ = events;
-      server.passCount_ = count;
-    }
-    Pass(const Pass&) = delete;
-    Pass& operator=(const Pass&) = delete;
-    ~Pass() {
-      server.pass_ = outerEvents;
-      server.passCount_ = outerCount;
-    }
-    TcpSocketServer& server;
-    epoll_event* const outerEvents;
-    const int outerCount;
-  } const PASS(*this, events.data(), nfds);
+  // closeConnection() reaches the events of this pass through this for as long as the pass
+  // lasts.
+  const Pass PASS(*this, events.data(), nfds);
 
   for (int i = 0; i < nfds; ++i) {
     const int FD = events[i].data.fd;

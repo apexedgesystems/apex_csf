@@ -798,6 +798,11 @@ struct RawClient {
 /// What a closed client had waiting for it in the pass that closed it.
 enum class Waiting : std::uint8_t { HANGUP, READABLE, WRITABLE };
 
+/// Where the callback that closes the second client runs: in the pass that gathered the
+/// second client's event, in a pass entered from that pass's callback, or in that pass's
+/// callback once a pass entered from it has returned.
+enum class ClosedFrom : std::uint8_t { THE_PASS, A_NESTED_PASS, THE_PASS_AFTER_A_NESTED_ONE };
+
 /// The callbacks of a server whose first client's readable callback closes the second, and
 /// every call they got.
 struct ClosesAnother {
@@ -805,7 +810,19 @@ struct ClosesAnother {
     static_cast<ClosesAnother*>(ctx)->openedFds.push_back(clientfd);
   }
   static void closed(void* ctx, int clientfd) noexcept {
-    static_cast<ClosesAnother*>(ctx)->closedFds.push_back(clientfd);
+    auto* self = static_cast<ClosesAnother*>(ctx);
+    self->closedFds.push_back(clientfd);
+    if (self->closeAgainWhenTold) {
+      // Asking again from the notification is harmless, and a descriptor opened here keeps
+      // its number: the client's is not free before the notification returns. Another
+      // client is closed from here like from anywhere else.
+      self->closeAgainWhenTold = false;
+      self->server->closeConnection(clientfd);
+      self->openedWhenTold = ::dup(clientfd);
+      if (self->alsoCloseWhenTold >= 0) {
+        self->server->closeConnection(self->alsoCloseWhenTold);
+      }
+    }
   }
   static void readable(void* ctx, int clientfd) noexcept {
     auto* self = static_cast<ClosesAnother*>(ctx);
@@ -814,6 +831,23 @@ struct ClosesAnother {
     while (::recv(clientfd, sink.data(), sink.size(), MSG_DONTWAIT) > 0) {
     }
     if (self->closeTheSecond && clientfd == self->openedFds[0]) {
+      if (self->nestWithAByteFrom >= 0) {
+        // The first client is made readable again and the events are processed from here:
+        // the pass this enters tells the callback a second time, and that call closes.
+        const std::array<uint8_t, 1> BYTE{0x02};
+        const int PEER = self->nestWithAByteFrom;
+        self->nestWithAByteFrom = -1;
+        const bool CLOSE_IN_IT = self->closeInTheNestedPass;
+        self->closeTheSecond = CLOSE_IN_IT;
+        if (::send(PEER, BYTE.data(), BYTE.size(), 0) == 1) {
+          self->server->processEvents(1000);
+        }
+        if (CLOSE_IN_IT) {
+          return;
+        }
+        // The nested pass told this callback and closed nothing: the close is made here,
+        // in the outer pass, with the nested one gone from the stack.
+      }
       self->closeTheSecond = false;
       self->server->closeConnection(self->openedFds[1]);
     }
@@ -830,6 +864,11 @@ struct ClosesAnother {
 
   TcpSocketServer* server;
   bool closeTheSecond{false};
+  int nestWithAByteFrom{-1};        ///< The first client's own end, for a nested pass.
+  bool closeInTheNestedPass{false}; ///< The nested pass's call closes, not the outer one.
+  bool closeAgainWhenTold{false};   ///< The closed callback closes its client once more.
+  int alsoCloseWhenTold{-1};        ///< Another client the closed callback closes then.
+  int openedWhenTold{-1};           ///< A descriptor the closed callback opened after that.
   std::vector<int> openedFds;
   std::vector<int> closedFds;
   std::vector<int> readableFds;
@@ -837,9 +876,10 @@ struct ClosesAnother {
 };
 
 /// Clients A and B are connected. In one pass, in this order: A is readable and its callback
-/// closes B; the listener accepts C, which takes B's number; then comes what B had waiting.
-/// None of that may reach C.
-void aNewClientOnAClosedClientsNumber(const std::string& port, Waiting waiting) {
+/// closes B, itself or from a pass it enters; the listener accepts C, which takes B's
+/// number; then comes what B had waiting. None of that may reach C.
+void aNewClientOnAClosedClientsNumber(const std::string& port, Waiting waiting,
+                                      ClosedFrom from = ClosedFrom::THE_PASS) {
   TcpSocketServer server("127.0.0.1", port);
   ClosesAnother calls{&server};
   server.setOnNewConnection({ClosesAnother::opened, &calls});
@@ -888,9 +928,15 @@ void aNewClientOnAClosedClientsNumber(const std::string& port, Waiting waiting) 
   ASSERT_TRUE(C.connected);
 
   calls.closeTheSecond = true;
+  const bool NESTED = from != ClosedFrom::THE_PASS;
+  if (NESTED) {
+    calls.nestWithAByteFrom = A.fd;
+    calls.closeInTheNestedPass = from == ClosedFrom::A_NESTED_PASS;
+  }
   PassOrder::arm(A_FD, B_FD);
   server.processEvents(1000);
   ASSERT_TRUE(PassOrder::complete) << "the pass did not hold A's event, the listener's and B's";
+  ASSERT_FALSE(calls.closeTheSecond) << "no callback closed B";
 
   // C was accepted in that pass, on the number B's close had just freed.
   ASSERT_EQ(calls.openedFds.size(), 3U);
@@ -899,7 +945,7 @@ void aNewClientOnAClosedClientsNumber(const std::string& port, Waiting waiting) 
 
   // B was closed once, by A's callback. What B had waiting reached nobody.
   EXPECT_EQ(calls.closedFds, std::vector<int>{B_FD});
-  EXPECT_EQ(calls.readableFds, std::vector<int>{A_FD});
+  EXPECT_EQ(calls.readableFds, NESTED ? std::vector<int>({A_FD, A_FD}) : std::vector<int>{A_FD});
   EXPECT_TRUE(calls.writableFds.empty());
   EXPECT_EQ(server.connectionCount(), 2U);
 
@@ -995,6 +1041,71 @@ TEST(TcpSocketServerTest, AClosedClientsReadableEventIsNotToldToTheClientOnItsNu
  */
 TEST(TcpSocketServerTest, AClosedClientsWritableEventIsNotToldToTheClientOnItsNumber) {
   aNewClientOnAClosedClientsNumber("9112", Waiting::WRITABLE);
+}
+
+/**
+ * @test TcpSocketServerTest.AClientClosedInANestedPassLeavesTheOuterPassNoEventOfIt
+ * @brief Verifies the same when the closing callback runs in a pass entered from a callback
+ *        of the pass that holds the closed client's hangup: the outer pass, resumed, does
+ *        not close the client accepted on the number in between.
+ */
+TEST(TcpSocketServerTest, AClientClosedInANestedPassLeavesTheOuterPassNoEventOfIt) {
+  aNewClientOnAClosedClientsNumber("9117", Waiting::HANGUP, ClosedFrom::A_NESTED_PASS);
+}
+
+/**
+ * @test TcpSocketServerTest.AReadableClientClosedInANestedPassIsNotToldInTheOuterPass
+ * @brief Verifies the same for a readable event the outer pass holds.
+ */
+TEST(TcpSocketServerTest, AReadableClientClosedInANestedPassIsNotToldInTheOuterPass) {
+  aNewClientOnAClosedClientsNumber("9118", Waiting::READABLE, ClosedFrom::A_NESTED_PASS);
+}
+
+/**
+ * @test TcpSocketServerTest.AClientClosedAfterANestedPassReturnedLeavesItsPassNoEventOfIt
+ * @brief Verifies a pass is still reached by a close once a pass entered from its callback
+ *        has returned: the callback closes the client then, and the hangup its own pass
+ *        holds does not close the client accepted on the number.
+ */
+TEST(TcpSocketServerTest, AClientClosedAfterANestedPassReturnedLeavesItsPassNoEventOfIt) {
+  aNewClientOnAClosedClientsNumber("9120", Waiting::HANGUP,
+                                   ClosedFrom::THE_PASS_AFTER_A_NESTED_ONE);
+}
+
+/**
+ * @test TcpSocketServerTest.ClosingAClientFromItsClosedCallbackTellsAndClosesOnce
+ * @brief Verifies a closed callback that closes its own client again is told once, and
+ *        that the client's descriptor is closed once: a descriptor the callback opens after
+ *        asking is not given the client's number and is still open afterwards. Another
+ *        client the callback closes is closed and told.
+ */
+TEST(TcpSocketServerTest, ClosingAClientFromItsClosedCallbackTellsAndClosesOnce) {
+  Stepped net("9119");
+  ClosesAnother calls{&net.server};
+  net.server.setOnConnectionClosed({ClosesAnother::closed, &calls});
+  ASSERT_TRUE(net.connect(2));
+  int other = -1;
+  {
+    std::lock_guard<std::mutex> lock(net.server.getMutex());
+    for (const int FD : net.server.getClientFds()) {
+      other = FD != net.fd ? FD : other;
+    }
+  }
+  ASSERT_GE(other, 0);
+
+  calls.closeAgainWhenTold = true;
+  calls.alsoCloseWhenTold = other;
+  net.server.closeConnection(net.fd);
+  EXPECT_EQ(calls.closedFds, (std::vector<int>{net.fd, other}));
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+  ASSERT_GE(calls.openedWhenTold, 0);
+  EXPECT_NE(calls.openedWhenTold, net.fd);
+  EXPECT_NE(::fcntl(calls.openedWhenTold, F_GETFD), -1);
+  ::close(calls.openedWhenTold);
+
+  // The number is free now and is no client: closing it again does nothing.
+  net.server.closeConnection(net.fd);
+  EXPECT_EQ(calls.closedFds, (std::vector<int>{net.fd, other}));
 }
 
 /**
@@ -1195,11 +1306,11 @@ TEST(TcpSocketClientTest, StatsAndReset) {
   std::string cliErr;
   ASSERT_EQ(client.init(1000, cliErr), TCP_CLIENT_SUCCESS) << cliErr;
 
-  // client.write uses bytes_span overload → updates bytesTx/packetsTx
+  // client.write uses bytes_span overload -> updates bytesTx/packetsTx
   std::array<uint8_t, 4> payload{0x10, 0x20, 0x30, 0x40};
   client.write(apex::compat::bytes_span(payload.data(), payload.size()), 1000);
 
-  // client.read with mutable_bytes_span → updates bytesRx/packetsRx
+  // client.read with mutable_bytes_span -> updates bytesRx/packetsRx
   std::array<uint8_t, 64> buf{};
   apex::compat::mutable_bytes_span readSpan(buf.data(), buf.size());
   client.read(readSpan, 1000);

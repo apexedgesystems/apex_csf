@@ -20,9 +20,11 @@
  * RT-safety:
  *  - init(): NOT RT-safe (syscalls, memory allocation)
  *  - processEvents(): NOT RT-safe (epoll_wait syscall)
- *  - read/write: NOT RT-safe (one nonblocking recv or send system call each, which does not
- *    wait; write adds an epoll_ctl call when the socket takes less than the buffer). Neither
- *    allocates, unless a call fails and the caller passed a string for the error text.
+ *  - read/write: NOT RT-safe (nonblocking system calls, none of which waits). read repeats
+ *    recv until the buffer is full, nothing more is waiting, the peer has closed or a call
+ *    fails. write is one send, and adds an epoll_ctl call when the socket takes less than
+ *    the buffer. Neither allocates, unless a call fails and the caller passed a string for
+ *    the error text.
  *  - Callbacks use Delegate (no heap allocation)
  */
 
@@ -107,8 +109,9 @@ public:
    * @brief Nonblocking read into a fixed-size array. Drains up to S bytes.
    * @note timeoutMilliSecs is ignored in nonblocking mode (kept for source compatibility).
    * @return bytes read (>0), 0 if no data available (would block), or -1 on error.
-   * @note NOT RT-safe: a nonblocking recv system call. Allocates only to fill `error` on a
-   *       failed call.
+   * @note NOT RT-safe: nonblocking recv system calls, repeated until the array is full,
+   *       nothing more is waiting, the peer has closed or a call fails. Allocates only to
+   *       fill `error` on a failed call.
    */
   template <size_t S>
   ssize_t read(int clientfd, std::array<uint8_t, S>& bytes, int /*timeoutMilliSecs*/,
@@ -117,8 +120,9 @@ public:
   /**
    * @brief Nonblocking read into a caller-provided buffer.
    * @return bytes read (>0), 0 if no data available (would block), or -1 on error.
-   * @note NOT RT-safe: a nonblocking recv system call. Allocates only to fill `error` on a
-   *       failed call.
+   * @note NOT RT-safe: nonblocking recv system calls, repeated until the buffer is full,
+   *       nothing more is waiting, the peer has closed or a call fails. Allocates only to
+   *       fill `error` on a failed call.
    */
   ssize_t read(int clientfd, apex::compat::bytes_span bytes,
                std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
@@ -168,10 +172,12 @@ public:
   /**
    * @brief Closes the connection to a client.
    * Removes the client from the internal set, removes from epoll, and closes its socket.
-   * Does nothing for a number that is not a client. Called on the event-loop thread: from a
-   * callback, or between two calls of processEvents(). Called from a callback it also
-   * withdraws what the running pass still holds for that client, so no event of a closed
-   * client reaches a client accepted on its number later in the pass.
+   * Does nothing for a number that is not a client, and nothing for a client whose closed
+   * callback is running: that close finishes when the callback returns. Called on the
+   * event-loop thread: from a callback, or between two calls of processEvents(). Called from
+   * a callback it also withdraws what every pass on the stack still holds for that client,
+   * the passes a callback entered processEvents() from among them, so no event of a closed
+   * client reaches a client accepted on its number later.
    * @note NOT RT-safe: Modifies client set under lock, close syscall.
    */
   void closeConnection(int clientfd);
@@ -221,7 +227,8 @@ public:
    * @brief Registers a callback invoked when a client connection is closed.
    * @param callback RT-safe delegate: void(void* ctx, int clientfd) noexcept.
    * @note RT-safe: No heap allocation.
-   * @note Called before the fd is removed from the client set and closed.
+   * @note Called before the fd is removed from the client set and closed, once for each
+   *       client. closeConnection() for that client from inside the callback does nothing.
    */
   void setOnConnectionClosed(apex::concurrency::Delegate<void, int> callback);
 
@@ -359,9 +366,14 @@ private:
   /// What data.fd reads in an event of the running pass whose client was closed during it.
   static constexpr int WITHDRAWN = -1;
 
-  // The events of the pass processEvents() is in; none between passes.
-  epoll_event* pass_{nullptr};
-  int passCount_{0};
+  // The events being told, one batch for each processEvents() on the stack: a callback may
+  // enter it again. Innermost first; none between passes.
+  struct Pass;
+  Pass* pass_{nullptr};
+
+  // The clients whose closed callback is running, innermost first.
+  struct Closing;
+  Closing* closing_{nullptr};
 
   // Logging
   bool loggingEnabled_{false};
