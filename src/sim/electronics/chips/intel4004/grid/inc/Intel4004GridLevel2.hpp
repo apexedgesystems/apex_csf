@@ -2,7 +2,8 @@
 #define APEX_INTEL4004GRIDLEVEL2_HPP
 /**
  * @file Intel4004GridLevel2.hpp
- * @brief Intel 4004 circuit with full BSIM3 physics in the latch feedback core.
+ * @brief Intel 4004 circuit with the reduced model ReducedMosfetBsim3 in the latch
+ *        feedback core.
  *
  * Plug-and-play extension of Intel4004GridLevel1: only the latch feedback
  * core stamp changes. Inherits everything else (NOR gates, pass gates,
@@ -15,15 +16,17 @@
  *   NOR's `VOL = 1.20V > VTH_enh = 1.17V` -- gate overdrive is -30 mV,
  *   which puts every latch transistor in cutoff in L1 physics. L1 papers
  *   over this with a binary-switch + behavioral-latch overlay (the 15%
- *   behavioral fraction). L2 replaces the binary switch with BSIM3's
- *   smooth `Vgst_eff = n*Vt * ln(1 + exp((Vgs - Vth) / (n*Vt)))`, which
- *   captures moderate-inversion conduction and gives a positive overdrive
- *   at the calibrated 4004 operating point (n_factor = 1.8 -> +2.5 mV).
+ *   behavioral fraction). L2 replaces the binary switch with
+ *   ReducedMosfetBsim3 and its smooth
+ *   `Vgst_eff = n*Vt * ln(1 + exp((Vgs - Vth) / (n*Vt)))`, which conducts
+ *   below the threshold, the more so the larger the slope factor n. The
+ *   latch core runs at n_factor = 2.5.
  *
  * Architecture:
  *   - L1 owns the binary-switch path via `stampLatchFeedbackTransistor`
  *     (virtual hook).
- *   - L2 overrides ONLY that hook with the BSIM3 SPICE stamp pattern.
+ *   - L2 overrides ONLY that hook: the SPICE Jacobian and right-hand-side
+ *     stamp pattern, filled with ReducedMosfetBsim3's values.
  *   - All other stamps (NOR gates, pass gates, loads, parasitic caps,
  *     GMIN) come from L1 unchanged.
  *
@@ -48,7 +51,7 @@ namespace sim::electronics::chips::intel4004 {
 /* ----------------------------- Intel4004GridLevel2 ----------------------------- */
 
 /**
- * @brief Intel 4004 circuit with BSIM3 physics in the latch feedback core.
+ * @brief Intel 4004 circuit with ReducedMosfetBsim3 in the latch feedback core.
  *
  * Usage:
  * @code
@@ -132,15 +135,11 @@ struct Intel4004GridLevel2 : Intel4004GridLevel1 {
     bootstrapSelectAssertVolts_ = 0.0;
   }
 
-  /// BSIM3 parameter template for the latch feedback core. Per-transistor
-  /// `Kp` is overridden from `transistorKp_` (W/L-binned calibrated values).
-  /// `n_factor = 2.5` lands in the >100 mV overdrive regime:
-  ///   n=1.5 -> +29 mV (insufficient, like the old broken impl)
-  ///   n=2.0 -> +63 mV (positive but marginal)
-  ///   n=2.5 -> +101 mV ("well below VTH" per docs)
-  ///   n=3.0 -> +141 mV (deeper but n is on the high side of typical)
-  /// 10-micron PMOS with thick (50 nm) gate oxide can support n around
-  /// 2.0-3.0 due to depletion-region capacitance / interface states.
+  /// ReducedMosfetBsim3 parameter template for the latch feedback core.
+  /// Per-transistor `Kp` is overridden from `transistorKp_` (W/L-binned
+  /// calibrated values). The slope factor `n_factor = 2.5` sets how far the
+  /// model conducts below the threshold: a larger factor conducts more
+  /// there. Intel4004L2Test checks the configured value.
   ReducedMosfetBsim3Params bsim3LatchParams_{.Kp = KP_PROCESS,
                                              .Vth0 = VTH_ENH,
                                              .lambda = LAMBDA,
@@ -157,13 +156,11 @@ struct Intel4004GridLevel2 : Intel4004GridLevel1 {
                                              .tox = 50e-9,
                                              .delta = 0.01};
 
-  /// BSIM3 params for NOR-output-gated DYNAMIC_STORAGE (OPA/OPR latches,
-  /// ACC bits). Lower n_factor (=1.5) means tighter weak-inversion --
-  /// the device is "more OFF" when the gate signal is below Vth, so
-  /// storage nodes don't drift toward mid-rail through subthreshold
-  /// leakage. n=2.5 (latch core) gives +101 mV overdrive but also
-  /// stronger subthreshold; n=1.5 keeps storage cleaner at the cost of
-  /// less moderate-inversion margin (latches need 2.5; storage doesn't).
+  /// ReducedMosfetBsim3 parameter template for NOR-output-gated
+  /// DYNAMIC_STORAGE (OPA/OPR latches, ACC bits). It holds the latch
+  /// core's values, the slope factor of 2.5 among them, and no stamp of
+  /// this class reads it. A smaller slope factor conducts less below the
+  /// threshold, which lets a storage node drift less toward mid-rail.
   ReducedMosfetBsim3Params bsim3StorageParams_{.Kp = KP_PROCESS,
                                                .Vth0 = VTH_ENH,
                                                .lambda = LAMBDA,
@@ -181,11 +178,11 @@ struct Intel4004GridLevel2 : Intel4004GridLevel1 {
                                                .delta = 0.01};
 
   /**
-   * @brief Stamp a latch-feedback transistor with the full BSIM3 SPICE pattern.
+   * @brief Stamp a latch-feedback transistor with ReducedMosfetBsim3's values.
    *
    * Replaces L1's binary-switch fallback. Uses the same xnrm/xrev SPICE
    * Jacobian + RHS pattern as MosfetLevel1; only the (id, gm, gds)
-   * computation switches to BSIM3's smooth Vgst_eff.
+   * computation switches to the reduced model's smooth Vgst_eff.
    *
    * @note RT-safe.
    */
@@ -195,10 +192,10 @@ struct Intel4004GridLevel2 : Intel4004GridLevel1 {
   }
 
 private:
-  /// Shared BSIM3 stamp body. Identical SPICE Jacobian + RHS pattern as
-  /// MosfetLevel1; only the (id, gm, gds) computation routes through
-  /// BSIM3's smooth Vgst_eff. Different transistor classes can pass
-  /// different param templates (latch core: n=2.5, storage: n=1.5).
+  /// Shared stamp body for ReducedMosfetBsim3. Identical SPICE Jacobian +
+  /// RHS pattern as MosfetLevel1; only the (id, gm, gds) computation routes
+  /// through the reduced model's smooth Vgst_eff. A transistor class passes
+  /// its own parameter template; the latch core passes bsim3LatchParams_.
   void stampBsim3Transistor(algorithms::mna::MnaSystemSparse& mna, std::size_t idx,
                             const std::vector<double>& prevV,
                             const ReducedMosfetBsim3Params& paramsTemplate) const {

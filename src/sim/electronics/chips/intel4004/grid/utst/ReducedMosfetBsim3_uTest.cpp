@@ -1,6 +1,6 @@
 /**
  * @file ReducedMosfetBsim3_uTest.cpp
- * @brief Unit tests for the minimal BSIM3v3 MOSFET model.
+ * @brief Unit tests for ReducedMosfetBsim3, the reduced model after BSIM3.
  *
  * Coverage: each operating region (deep weak inversion, moderate
  * inversion, strong inversion linear, strong inversion saturation),

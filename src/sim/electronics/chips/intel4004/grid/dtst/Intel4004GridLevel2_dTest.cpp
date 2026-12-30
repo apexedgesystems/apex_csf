@@ -64,8 +64,8 @@ TEST(Intel4004L2Test, ConstructionIsIndependent) {
   EXPECT_NEAR(grid.gminTransient_, 1e-9, 1e-15);
   EXPECT_NEAR(grid.gminDriven_, 1e-12, 1e-15);
 
-  // BSIM3 latch params: n_factor=2.5 lands in the >100 mV overdrive
-  // regime with the multiplicative weak-inv-correct I-V formula.
+  // Latch template of the reduced model: the configured slope factor and
+  // threshold.
   EXPECT_NEAR(grid.bsim3LatchParams_.n_factor, 2.5, 1e-9);
   EXPECT_NEAR(grid.bsim3LatchParams_.Vth0, Intel4004GridLevel2::VTH_ENH, 1e-9);
 }
@@ -137,28 +137,27 @@ TEST(Intel4004L2Test, SimulateConvergesWithOverlayOff) {
 /* ----------------------------- Stamp wire-up verification ----------------------------- */
 
 /**
- * @test L2's latch hook produces the same (id, gm, gds) as a direct
- * ReducedMosfetBsim3::stampValues call with matching parameters.
+ * @test The latch template holds the configured slope factor, threshold and
+ * channel-length modulation, and ReducedMosfetBsim3::stampValues called with
+ * it at a conducting bias gives a positive current, gm and gds.
  *
- * This is the "we wired it correctly" proof: it doesn't depend on
- * full-circuit convergence, only on the L2 hook delegating to the
- * BSIM3 model with the right parameters.
+ * The model is called directly. The grid's hook, stampLatchFeedbackTransistor,
+ * is not called here.
  */
-TEST(Intel4004L2Test, LatchStampDelegatesToBsim3) {
+TEST(Intel4004L2Test, LatchTemplateConductsInTheReducedModel) {
   // Construct a minimal grid to populate transistorKp_ via classification.
   const auto NETLIST = loadSpiceNetlist(SPICE_PATH);
   Intel4004GridLevel2 grid;
   grid.buildCircuit(NETLIST);
   grid.computeTransistorKp(); // populates per-transistor calibrated Kp
 
-  // Pick a representative latch transistor (one whose gate is NOT a NOR
-  // output net -- those are the ones routed to the BSIM3 hook).
-  // We assert the L2 params match what the hook will use.
+  // The template the hook passes to the model for a latch transistor (one
+  // whose gate is NOT a NOR output net).
   EXPECT_NEAR(grid.bsim3LatchParams_.n_factor, 2.5, 1e-9);
   EXPECT_NEAR(grid.bsim3LatchParams_.Vth0, Intel4004GridLevel2::VTH_ENH, 1e-9);
   EXPECT_NEAR(grid.bsim3LatchParams_.lambda, Intel4004GridLevel2::LAMBDA, 1e-9);
 
-  // Direct BSIM3 call at the calibrated 4004 latch operating point:
+  // Direct call of the reduced model at a conducting bias:
   //   Gate = LOW (0V), Source = VDD (5V) -> VSG = 5V, well above Vth.
   //   Drain at VOL = 1.20V -> VSD = 3.80V (saturation).
   // This is the "should be ON" case for an enhancement PMOS.

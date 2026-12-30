@@ -5,8 +5,8 @@
  * @brief Minimal MOSFET model after BSIM3, for the 4004 grid's latch core.
  *
  * Not the BSIM3v3 model: it keeps that model's smooth overdrive and a few
- * of its effects in simple forms, and takes none of a BSIM3 card's
- * parameters.
+ * of its effects in simple forms. It does not read SPICE model cards and
+ * does not implement BSIM3v3's parameter set.
  *
  * BSIM3 is the industry-standard MOSFET model for sub-micron processes
  * since 1996. Unlike Shichman-Hodges (Level 1) or SPICE Level 2 -- both
@@ -63,7 +63,7 @@ using algorithms::mna::MnaSystem;
 using algorithms::mna::NetID;
 
 /**
- * @brief Minimal BSIM3 parameters.
+ * @brief Parameters of the reduced model after BSIM3.
  *
  * Captures the essential effects: smooth weak/strong inversion
  * transition, DIBL, body effect, mobility degradation, channel-
@@ -119,7 +119,7 @@ struct ReducedMosfetBsim3Params {
 };
 
 /**
- * @brief BSIM3v3 MOSFET model (minimal).
+ * @brief Reduced MOSFET model after BSIM3; not the BSIM3v3 model.
  *
  * Provides id / gm / gds / gmb for the Newton-Raphson stamp. Mirrors
  * the API of MosfetLevel1 / ReducedMosfetLevel2 so callers can swap models
@@ -266,7 +266,7 @@ struct ReducedMosfetBsim3 {
   /* ----------------------------- Drain current ----------------------------- */
 
   /**
-   * @brief BSIM3 drain current. Single smooth expression spanning
+   * @brief Drain current of the reduced model. Single smooth expression spanning
    *        weak / moderate / strong inversion and linear / saturation.
    *
    *   Id = (Kp * W/L) * mu_eff * Vgst_eff * Vdseff *

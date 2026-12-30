@@ -5,8 +5,9 @@
  * @brief Reduced MOSFET model with geometry-dependent effects.
  *
  * Not the SPICE Level 2 model: it has effects of that model's kind in
- * simpler forms and takes none of a SPICE card's parameters. The 4004
- * grid's physics tests compare its second level against it.
+ * simpler forms. It does not read SPICE model cards and does not implement
+ * the Level 2 parameter set. The 4004 grid's physics tests compare its
+ * second level against it.
  *
  * Extends Level 1 (Shichman-Hodges) with:
  * - Geometry effects: Width (W), Length (L), channel width modulation
@@ -164,7 +165,7 @@ struct ReducedMosfetLevel2 {
   }
 
   /**
-   * @brief Compute MOSFET drain current (Level 2 model).
+   * @brief Compute MOSFET drain current (reduced Level 2 model).
    *
    * Includes geometry, mobility degradation, velocity saturation, body effect,
    * and subthreshold conduction.

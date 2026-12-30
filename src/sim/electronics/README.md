@@ -6,8 +6,8 @@
 
 Apex's electronics simulation suite. Provides everything needed to build
 and analyse analog and digital circuits at user-selectable fidelity,
-from a single-line boolean truth table up to full BSIM3 transistor
-physics.
+from a single-line boolean truth table to analog device models and
+chip-scale circuits.
 
 ---
 
@@ -91,16 +91,18 @@ delegates simulation to the algorithms layer. Every model in `devices/`,
 
 #### MOSFET ladder
 
-| Header                   | Fidelity                             | Pick when                                  |
-| ------------------------ | ------------------------------------ | ------------------------------------------ |
-| `MosfetBinarySwitch.hpp` | ON / OFF switch                      | Initialization, warmup, digital-only logic |
-| `MosfetLevel1.hpp`       | Shichman-Hodges 3-region             | General analog work                        |
-| `MosfetLevel3.hpp`       | SPICE Level 3 (DIBL + short-channel) | Sub-micron / low-voltage analog            |
+| Header                   | Fidelity                          | Pick when                                  |
+| ------------------------ | --------------------------------- | ------------------------------------------ |
+| `MosfetBinarySwitch.hpp` | ON / OFF switch                   | Initialization, warmup, digital-only logic |
+| `MosfetLevel1.hpp`       | Shichman-Hodges 3-region          | General analog work                        |
+| `MosfetLevel3.hpp`       | Reduced model after SPICE Level 3 | Sub-micron / low-voltage analog            |
 
 The Intel 4004 grid's second level has two reduced MOSFET models of its own,
 `ReducedMosfetLevel2` and `ReducedMosfetBsim3`, in
 [chips/intel4004/grid/inc](chips/intel4004/README.md). They are neither the
-SPICE Level 2 model nor BSIM3 and are not part of the device library.
+SPICE Level 2 model nor BSIM3: they do not read SPICE model cards and do not
+implement those models' parameter sets. They are not part of the device
+library.
 
 #### Diode ladder
 
