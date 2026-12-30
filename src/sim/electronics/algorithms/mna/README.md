@@ -150,6 +150,10 @@ auto result = mna.solve();  // Back-substitution
   entries declared for one position share a handle, and an entry on the
   ground row or column takes stamps and discards them. Stamps by nets and
   through entries on one position add up.
+- A conductance whose two ends are one net carries no current and stamps
+  nothing, in the dense, the sparse and the AC system, by nets and through
+  declared entries: a device with two terminals on one net stamps as it does
+  on separate nets.
 - `holdStampsAsStart()` keeps the present stamps, and `clearToStart()`
   clears to them in place of to nothing: for stamps that stay the same
   over several assemblies while others change, as the reactive elements'

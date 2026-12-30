@@ -95,8 +95,11 @@ public:
    * @param b Second net ID.
    * @param g Conductance value (1/R).
    *
+   * A conductance whose two ends are one net carries no current and stamps
+   * nothing.
+   *
    * @note RT-safe within the room of the triplet list: appends four triplets,
-   *       one where a == b. The constructor reserves four a net and the list
+   *       none where a == b. The constructor reserves four a net and the list
    *       keeps the room it has grown to across clear(); an assembly that
    *       appends more allocates. One full assembly outside the loop, every
    *       caller's stamps counted, gives the list its room.
@@ -171,6 +174,11 @@ public:
 
   /**
    * @brief Declare the entries of a conductance between nets a and b.
+   *
+   * With a == b nothing is declared and the handles returned discard what
+   * is stamped through them, as a conductance stamped by those nets stamps
+   * nothing.
+   *
    * @note NOT RT-safe: may allocate. Changes the pattern.
    */
   ConductanceEntries declareConductance(NetID a, NetID b);

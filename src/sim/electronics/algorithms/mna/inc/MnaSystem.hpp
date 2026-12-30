@@ -173,6 +173,9 @@ public:
    * @param b Second net ID.
    * @param g Conductance value (1/R).
    *
+   * A conductance whose two ends are one net carries no current and stamps
+   * nothing.
+   *
    * @note RT-safe: stamps into pre-allocated matrix.
    */
   void addConductance(NetID a, NetID b, double g) { ctx_.stampConductance(a, b, g); }
