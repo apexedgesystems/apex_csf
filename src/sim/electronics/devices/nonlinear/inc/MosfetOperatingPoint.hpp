@@ -13,7 +13,8 @@
  * system: by net into a dense system, through entries declared once into a
  * sparse one.
  *
- * RT-safety: RT-safe (no allocations).
+ * RT-safety: the stamps are RT-safe, with the sparse system's entries declared
+ *            beforehand. declareMosfetEntries() may allocate.
  * Thread-safety: Safe (stateless, pure functions).
  */
 
@@ -23,6 +24,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace sim::electronics::devices::nonlinear {
 
@@ -92,6 +94,11 @@ struct MosfetOperatingPoint {
  * and the constant currents that make the stamped device carry the model's
  * currents at the linearization point.
  *
+ * Terminals may share a net. A branch whose two ends are one net carries
+ * nothing and a term controlled by the voltage between two terminals on one
+ * net is zero: neither is written, so the device adds to the system what it
+ * carries and never a pair of values that only cancel.
+ *
  * @param mna System to stamp into.
  * @param drainNet Drain net.
  * @param gateNet Gate net.
@@ -116,30 +123,96 @@ inline void stampMosfetOperatingPoint(MnaSystem& mna, NetID drainNet, NetID gate
   const double VGS = S * (vg - VLOW);
   const double VDS = S * (VHIGH - VLOW);
   const double VBS = S * (vb - VLOW);
-  const double EQUIVALENT = S * (c.id - c.gm * VGS - c.gds * VDS - c.gmbs * VBS);
-  mna.addConductance(HIGH, LOW, c.gds);
-  mna.addTransconductance(HIGH, LOW, gateNet, LOW, c.gm);
-  mna.addTransconductance(HIGH, LOW, bulkNet, LOW, c.gmbs);
-  mna.addCurrent(HIGH, LOW, -EQUIVALENT);
+  // What the gate or the bulk controls is zero when it shares the acting source's net.
+  const bool GATE_AT_LOW = gateNet == LOW;
+  const bool BULK_AT_LOW = bulkNet == LOW;
+  if (HIGH != LOW) {
+    const double GM = GATE_AT_LOW ? 0.0 : c.gm;
+    const double GMBS = BULK_AT_LOW ? 0.0 : c.gmbs;
+    const double EQUIVALENT = S * (c.id - c.gm * VGS - c.gds * VDS - c.gmbs * VBS);
+    mna.addConductance(HIGH, LOW, c.gds);
+    mna.addTransconductance(HIGH, LOW, gateNet, LOW, GM);
+    mna.addTransconductance(HIGH, LOW, bulkNet, LOW, GMBS);
+    mna.addCurrent(HIGH, LOW, -EQUIVALENT);
+  }
 
   // The substrate current, from the acting drain to the bulk.
-  if (c.isub != 0.0 || c.gsubGate != 0.0 || c.gsubDrain != 0.0 || c.gsubBulk != 0.0) {
+  if ((c.isub != 0.0 || c.gsubGate != 0.0 || c.gsubDrain != 0.0 || c.gsubBulk != 0.0) &&
+      HIGH != bulkNet) {
+    const double GATE = GATE_AT_LOW ? 0.0 : c.gsubGate;
+    const double DRAIN = HIGH == LOW ? 0.0 : c.gsubDrain;
+    const double BULK = BULK_AT_LOW ? 0.0 : c.gsubBulk;
     const double SUBSTRATE_EQUIVALENT =
         S * (c.isub - c.gsubGate * VGS - c.gsubDrain * VDS - c.gsubBulk * VBS);
-    mna.addTransconductance(HIGH, bulkNet, gateNet, LOW, c.gsubGate);
-    mna.addTransconductance(HIGH, bulkNet, HIGH, LOW, c.gsubDrain);
-    mna.addTransconductance(HIGH, bulkNet, bulkNet, LOW, c.gsubBulk);
+    mna.addTransconductance(HIGH, bulkNet, gateNet, LOW, GATE);
+    mna.addTransconductance(HIGH, bulkNet, HIGH, LOW, DRAIN);
+    mna.addTransconductance(HIGH, bulkNet, bulkNet, LOW, BULK);
     mna.addCurrent(HIGH, bulkNet, -SUBSTRATE_EQUIVALENT);
   }
 
   // The junctions, from the bulk to each end.
-  const double BS_EQUIVALENT = S * (at.ibs - at.gbs * S * (vb - vs));
-  const double BD_EQUIVALENT = S * (at.ibd - at.gbd * S * (vb - vd));
-  mna.addConductance(bulkNet, sourceNet, at.gbs);
-  mna.addCurrent(bulkNet, sourceNet, -BS_EQUIVALENT);
-  mna.addConductance(bulkNet, drainNet, at.gbd);
-  mna.addCurrent(bulkNet, drainNet, -BD_EQUIVALENT);
+  if (bulkNet != sourceNet) {
+    const double BS_EQUIVALENT = S * (at.ibs - at.gbs * S * (vb - vs));
+    mna.addConductance(bulkNet, sourceNet, at.gbs);
+    mna.addCurrent(bulkNet, sourceNet, -BS_EQUIVALENT);
+  }
+  if (bulkNet != drainNet) {
+    const double BD_EQUIVALENT = S * (at.ibd - at.gbd * S * (vb - vd));
+    mna.addConductance(bulkNet, drainNet, at.gbd);
+    mna.addCurrent(bulkNet, drainNet, -BD_EQUIVALENT);
+  }
 }
+
+/**
+ * @brief Which of a device's four terminals are on one net.
+ *
+ * One bit for each pair of terminals, set when the two are on one net.
+ * Terminals are numbered drain, gate, source, bulk, as MosfetEntries::Column
+ * numbers them. Terminals on ground are on one net as any others are.
+ */
+struct MosfetTies {
+  std::uint8_t pairs = 0;
+
+  /// The bit of a pair of different terminals.
+  [[nodiscard]] static constexpr std::uint8_t bit(std::size_t a, std::size_t b) noexcept {
+    const std::size_t LOW = a < b ? a : b;
+    const std::size_t HIGH = a < b ? b : a;
+    // (0,1) (0,2) (0,3) (1,2) (1,3) (2,3), in that order.
+    const std::size_t INDEX = LOW == 0 ? HIGH - 1 : (LOW == 1 ? HIGH + 1 : 5);
+    return static_cast<std::uint8_t>(1U << INDEX);
+  }
+
+  /// The ties of a device between four nets.
+  [[nodiscard]] static constexpr MosfetTies of(NetID drainNet, NetID gateNet, NetID sourceNet,
+                                               NetID bulkNet) noexcept {
+    const std::array<NetID, 4> NETS = {drainNet, gateNet, sourceNet, bulkNet};
+    MosfetTies ties;
+    for (std::size_t a = 0; a < NETS.size(); ++a) {
+      for (std::size_t b = a + 1; b < NETS.size(); ++b) {
+        if (NETS[a] == NETS[b]) {
+          ties.pairs = static_cast<std::uint8_t>(ties.pairs | bit(a, b));
+        }
+      }
+    }
+    return ties;
+  }
+
+  /// Whether two different terminals are on one net.
+  [[nodiscard]] constexpr bool same(std::size_t a, std::size_t b) const noexcept {
+    return (pairs & bit(a, b)) != 0;
+  }
+
+  /// Whether no two terminals are on one net.
+  [[nodiscard]] constexpr bool none() const noexcept { return pairs == 0; }
+};
+
+/// The ties of a device on four nets of its own, known when a stamp is compiled: with
+/// it a stamp is the writes alone.
+struct MosfetNoTies {
+  [[nodiscard]] static constexpr bool same(std::size_t /*a*/, std::size_t /*b*/) noexcept {
+    return false;
+  }
+};
 
 /**
  * @brief The matrix entries one device stamps in a sparse system.
@@ -148,13 +221,15 @@ inline void stampMosfetOperatingPoint(MnaSystem& mna, NetID drainNet, NetID gate
  * nets. The gate carries no current of the operating point and has no row.
  * Terminals on one net share entries, and an entry on the ground row or
  * column takes stamps and discards them, so a device stamps the same way
- * however it is connected.
+ * however it is connected. `ties` records which terminals share a net: a
+ * stamp leaves out what those make zero.
  */
 struct MosfetEntries {
   enum Row : std::size_t { ROW_DRAIN, ROW_SOURCE, ROW_BULK };
   enum Column : std::size_t { COLUMN_DRAIN, COLUMN_GATE, COLUMN_SOURCE, COLUMN_BULK };
 
   std::array<std::array<MnaSystemSparse::EntryId, 4>, 3> entry{}; ///< [row][column].
+  MosfetTies ties{}; ///< The terminals on one net, by Column.
 };
 
 /**
@@ -167,6 +242,7 @@ struct MosfetEntries {
   const std::array<NetID, 3> ROWS = {drainNet, sourceNet, bulkNet};
   const std::array<NetID, 4> COLUMNS = {drainNet, gateNet, sourceNet, bulkNet};
   MosfetEntries entries;
+  entries.ties = MosfetTies::of(drainNet, gateNet, sourceNet, bulkNet);
   for (std::size_t row = 0; row < ROWS.size(); ++row) {
     for (std::size_t column = 0; column < COLUMNS.size(); ++column) {
       entries.entry[row][column] = mna.declareEntry(ROWS[row], COLUMNS[column]);
@@ -181,10 +257,11 @@ struct MosfetEntries {
  *        four nets.
  *
  * The stamps that write through a device's declared entries write to this the same
- * way, with entries() and foldedMosfetGateEntries() for the entries and its own four
- * nets for the currents. stampMosfetFolded() adds the sums to a system. A device whose evaluation
- * serves another iterate of a step adds the same sums again, which is sixteen entries
- * and four currents and no arithmetic of the device's.
+ * way, with entries() and foldedMosfetGateEntries() for the entries, its own four
+ * nets for the currents and the device's ties for what to leave out.
+ * stampMosfetFolded() adds the sums to a system. A device whose evaluation serves
+ * another iterate of a step adds the same sums again, which is sixteen entries and
+ * four currents and no arithmetic of the device's.
  */
 struct MosfetFoldedStamp {
   enum Net : NetID { DRAIN, GATE, SOURCE, BULK };
@@ -214,13 +291,15 @@ struct MosfetFoldedStamp {
   }
 };
 
-/// The stamp through declared entries, into a sparse system or a folded stamp.
+/// The stamp through declared entries, into a sparse system or a folded stamp, leaving
+/// out what the ties make nothing of.
+/// @tparam Ties MosfetTies, or MosfetNoTies for a device on four nets of its own.
 /// @note RT-safe.
-template <typename System>
-inline void stampMosfetOperatingPointInto(System& mna, const MosfetEntries& entries, NetID drainNet,
+template <typename System, typename Ties>
+inline void stampMosfetOperatingPointWith(System& mna, const MosfetEntries& entries, NetID drainNet,
                                           NetID sourceNet, NetID bulkNet, double vd, double vg,
-                                          double vs, double vb,
-                                          const MosfetOperatingPoint& at) noexcept {
+                                          double vs, double vb, const MosfetOperatingPoint& at,
+                                          Ties tied) noexcept {
   const double S = at.sign;
   const MosfetChannelPoint& c = at.channel;
   const auto& E = entries.entry;
@@ -238,53 +317,100 @@ inline void stampMosfetOperatingPointInto(System& mna, const MosfetEntries& entr
   const double VDS = S * (VHIGH - VLOW);
   const double VBS = S * (vb - VLOW);
 
-  const double EQUIVALENT = S * (c.id - c.gm * VGS - c.gds * VDS - c.gmbs * VBS);
-  const double CHANNEL_TOTAL = c.gds + c.gm + c.gmbs;
-  mna.addToEntry(E[HIGH_ROW][HIGH], c.gds);
-  mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_GATE], c.gm);
-  mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_BULK], c.gmbs);
-  mna.addToEntry(E[HIGH_ROW][LOW], -CHANNEL_TOTAL);
-  mna.addToEntry(E[LOW_ROW][HIGH], -c.gds);
-  mna.addToEntry(E[LOW_ROW][MosfetEntries::COLUMN_GATE], -c.gm);
-  mna.addToEntry(E[LOW_ROW][MosfetEntries::COLUMN_BULK], -c.gmbs);
-  mna.addToEntry(E[LOW_ROW][LOW], CHANNEL_TOTAL);
-  mna.addCurrent(HIGH_NET, LOW_NET, -EQUIVALENT);
+  // The channel carries nothing with its two ends on one net, and what the gate or the
+  // bulk controls is zero when it shares the acting source's net.
+  const bool ENDS_APART = !tied.same(MosfetEntries::COLUMN_DRAIN, MosfetEntries::COLUMN_SOURCE);
+  const bool GATE_APART =
+      !(at.reversed ? tied.same(MosfetEntries::COLUMN_GATE, MosfetEntries::COLUMN_DRAIN)
+                    : tied.same(MosfetEntries::COLUMN_GATE, MosfetEntries::COLUMN_SOURCE));
+  const bool BULK_APART =
+      !(at.reversed ? tied.same(MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_DRAIN)
+                    : tied.same(MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_SOURCE));
+  if (ENDS_APART) {
+    const double GM = GATE_APART ? c.gm : 0.0;
+    const double GMBS = BULK_APART ? c.gmbs : 0.0;
+    const double EQUIVALENT = S * (c.id - c.gm * VGS - c.gds * VDS - c.gmbs * VBS);
+    const double CHANNEL_TOTAL = c.gds + GM + GMBS;
+    mna.addToEntry(E[HIGH_ROW][HIGH], c.gds);
+    mna.addToEntry(E[LOW_ROW][HIGH], -c.gds);
+    if (GATE_APART) {
+      mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_GATE], c.gm);
+      mna.addToEntry(E[LOW_ROW][MosfetEntries::COLUMN_GATE], -c.gm);
+    }
+    if (BULK_APART) {
+      mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_BULK], c.gmbs);
+      mna.addToEntry(E[LOW_ROW][MosfetEntries::COLUMN_BULK], -c.gmbs);
+    }
+    mna.addToEntry(E[HIGH_ROW][LOW], -CHANNEL_TOTAL);
+    mna.addToEntry(E[LOW_ROW][LOW], CHANNEL_TOTAL);
+    mna.addCurrent(HIGH_NET, LOW_NET, -EQUIVALENT);
+  }
 
   // The substrate current, from the acting drain to the bulk.
-  if (c.isub != 0.0 || c.gsubGate != 0.0 || c.gsubDrain != 0.0 || c.gsubBulk != 0.0) {
+  if ((c.isub != 0.0 || c.gsubGate != 0.0 || c.gsubDrain != 0.0 || c.gsubBulk != 0.0) &&
+      !(at.reversed ? tied.same(MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_SOURCE)
+                    : tied.same(MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_DRAIN))) {
+    const double GATE = GATE_APART ? c.gsubGate : 0.0;
+    const double DRAIN = ENDS_APART ? c.gsubDrain : 0.0;
+    const double BULK = BULK_APART ? c.gsubBulk : 0.0;
     const double SUBSTRATE_EQUIVALENT =
         S * (c.isub - c.gsubGate * VGS - c.gsubDrain * VDS - c.gsubBulk * VBS);
-    const double SUBSTRATE_TOTAL = c.gsubGate + c.gsubDrain + c.gsubBulk;
-    mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_GATE], c.gsubGate);
-    mna.addToEntry(E[HIGH_ROW][HIGH], c.gsubDrain);
-    mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_BULK], c.gsubBulk);
+    const double SUBSTRATE_TOTAL = GATE + DRAIN + BULK;
+    mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_GATE], GATE);
+    mna.addToEntry(E[HIGH_ROW][HIGH], DRAIN);
+    mna.addToEntry(E[HIGH_ROW][MosfetEntries::COLUMN_BULK], BULK);
     mna.addToEntry(E[HIGH_ROW][LOW], -SUBSTRATE_TOTAL);
-    mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_GATE], -c.gsubGate);
-    mna.addToEntry(E[MosfetEntries::ROW_BULK][HIGH], -c.gsubDrain);
-    mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_BULK], -c.gsubBulk);
+    mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_GATE], -GATE);
+    mna.addToEntry(E[MosfetEntries::ROW_BULK][HIGH], -DRAIN);
+    mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_BULK], -BULK);
     mna.addToEntry(E[MosfetEntries::ROW_BULK][LOW], SUBSTRATE_TOTAL);
     mna.addCurrent(HIGH_NET, bulkNet, -SUBSTRATE_EQUIVALENT);
   }
 
   // The junctions, from the bulk to each end.
-  const double BS_EQUIVALENT = S * (at.ibs - at.gbs * S * (vb - vs));
-  const double BD_EQUIVALENT = S * (at.ibd - at.gbd * S * (vb - vd));
-  mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_BULK], at.gbs + at.gbd);
-  mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_SOURCE], -at.gbs);
-  mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_DRAIN], -at.gbd);
-  mna.addToEntry(E[MosfetEntries::ROW_SOURCE][MosfetEntries::COLUMN_SOURCE], at.gbs);
-  mna.addToEntry(E[MosfetEntries::ROW_SOURCE][MosfetEntries::COLUMN_BULK], -at.gbs);
-  mna.addToEntry(E[MosfetEntries::ROW_DRAIN][MosfetEntries::COLUMN_DRAIN], at.gbd);
-  mna.addToEntry(E[MosfetEntries::ROW_DRAIN][MosfetEntries::COLUMN_BULK], -at.gbd);
-  mna.addCurrent(bulkNet, sourceNet, -BS_EQUIVALENT);
-  mna.addCurrent(bulkNet, drainNet, -BD_EQUIVALENT);
+  const bool SOURCE_APART = !tied.same(MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_SOURCE);
+  const bool DRAIN_APART = !tied.same(MosfetEntries::COLUMN_BULK, MosfetEntries::COLUMN_DRAIN);
+  mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_BULK],
+                 (SOURCE_APART ? at.gbs : 0.0) + (DRAIN_APART ? at.gbd : 0.0));
+  if (SOURCE_APART) {
+    const double BS_EQUIVALENT = S * (at.ibs - at.gbs * S * (vb - vs));
+    mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_SOURCE], -at.gbs);
+    mna.addToEntry(E[MosfetEntries::ROW_SOURCE][MosfetEntries::COLUMN_SOURCE], at.gbs);
+    mna.addToEntry(E[MosfetEntries::ROW_SOURCE][MosfetEntries::COLUMN_BULK], -at.gbs);
+    mna.addCurrent(bulkNet, sourceNet, -BS_EQUIVALENT);
+  }
+  if (DRAIN_APART) {
+    const double BD_EQUIVALENT = S * (at.ibd - at.gbd * S * (vb - vd));
+    mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_DRAIN], -at.gbd);
+    mna.addToEntry(E[MosfetEntries::ROW_DRAIN][MosfetEntries::COLUMN_DRAIN], at.gbd);
+    mna.addToEntry(E[MosfetEntries::ROW_DRAIN][MosfetEntries::COLUMN_BULK], -at.gbd);
+    mna.addCurrent(bulkNet, drainNet, -BD_EQUIVALENT);
+  }
+}
+
+/// The stamp through declared entries with a device's ties. A device on four nets of
+/// its own takes the stamp compiled without ties: the writes alone.
+/// @note RT-safe.
+template <typename System>
+inline void stampMosfetOperatingPointInto(System& mna, const MosfetEntries& entries,
+                                          MosfetTies ties, NetID drainNet, NetID sourceNet,
+                                          NetID bulkNet, double vd, double vg, double vs, double vb,
+                                          const MosfetOperatingPoint& at) noexcept {
+  if (ties.none()) {
+    stampMosfetOperatingPointWith(mna, entries, drainNet, sourceNet, bulkNet, vd, vg, vs, vb, at,
+                                  MosfetNoTies{});
+  } else {
+    stampMosfetOperatingPointWith(mna, entries, drainNet, sourceNet, bulkNet, vd, vg, vs, vb, at,
+                                  ties);
+  }
 }
 
 /**
  * @brief Stamp a device's linearization into a sparse system through its declared entries.
  *
  * The stamp of the dense overload: the same conductances and constant
- * currents, added in place to entries declared once for the device.
+ * currents, added in place to entries declared once for the device, and the
+ * same terms left out where terminals share a net.
  *
  * @param mna System the entries were declared in.
  * @param entries The device's entries, from declareMosfetEntries() for these nets.
@@ -298,21 +424,24 @@ inline void stampMosfetOperatingPoint(MnaSystemSparse& mna, const MosfetEntries&
                                       NetID drainNet, NetID sourceNet, NetID bulkNet, double vd,
                                       double vg, double vs, double vb,
                                       const MosfetOperatingPoint& at) noexcept {
-  stampMosfetOperatingPointInto(mna, entries, drainNet, sourceNet, bulkNet, vd, vg, vs, vb, at);
+  stampMosfetOperatingPointInto(mna, entries, entries.ties, drainNet, sourceNet, bulkNet, vd, vg,
+                                vs, vb, at);
 }
 
 /**
  * @brief Add a device's linearization to a folded stamp.
  * @param folded What the device adds at this iterate, so far.
+ * @param ties The device's terminals on one net: its declared entries' `ties`.
  * @param vd Drain voltage the device was evaluated at (V); likewise vg, vs, vb.
  * @param at The device at those voltages.
  * @note RT-safe.
  */
-inline void stampMosfetOperatingPoint(MosfetFoldedStamp& folded, double vd, double vg, double vs,
-                                      double vb, const MosfetOperatingPoint& at) noexcept {
-  stampMosfetOperatingPointInto(folded, MosfetFoldedStamp::entries(), MosfetFoldedStamp::DRAIN,
-                                MosfetFoldedStamp::SOURCE, MosfetFoldedStamp::BULK, vd, vg, vs, vb,
-                                at);
+inline void stampMosfetOperatingPoint(MosfetFoldedStamp& folded, MosfetTies ties, double vd,
+                                      double vg, double vs, double vb,
+                                      const MosfetOperatingPoint& at) noexcept {
+  stampMosfetOperatingPointInto(folded, MosfetFoldedStamp::entries(), ties,
+                                MosfetFoldedStamp::DRAIN, MosfetFoldedStamp::SOURCE,
+                                MosfetFoldedStamp::BULK, vd, vg, vs, vb, at);
 }
 
 /// Constants and temperature laws of SPICE's MOSFET levels.
@@ -325,6 +454,11 @@ struct MosfetSpicePhysics {
   static constexpr double EPS_OXIDE = 3.9 * EPS_VACUUM;    ///< Of the gate oxide (F/m).
   static constexpr double REFERENCE_KELVIN = 300.15;       ///< 27 degrees Celsius.
   static constexpr double MAX_EXPONENT = 709.0;            ///< Largest argument given to exp.
+
+  /// Whether a value can be a temperature (K): a finite number above zero.
+  [[nodiscard]] static bool isTemperature(double kelvin) noexcept {
+    return kelvin > 0.0 && std::isfinite(kelvin);
+  }
 
   /// Silicon's energy gap (eV) at a temperature (K).
   [[nodiscard]] static double gap(double kelvin) noexcept {

@@ -136,10 +136,13 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
    * @param model The `.model` card.
    * @param instance Geometry and temperature of one transistor.
    * @param device Receives the prepared device.
-   * @return False when the card or the geometry cannot be a device: PHI not
-   *         positive, NSUB given at or below the intrinsic concentration at
-   *         TNOM, or TOX, M, the channel length L - 2 LD + XL or the channel
-   *         width W - 2 WD + XW not positive. `device` is then not written.
+   * @return False when the card, the geometry or the temperature cannot be a
+   *         device: PHI not positive, NSUB given at or below the intrinsic
+   *         concentration at TNOM, TOX, M, the channel length L - 2 LD + XL or
+   *         the channel width W - 2 WD + XW not positive, the device
+   *         temperature or TNOM not a finite number of kelvins above zero, PHI
+   *         not positive at the device temperature, KP or the junctions'
+   *         saturation current not finite there. `device` is then not written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -150,6 +153,9 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
     const double WEFF = instance.w - 2.0 * model.wd + model.xw;
     const double LEFF = instance.l - 2.0 * model.ld + model.xl;
     if (!(model.tox > 0.0) || !(WEFF > 0.0) || !(LEFF > 0.0) || !(instance.m > 0.0)) {
+      return false;
+    }
+    if (!isTemperature(instance.temp) || !isTemperature(model.tnom)) {
       return false;
     }
 
@@ -214,6 +220,10 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
     const double SATURATION_FACTOR = std::exp(-GAP / VT + GAP_NOM / VT_NOM);
     const double IS_T = model.is * SATURATION_FACTOR;
     const double JS_T = model.js * SATURATION_FACTOR;
+    // The model takes the root of the surface potential, which falls as the device heats.
+    if (!(PHI_T > 0.0) || !std::isfinite(KP_T) || !std::isfinite(SATURATION_FACTOR)) {
+      return false;
+    }
 
     // Geometry.
     const double OXIDE_CAP = COX * LEFF * instance.m * WEFF; // F

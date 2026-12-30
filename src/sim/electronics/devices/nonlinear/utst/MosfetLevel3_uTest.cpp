@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 
@@ -462,6 +463,78 @@ TEST(MosfetLevel3Test, PrepareRefusesWhatCannotBeADevice) {
   card.nsub = 1.47e10;
   MosfetLevel3Device device;
   EXPECT_TRUE(MosfetLevel3::prepare(card, WIDE, device)) << "NSUB just above intrinsic";
+}
+
+/**
+ * @test A device temperature or a TNOM that is not a finite number of kelvins above zero is
+ *       refused, each by itself, and the device left alone. A cold device is taken and its
+ *       currents and derivatives are finite.
+ */
+TEST(MosfetLevel3Test, PrepareRefusesATemperatureNotAboveZero) {
+  const double INFINITE = std::numeric_limits<double>::infinity();
+  const double NOT_A_NUMBER = std::numeric_limits<double>::quiet_NaN();
+  for (const double KELVIN : {0.0, -1.0, INFINITE, -INFINITE, NOT_A_NUMBER}) {
+    for (const bool NOMINAL : {false, true}) {
+      MosfetLevel3Model card = electricalCard();
+      MosfetLevel3Instance instance = WIDE;
+      (NOMINAL ? card.tnom : instance.temp) = KELVIN;
+      MosfetLevel3Device device;
+      device.beta = -1.0;
+      EXPECT_FALSE(MosfetLevel3::prepare(card, instance, device))
+          << KELVIN << " K as " << (NOMINAL ? "TNOM" : "the device's");
+      EXPECT_EQ(device.beta, -1.0) << KELVIN << " K as " << (NOMINAL ? "TNOM" : "the device's");
+    }
+  }
+
+  // -55 degrees Celsius.
+  MosfetLevel3Instance cold = WIDE;
+  cold.temp = 218.15;
+  MosfetLevel3Device device;
+  ASSERT_TRUE(MosfetLevel3::prepare(electricalCard(), cold, device));
+  const auto AT = MosfetLevel3::evaluate(1.0, 2.0, 0.0, 0.0, device);
+  EXPECT_GT(AT.channel.id, 0.0);
+  for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs, AT.ibd,
+                             AT.ibs, AT.gbd, AT.gbs}) {
+    EXPECT_TRUE(std::isfinite(VALUE));
+  }
+}
+
+/**
+ * @test A device that cannot exist at its temperature is refused and left alone: so hot that a
+ *       potential the model takes the root of is not positive, or so far from TNOM that KP or
+ *       the junctions' saturation current is not finite.
+ *
+ * The card's PHI = 0.7 V is 0.3993 V at 450 K and -0.15 V at 700 K.
+ */
+TEST(MosfetLevel3Test, PrepareRefusesADeviceThatCannotExistAtItsTemperature) {
+  const auto REFUSED = [](const MosfetLevel3Model& card, const MosfetLevel3Instance& instance) {
+    MosfetLevel3Device device;
+    device.beta = -1.0;
+    const bool TAKEN = MosfetLevel3::prepare(card, instance, device);
+    return !TAKEN && device.beta == -1.0;
+  };
+  MosfetLevel3Model card = electricalCard();
+  MosfetLevel3Instance instance = WIDE;
+  instance.temp = 700.0;
+  EXPECT_TRUE(REFUSED(card, instance)) << "PHI at 700 K not positive";
+
+  // (T / TNOM)^1.5 is zero in double precision and KP divided by it is not finite.
+  card = electricalCard();
+  instance.temp = 1e-250;
+  EXPECT_TRUE(REFUSED(card, instance)) << "KP at 1e-250 K not finite";
+
+  // exp(gap / kT) at a TNOM of a millikelvin is not finite, and the junction current with it.
+  card = electricalCard();
+  card.phi = 1.2;
+  card.tnom = 1e-3;
+  EXPECT_TRUE(REFUSED(card, WIDE)) << "junction current from a TNOM of 1 mK not finite";
+
+  card = electricalCard();
+  instance.temp = 450.0;
+  MosfetLevel3Device device;
+  ASSERT_TRUE(MosfetLevel3::prepare(card, instance, device));
+  EXPECT_NEAR(device.phi, 0.3993, 5e-5);
+  EXPECT_TRUE(std::isfinite(MosfetLevel3::evaluate(1.0, 2.0, 0.0, 0.0, device).channel.id));
 }
 
 /* ----------------------------- Channel ----------------------------- */

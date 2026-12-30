@@ -495,7 +495,7 @@ TEST(MosfetBsim3ChargeTest, FoldedStampSolvesLikeTheStampsItSums) {
     LOAD(summed);
     MosfetFoldedStamp folded;
     stampMosfetBsim3Charge(folded, STEP);
-    stampMosfetOperatingPoint(folded, AT[0], AT[1], AT[2], AT[3], at);
+    stampMosfetOperatingPoint(folded, ENTRIES.ties, AT[0], AT[1], AT[2], AT[3], at);
     stampMosfetFolded(summed, ENTRIES, GATE_ROW, w.drain, w.gate, w.source, w.bulk, folded);
     ASSERT_TRUE(summed.factorize());
     const auto SUMMED = summed.solve();

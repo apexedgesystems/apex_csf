@@ -147,10 +147,13 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
    * @param model The `.model` card.
    * @param instance Geometry and temperature of one transistor.
    * @param device Receives the prepared device.
-   * @return False when the card or the geometry cannot be a device: PHI not
-   *         positive, NSUB given at or below the intrinsic concentration
-   *         (1.45e10 per cm^3), TOX, W or the channel length L - 2 LD not
-   *         positive. `device` is then not written.
+   * @return False when the card, the geometry or the temperature cannot be a
+   *         device: PHI not positive, NSUB given at or below the intrinsic
+   *         concentration (1.45e10 per cm^3), TOX, W, M or the channel length
+   *         L - 2 LD not positive, the device temperature or TNOM not a finite
+   *         number of kelvins above zero, PHI or PB not positive at the device
+   *         temperature, KP or the junctions' saturation current not finite
+   *         there. `device` is then not written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -160,6 +163,9 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
     const double TYPE = model.pChannel ? -1.0 : 1.0;
     const double LEFF = instance.l - 2.0 * model.ld;
     if (!(model.tox > 0.0) || !(instance.w > 0.0) || !(LEFF > 0.0) || !(instance.m > 0.0)) {
+      return false;
+    }
+    if (!isTemperature(instance.temp) || !isTemperature(model.tnom)) {
       return false;
     }
 
@@ -220,6 +226,11 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
     const double IS_T = model.is * SATURATION_FACTOR;
     const double JS_T = model.js * SATURATION_FACTOR;
     const double PB_T = FACT * ((model.pb - PB_TERM_NOM) / FACT_NOM) + PB_TERM;
+    // The model takes the root of both potentials; they fall as the device heats.
+    if (!(PHI_T > 0.0) || !(PB_T > 0.0) || !std::isfinite(KP_T) ||
+        !std::isfinite(SATURATION_FACTOR)) {
+      return false;
+    }
 
     // Geometry.
     const double OXIDE_CAP = COX * LEFF * instance.m * instance.w; // F
@@ -234,6 +245,7 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
     d.gamma = gamma;
     d.xd = xd;
     d.xj = model.xj;
+    // Against the oxide capacitance of all M devices together, as SPICE has it.
     d.narrow = 0.125 * model.delta * 2.0 * std::numbers::pi * EPS_SILICON / OXIDE_CAP * LEFF;
     d.eta = 1.0 + d.narrow;
     d.vt = VT;

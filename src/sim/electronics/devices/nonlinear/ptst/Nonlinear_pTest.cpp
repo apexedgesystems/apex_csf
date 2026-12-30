@@ -16,6 +16,7 @@
 #include "src/sim/electronics/devices/nonlinear/inc/BjtEbersMoll.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeShockley.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/MosfetCharge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel1.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel2.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel3.hpp"
@@ -29,14 +30,23 @@
 #include <vector>
 
 namespace ub = vernier::bench;
+using sim::electronics::algorithms::mna::MnaSystem;
+using sim::electronics::algorithms::mna::MnaSystemSparse;
+using sim::electronics::algorithms::mna::NetID;
 using sim::electronics::devices::nonlinear::BjtEbersMoll;
 using sim::electronics::devices::nonlinear::BjtEbersMollParams;
+using sim::electronics::devices::nonlinear::declareMosfetEntries;
+using sim::electronics::devices::nonlinear::declareMosfetGateEntries;
 using sim::electronics::devices::nonlinear::DiodeShockley;
 using sim::electronics::devices::nonlinear::DiodeShockleyParams;
 using sim::electronics::devices::nonlinear::MosfetBsim3;
 using sim::electronics::devices::nonlinear::MosfetBsim3Device;
 using sim::electronics::devices::nonlinear::MosfetBsim3Instance;
 using sim::electronics::devices::nonlinear::MosfetBsim3Model;
+using sim::electronics::devices::nonlinear::MosfetChargeStep;
+using sim::electronics::devices::nonlinear::MosfetEntries;
+using sim::electronics::devices::nonlinear::MosfetFoldedStamp;
+using sim::electronics::devices::nonlinear::MosfetGateEntries;
 using sim::electronics::devices::nonlinear::MosfetLevel1;
 using sim::electronics::devices::nonlinear::MosfetLevel1Params;
 using sim::electronics::devices::nonlinear::MosfetLevel2;
@@ -47,6 +57,10 @@ using sim::electronics::devices::nonlinear::MosfetLevel3;
 using sim::electronics::devices::nonlinear::MosfetLevel3Device;
 using sim::electronics::devices::nonlinear::MosfetLevel3Instance;
 using sim::electronics::devices::nonlinear::MosfetLevel3Model;
+using sim::electronics::devices::nonlinear::MosfetOperatingPoint;
+using sim::electronics::devices::nonlinear::stampMosfetCharge;
+using sim::electronics::devices::nonlinear::stampMosfetFolded;
+using sim::electronics::devices::nonlinear::stampMosfetOperatingPoint;
 
 /* ----------------------------- Test Data ----------------------------- */
 
@@ -338,6 +352,151 @@ PERF_TEST(NonlinearPerf, MosfetLevel3ChannelEveryEffect_2242) {
   levelChannel<MosfetLevel3, MosfetLevel3Device>(
       perf, card, MosfetLevel3Instance{.w = 8e-6, .l = 1e-6}, "MosfetLevel3", "every effect",
       "mosfet_level3_every_effect_2242");
+}
+
+/* ----------------------------- Stamps ----------------------------- */
+
+/// How a benchmark adds a device to a system.
+enum class StampRoute {
+  DENSE,   ///< The linearization, into a dense system by its nets.
+  ENTRIES, ///< The linearization and the five capacitance branches, through declared entries.
+  FOLDED   ///< The same, summed into a folded stamp and added from it.
+};
+
+/**
+ * @brief The stamps of 2242 evaluated LEVEL=2 devices into one system.
+ *
+ * Each device is on four nets of its own, or on three with its bulk on its
+ * source's, as most transistors are wired. The devices are evaluated once,
+ * outside the measurement: a batch is the stamps alone.
+ */
+template <typename Perf>
+static void levelStamps(Perf& perf, StampRoute route, bool bulkOnSource, const char* what,
+                        const char* label) {
+  const std::size_t COUNT = 2242;
+  const std::size_t NET_COUNT = 64;
+  struct Stamped {
+    NetID drain;
+    NetID gate;
+    NetID source;
+    NetID bulk;
+    double vd;
+    double vg;
+    double vs;
+    double vb;
+    MosfetOperatingPoint at;
+    MosfetEntries entries;
+    MosfetGateEntries gateRow;
+  };
+
+  MosfetLevel2Model card;
+  card.vto = 0.8;
+  card.kp = 60e-6;
+  card.gamma = 0.5;
+  card.phi = 0.65;
+  card.lambda = 0.02;
+  MosfetLevel2Device device;
+  ASSERT_TRUE(MosfetLevel2::prepare(card, MosfetLevel2Instance{.w = 10e-6, .l = 2e-6}, device));
+  MosfetChargeStep step;
+  step.gateSource = {1.0e-3, 2.0e-5};
+  step.gateDrain = {3.0e-4, -5.0e-6};
+  step.gateBulk = {7.0e-5, 1.1e-6};
+  step.bulkDrain = {1.3e-4, -1.7e-6};
+  step.bulkSource = {1.9e-4, 2.3e-6};
+
+  MnaSystem dense(NET_COUNT);
+  MnaSystemSparse sparse(NET_COUNT);
+  std::vector<Stamped> devices(COUNT);
+  std::mt19937 gen(44);
+  std::uniform_real_distribution<double> volts(0.0, 5.0);
+  std::uniform_real_distribution<double> below(0.0, 3.0);
+  for (std::size_t k = 0; k < COUNT; ++k) {
+    Stamped& d = devices[k];
+    const auto FIRST = static_cast<NetID>(1 + 4 * (k % 15));
+    d.drain = FIRST;
+    d.gate = FIRST + 1;
+    d.source = FIRST + 2;
+    d.bulk = bulkOnSource ? d.source : FIRST + 3;
+    d.vd = volts(gen);
+    d.vg = volts(gen);
+    d.vs = volts(gen);
+    d.vb = bulkOnSource ? d.vs : d.vs - below(gen);
+    d.at = MosfetLevel2::evaluate(d.vd, d.vg, d.vs, d.vb, device);
+    d.entries = declareMosfetEntries(sparse, d.drain, d.gate, d.source, d.bulk);
+    d.gateRow = declareMosfetGateEntries(sparse, d.drain, d.gate, d.source, d.bulk);
+  }
+
+  std::printf("\n=== MOSFET stamps, %s (%zu devices) ===\n", what, COUNT);
+
+  const auto BATCH = [&] {
+    for (const Stamped& d : devices) {
+      if (route == StampRoute::DENSE) {
+        stampMosfetOperatingPoint(dense, d.drain, d.gate, d.source, d.bulk, d.vd, d.vg, d.vs, d.vb,
+                                  d.at);
+      } else if (route == StampRoute::ENTRIES) {
+        stampMosfetOperatingPoint(sparse, d.entries, d.drain, d.source, d.bulk, d.vd, d.vg, d.vs,
+                                  d.vb, d.at);
+        stampMosfetCharge(sparse, d.entries, d.gateRow, d.drain, d.gate, d.source, d.bulk, step);
+      } else {
+        MosfetFoldedStamp folded;
+        stampMosfetOperatingPoint(folded, d.entries.ties, d.vd, d.vg, d.vs, d.vb, d.at);
+        stampMosfetCharge(folded, d.entries.ties, step);
+        stampMosfetFolded(sparse, d.entries, d.gateRow, d.drain, d.gate, d.source, d.bulk, folded);
+      }
+    }
+  };
+
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+
+  auto result = perf.throughputLoop(BATCH, label);
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+}
+
+/** @brief The dense stamp of a linearization, each device on four nets. */
+PERF_TEST(NonlinearPerf, MosfetStampDense_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::DENSE, false, "dense, four nets", "mosfet_stamp_dense_2242");
+}
+
+/** @brief The dense stamp of a linearization, each device's bulk on its source. */
+PERF_TEST(NonlinearPerf, MosfetStampDenseBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::DENSE, true, "dense, bulk on source",
+              "mosfet_stamp_dense_bulk_on_source_2242");
+}
+
+/** @brief Linearization and capacitance branches through declared entries, four nets. */
+PERF_TEST(NonlinearPerf, MosfetStampEntries_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::ENTRIES, false, "declared entries, four nets",
+              "mosfet_stamp_entries_2242");
+}
+
+/** @brief Linearization and capacitance branches through declared entries, bulk on source. */
+PERF_TEST(NonlinearPerf, MosfetStampEntriesBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::ENTRIES, true, "declared entries, bulk on source",
+              "mosfet_stamp_entries_bulk_on_source_2242");
+}
+
+/** @brief Linearization and capacitance branches folded and added, four nets. */
+PERF_TEST(NonlinearPerf, MosfetStampFolded_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::FOLDED, false, "folded, four nets", "mosfet_stamp_folded_2242");
+}
+
+/** @brief Linearization and capacitance branches folded and added, bulk on source. */
+PERF_TEST(NonlinearPerf, MosfetStampFoldedBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::FOLDED, true, "folded, bulk on source",
+              "mosfet_stamp_folded_bulk_on_source_2242");
 }
 
 /* ----------------------------- MosfetBsim3 ----------------------------- */

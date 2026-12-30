@@ -23,11 +23,17 @@ using sim::electronics::devices::nonlinear::spiceCardText;
 
 namespace {
 
+/// Agreement required of `gmbs`, relative to the value, at a bias's own voltages where
+/// ngspice holds the device on the other side of zero at the drain end. Level 2's
+/// body-bias expression there is one at zero and below and another above, and the two
+/// give `gmbs` up to 1.6e-4 of its value apart on the cards compared.
+constexpr double ACROSS_ZERO_TOL = 1e-3;
+
 /// Hold one card against ngspice over the grid.
 void compareCard(const MosfetLevel2Model& card, const MosfetLevel2Instance& instance) {
   sim::electronics::algorithms::spice::ngspice::verification::compareCard<MosfetLevel2,
                                                                           MosfetLevel2Device>(
-      card, spiceCardText(card), instance);
+      card, spiceCardText(card), instance, ACROSS_ZERO_TOL);
 }
 
 constexpr MosfetLevel2Instance WIDE{.w = 10e-6, .l = 2e-6};

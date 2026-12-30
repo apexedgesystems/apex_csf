@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 
@@ -450,6 +451,140 @@ TEST(MosfetLevel2Test, PrepareRefusesWhatCannotBeADevice) {
   card.nsub = 1.46e10;
   MosfetLevel2Device device;
   EXPECT_TRUE(MosfetLevel2::prepare(card, WIDE, device)) << "NSUB just above intrinsic";
+}
+
+/**
+ * @test The body-bias expression at the channel's drain end changes where the bulk is at the
+ *       drain's voltage, and at that voltage exactly it is the reverse-bias one. Across it the
+ *       current, gm, gds and the turn-on and saturation voltages are the same and gmbs is not.
+ *
+ * ngspice 42 gives both sides for the device with its drain at -2 V and its source and bulk
+ * at 0 V, which is the channel the other way round with the bulk 2 V up and at its drain's
+ * voltage. At a gate voltage of 1.0 V it holds the drain at -2 V and reports the value at
+ * zero. At 0.8 V its step limiter leaves the drain one unit in the last place short of
+ * -2 V, the bulk above the channel's drain end, and it reports the forward-bias value.
+ */
+TEST(MosfetLevel2Test, BodyBiasExpressionAtTheDrainEndChangesAtZero) {
+  const MosfetLevel2Device DEVICE = prepared(shortNarrowWeakCard(), SHORT);
+  const double BELOW_TWO = std::nextafter(2.0, 0.0);
+  const double ABOVE_TWO = std::nextafter(2.0, 3.0);
+
+  // ngspice at vgs = 1.0: the bulk at the drain end's voltage exactly.
+  const auto AT_ZERO = MosfetLevel2::channel(3.0, 2.0, 2.0, DEVICE);
+  expectNearRelative(AT_ZERO.gm, 7.013859008073e-04, ROW_TOL, "gm at zero");
+  expectNearRelative(AT_ZERO.gds, 1.714849996002e-04, ROW_TOL, "gds at zero");
+  expectNearRelative(AT_ZERO.gmbs, 2.901791203488e-04, ROW_TOL, "gmbs at zero");
+  expectNearRelative(AT_ZERO.von, 2.429534094940e-01, ROW_TOL, "von at zero");
+  expectNearRelative(AT_ZERO.vdsat, 2.212290963694e+00, ROW_TOL, "vdsat at zero");
+
+  // ngspice at vgs = 0.8: the drain end one unit in the last place below the bulk.
+  const auto FORWARD = MosfetLevel2::channel(2.8, BELOW_TWO, 2.0, DEVICE);
+  expectNearRelative(FORWARD.gm, 7.152303674826e-04, ROW_TOL, "gm forward");
+  expectNearRelative(FORWARD.gds, 8.981845865924e-05, ROW_TOL, "gds forward");
+  expectNearRelative(FORWARD.gmbs, 2.943614972978e-04, ROW_TOL, "gmbs forward");
+  expectNearRelative(FORWARD.von, 2.429534094940e-01, ROW_TOL, "von forward");
+  expectNearRelative(FORWARD.vdsat, 2.078597056728e+00, ROW_TOL, "vdsat forward");
+
+  // At the same gate voltage with the bulk at the drain end's voltage, and a unit in the
+  // last place to either side of it.
+  const auto ZERO = MosfetLevel2::channel(2.8, 2.0, 2.0, DEVICE);
+  const auto REVERSE = MosfetLevel2::channel(2.8, 2.0, BELOW_TWO, DEVICE);
+  const auto ABOVE = MosfetLevel2::channel(2.8, 2.0, ABOVE_TWO, DEVICE);
+  EXPECT_EQ(ZERO.gmbs, REVERSE.gmbs);
+  expectNearRelative(ABOVE.gmbs, FORWARD.gmbs, 1e-12, "gmbs above");
+  expectNearRelative(ZERO.gmbs, 2.943206325476e-04, ROW_TOL, "gmbs at zero, vgs = 2.8");
+  EXPECT_GT(FORWARD.gmbs - ZERO.gmbs, 1e-4 * ZERO.gmbs);
+  for (const auto& SIDE : {REVERSE, ABOVE, FORWARD}) {
+    expectNearRelative(SIDE.id, ZERO.id, 1e-12, "id");
+    expectNearRelative(SIDE.gm, ZERO.gm, 1e-12, "gm");
+    expectNearRelative(SIDE.gds, ZERO.gds, 1e-12, "gds");
+    expectNearRelative(SIDE.von, ZERO.von, 1e-12, "von");
+    expectNearRelative(SIDE.vdsat, ZERO.vdsat, 1e-12, "vdsat");
+  }
+
+  // evaluate() at the terminal voltages themselves is the value at zero.
+  const auto AT = MosfetLevel2::evaluate(-2.0, 0.8, 0.0, 0.0, DEVICE);
+  EXPECT_TRUE(AT.reversed);
+  EXPECT_EQ(AT.channel.gmbs, ZERO.gmbs);
+}
+
+/**
+ * @test A device temperature or a TNOM that is not a finite number of kelvins above zero is
+ *       refused, each by itself, and the device left alone. A cold device is taken and its
+ *       currents and derivatives are finite.
+ */
+TEST(MosfetLevel2Test, PrepareRefusesATemperatureNotAboveZero) {
+  const double INFINITE = std::numeric_limits<double>::infinity();
+  const double NOT_A_NUMBER = std::numeric_limits<double>::quiet_NaN();
+  for (const double KELVIN : {0.0, -1.0, INFINITE, -INFINITE, NOT_A_NUMBER}) {
+    for (const bool NOMINAL : {false, true}) {
+      MosfetLevel2Model card = electricalCard();
+      MosfetLevel2Instance instance = WIDE;
+      (NOMINAL ? card.tnom : instance.temp) = KELVIN;
+      MosfetLevel2Device device;
+      device.beta = -1.0;
+      EXPECT_FALSE(MosfetLevel2::prepare(card, instance, device))
+          << KELVIN << " K as " << (NOMINAL ? "TNOM" : "the device's");
+      EXPECT_EQ(device.beta, -1.0) << KELVIN << " K as " << (NOMINAL ? "TNOM" : "the device's");
+    }
+  }
+
+  // -55 degrees Celsius.
+  MosfetLevel2Instance cold = WIDE;
+  cold.temp = 218.15;
+  MosfetLevel2Device device;
+  ASSERT_TRUE(MosfetLevel2::prepare(electricalCard(), cold, device));
+  const auto AT = MosfetLevel2::evaluate(1.0, 2.0, 0.0, 0.0, device);
+  EXPECT_GT(AT.channel.id, 0.0);
+  for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs, AT.ibd,
+                             AT.ibs, AT.gbd, AT.gbs}) {
+    EXPECT_TRUE(std::isfinite(VALUE));
+  }
+}
+
+/**
+ * @test A device that cannot exist at its temperature is refused and left alone: so hot that a
+ *       potential the model takes the root of is not positive, or so far from TNOM that KP or
+ *       the junctions' saturation current is not finite.
+ *
+ * The card's PHI = 0.65 V is 0.3244 V at 450 K and -0.27 V at 700 K.
+ */
+TEST(MosfetLevel2Test, PrepareRefusesADeviceThatCannotExistAtItsTemperature) {
+  const auto REFUSED = [](const MosfetLevel2Model& card, const MosfetLevel2Instance& instance) {
+    MosfetLevel2Device device;
+    device.beta = -1.0;
+    const bool TAKEN = MosfetLevel2::prepare(card, instance, device);
+    return !TAKEN && device.beta == -1.0;
+  };
+  MosfetLevel2Model card = electricalCard();
+  MosfetLevel2Instance instance = WIDE;
+  instance.temp = 700.0;
+  EXPECT_TRUE(REFUSED(card, instance)) << "PHI at 700 K not positive";
+
+  // PHI = 1.2 V stays positive at 800 K, where the junction potential PB = 0.8 V does not.
+  card = electricalCard();
+  card.phi = 1.2;
+  instance.temp = 800.0;
+  EXPECT_TRUE(REFUSED(card, instance)) << "PB at 800 K not positive";
+
+  // (T / TNOM)^1.5 is zero in double precision and KP divided by it is not finite.
+  card = electricalCard();
+  instance.temp = 1e-250;
+  EXPECT_TRUE(REFUSED(card, instance)) << "KP at 1e-250 K not finite";
+
+  // exp(gap / kT) at a TNOM of a millikelvin is not finite, and the junction current with it.
+  card = electricalCard();
+  card.phi = 1.2;
+  card.pb = 1.2;
+  card.tnom = 1e-3;
+  EXPECT_TRUE(REFUSED(card, WIDE)) << "junction current from a TNOM of 1 mK not finite";
+
+  card = electricalCard();
+  instance.temp = 450.0;
+  MosfetLevel2Device device;
+  ASSERT_TRUE(MosfetLevel2::prepare(card, instance, device));
+  EXPECT_NEAR(device.phi, 0.3244, 5e-5);
+  EXPECT_TRUE(std::isfinite(MosfetLevel2::evaluate(1.0, 2.0, 0.0, 0.0, device).channel.id));
 }
 
 /* ----------------------------- Channel ----------------------------- */
