@@ -826,6 +826,37 @@ TEST(ActionInterface, ChangedReadsBytesWhateverTheDataType) {
   EXPECT_EQ(iface.stats.resolveFailures, 0U);
 }
 
+/** @test At each length from one byte to eight, CHANGED keeps the whole sample and sees a change
+ *        in its last byte alone, and in its first. */
+TEST(ActionInterface, ChangedKeepsAndComparesEveryByteAtEachLength) {
+  for (std::size_t width = 1; width <= 8; ++width) {
+    SCOPED_TRACE(width);
+    TestBlock block{};
+    ResolverCtx rctx{&block, width, 0x007800};
+    CommandCtx cctx{};
+    ActionInterface iface = makeTestInterface(rctx, cctx);
+    auto& wp = armWholeBlockWatchpoint(iface, WatchDataType::RAW, WatchPredicate::CHANGED);
+    for (std::size_t i = 0; i < width; ++i) {
+      block.bytes[i] = static_cast<std::uint8_t>(0x11 * (i + 1));
+    }
+
+    EXPECT_EQ(evaluateOnce(iface), 1U); // Against the empty baseline: a change.
+    EXPECT_EQ(wp.lastLen, width);
+    EXPECT_EQ(evaluateOnce(iface), 0U); // The sample that was kept, every byte of it.
+    EXPECT_FALSE(wp.lastResult);
+
+    block.bytes[width - 1] ^= 0x80;
+    EXPECT_EQ(evaluateOnce(iface), 1U);
+    EXPECT_EQ(evaluateOnce(iface), 0U);
+    EXPECT_FALSE(wp.lastResult);
+
+    block.bytes[0] ^= 0x01;
+    EXPECT_EQ(evaluateOnce(iface), 1U);
+    EXPECT_EQ(evaluateOnce(iface), 0U);
+    EXPECT_FALSE(wp.lastResult);
+  }
+}
+
 /** @test A datum that is not read leaves the kept sample and its length as they were. */
 TEST(ActionInterface, ShortDatumKeepsTheLengthOfTheStaleBaseline) {
   TestBlock block{};

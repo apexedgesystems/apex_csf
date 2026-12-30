@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <vector>
@@ -331,6 +332,94 @@ TEST(DataWatchpoint, ZeroLengthReturnsFalse) {
   wp.armed = true;
 
   EXPECT_FALSE(evaluatePredicate(wp, &DUMMY, 0));
+}
+
+/** @test At each length from one byte to eight, BIT_SET and BIT_CLEAR read every byte the target
+ *        names and none after it. */
+TEST(DataWatchpoint, BitPredicatesReadEveryByteAtEachLength) {
+  for (std::uint8_t width = 1; width <= 8; ++width) {
+    SCOPED_TRACE(int{width});
+    DataWatchpoint wp{};
+    wp.target = {0x007800, DataCategory::OUTPUT, 0, width};
+    wp.armed = true;
+    // A mask bit in every byte, the bytes after the target's included.
+    for (std::size_t i = 0; i < wp.threshold.size(); ++i) {
+      wp.threshold[i] = static_cast<std::uint8_t>(0x81U >> (i % 4U));
+    }
+
+    // Every masked bit set in the target's bytes, none in the bytes after them.
+    std::array<std::uint8_t, 8> allSet{};
+    std::copy_n(wp.threshold.begin(), width, allSet.begin());
+    // No masked bit set in the target's bytes, every one in the bytes after them.
+    std::array<std::uint8_t, 8> noneSet{};
+    for (std::size_t i = 0; i < noneSet.size(); ++i) {
+      noneSet[i] = (i < width) ? static_cast<std::uint8_t>(~wp.threshold[i]) : wp.threshold[i];
+    }
+
+    for (const std::size_t BYTE : {std::size_t{0}, static_cast<std::size_t>(width - 1)}) {
+      SCOPED_TRACE(BYTE);
+      auto oneCleared = allSet;
+      oneCleared[BYTE] = 0;
+      auto oneSet = noneSet;
+      oneSet[BYTE] = wp.threshold[BYTE];
+
+      wp.predicate = WatchPredicate::BIT_SET;
+      EXPECT_TRUE(evaluatePredicate(wp, allSet.data(), width));
+      EXPECT_FALSE(evaluatePredicate(wp, oneCleared.data(), width));
+      EXPECT_FALSE(evaluatePredicate(wp, noneSet.data(), width));
+
+      wp.predicate = WatchPredicate::BIT_CLEAR;
+      EXPECT_TRUE(evaluatePredicate(wp, noneSet.data(), width));
+      EXPECT_FALSE(evaluatePredicate(wp, oneSet.data(), width));
+      EXPECT_FALSE(evaluatePredicate(wp, allSet.data(), width));
+    }
+  }
+}
+
+/** @test An empty datum satisfies no predicate with any data type, and reaches no custom delegate.
+ */
+TEST(DataWatchpoint, AnEmptyDatumSatisfiesNoPredicate) {
+  int customCalls = 0;
+  auto countingTrue = [](void* calls, const std::uint8_t*, std::size_t) noexcept -> bool {
+    ++*static_cast<int*>(calls);
+    return true;
+  };
+  const std::array<std::uint8_t, 8> DATUM{};
+
+  for (std::uint8_t predicate = 0; predicate <= 9; ++predicate) {
+    for (std::uint8_t type = 0; type <= 10; ++type) {
+      SCOPED_TRACE(testing::Message() << "predicate " << int{predicate} << " type " << int{type});
+      DataWatchpoint wp{};
+      wp.predicate = static_cast<WatchPredicate>(predicate);
+      wp.dataType = static_cast<WatchDataType>(type);
+      wp.customAssess = {countingTrue, &customCalls};
+      wp.armed = true;
+
+      EXPECT_FALSE(evaluatePredicate(wp, DATUM.data(), 0));
+      EXPECT_FALSE(evaluateEdge(wp, DATUM.data(), 0));
+      EXPECT_FALSE(wp.lastResult);
+      EXPECT_EQ(wp.lastLen, 0U);
+    }
+  }
+  EXPECT_EQ(customCalls, 0);
+}
+
+/** @test A predicate value outside the enumeration holds for no datum. */
+TEST(DataWatchpoint, APredicateOutsideTheEnumerationNeverHolds) {
+  const std::array<std::uint8_t, 8> DATUM{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+  for (const std::uint8_t PREDICATE : {std::uint8_t{10}, std::uint8_t{11}, std::uint8_t{255}}) {
+    for (std::uint8_t type = 0; type <= 10; ++type) {
+      SCOPED_TRACE(testing::Message() << "predicate " << int{PREDICATE} << " type " << int{type});
+      DataWatchpoint wp{};
+      wp.predicate = static_cast<WatchPredicate>(PREDICATE);
+      wp.dataType = static_cast<WatchDataType>(type);
+      wp.armed = true;
+
+      EXPECT_FALSE(evaluatePredicate(wp, DATUM.data(), DATUM.size()));
+      EXPECT_FALSE(evaluateEdge(wp, DATUM.data(), DATUM.size()));
+    }
+  }
 }
 
 /* ----------------------------- Custom Predicate ----------------------------- */
