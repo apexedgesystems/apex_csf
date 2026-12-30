@@ -669,6 +669,9 @@ entry that begins with **Breaking:**.
   the new client was accepted on; such an event could close the new client.
   `closeConnection()` does nothing for a number that is not a client and is
   called on the event-loop thread. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `TcpSocketClient::write()` waits for room in a full socket; it waited for
+  incoming data, and timed out unless some arrived.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `ApexInterface` keeps the unfinished frame of each TCP client apart. The part
   a client left when it disconnected was read into the next client's first
   frame, and the frames of two clients that sent at once were mixed.

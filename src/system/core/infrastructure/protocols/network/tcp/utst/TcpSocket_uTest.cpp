@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -1216,6 +1217,165 @@ TEST(TcpSocketClientTest, StatsAndReset) {
   ioExit = true;
   server.stop();
   ioThread.join();
+}
+
+namespace {
+
+/// A listener of the test's own whose accepted socket reads nothing until told to, with a
+/// small receive buffer so that a client's write soon finds its socket full.
+struct QuietPeer {
+  explicit QuietPeer(const std::string& port) : listener(::socket(AF_INET, SOCK_STREAM, 0)) {
+    const int ON = 1;
+    const int SMALL = 1 << 16;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<std::uint16_t>(std::stoi(port)));
+    listening = listener >= 0 &&
+                ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &ON, sizeof(ON)) == 0 &&
+                ::setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &SMALL, sizeof(SMALL)) == 0 &&
+                ::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listener, 1) == 0;
+  }
+  QuietPeer(const QuietPeer&) = delete;
+  QuietPeer& operator=(const QuietPeer&) = delete;
+  ~QuietPeer() {
+    for (const int FD : {accepted, listener}) {
+      if (FD >= 0) {
+        ::close(FD);
+      }
+    }
+  }
+
+  /// Takes the connection that is waiting, within two seconds.
+  [[nodiscard]] bool accept() {
+    pollfd waitFor{listener, POLLIN, 0};
+    accepted = (::poll(&waitFor, 1, 2000) == 1) ? ::accept(listener, nullptr, nullptr) : -1;
+    return accepted >= 0;
+  }
+
+  /// Reads `count` bytes, waiting up to two seconds for each part, and says whether byte i of
+  /// them was patternByte(i).
+  [[nodiscard]] bool readPattern(std::size_t count) const {
+    std::vector<uint8_t> part(std::size_t{1} << 16);
+    std::size_t at = 0;
+    while (at < count) {
+      pollfd waitFor{accepted, POLLIN, 0};
+      if (::poll(&waitFor, 1, 2000) != 1) {
+        return false;
+      }
+      const ssize_t READ = ::recv(accepted, part.data(), std::min(count - at, part.size()), 0);
+      if (READ <= 0) {
+        return false;
+      }
+      for (std::size_t i = 0; i < static_cast<std::size_t>(READ); ++i, ++at) {
+        if (part[i] != patternByte(at)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  static std::uint8_t patternByte(std::size_t i) noexcept {
+    return static_cast<std::uint8_t>((i * 31U + (i >> 13U)) & 0xFFU);
+  }
+
+  /// More than a loopback connection holds between a sender and a peer that does not read.
+  static std::vector<uint8_t> payload() {
+    std::vector<uint8_t> bytes(std::size_t{32} << 20);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = patternByte(i);
+    }
+    return bytes;
+  }
+
+  int listener;
+  int accepted{-1};
+  bool listening{false};
+};
+
+/// Processor time the calling thread has used, in milliseconds.
+std::int64_t threadCpuMs() noexcept {
+  timespec used{};
+  (void)::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
+  return static_cast<std::int64_t>(used.tv_sec) * 1000 + used.tv_nsec / 1000000;
+}
+
+} // namespace
+
+/**
+ * @test TcpSocketClientTest.AWriteThatFillsTheSocketFinishesOnceThePeerReads
+ * @brief A write that meets a full socket sleeps until there is room and sends the whole buffer.
+ *
+ * The peer reads nothing for 400 ms, so the write has filled the connection and is waiting
+ * when the peer starts. A write that had returned before then met no full socket, and the
+ * test says so in place of passing. The writing thread's processor time tells a sleep from a
+ * loop that keeps asking: the loop would use the 400 ms.
+ */
+TEST(TcpSocketClientTest, AWriteThatFillsTheSocketFinishesOnceThePeerReads) {
+  const std::string PORT = "9114";
+  QuietPeer peer(PORT);
+  ASSERT_TRUE(peer.listening);
+
+  TcpSocketClient client("127.0.0.1", PORT);
+  std::string err;
+  ASSERT_EQ(client.init(1000, err), TCP_CLIENT_SUCCESS) << err;
+  ASSERT_TRUE(peer.accept());
+
+  const std::vector<uint8_t> PAYLOAD = QuietPeer::payload();
+  std::atomic_bool peerStarted{false};
+  bool wholeAndInOrder = false;
+  std::thread reader([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    peerStarted.store(true);
+    wholeAndInOrder = peer.readPattern(PAYLOAD.size());
+  });
+
+  const std::int64_t CPU_BEFORE = threadCpuMs();
+  const ssize_t SENT =
+      client.write(apex::compat::bytes_span(PAYLOAD.data(), PAYLOAD.size()), 10000, err);
+  const std::int64_t CPU_USED = threadCpuMs() - CPU_BEFORE;
+  const bool WAITED_FOR_THE_PEER = peerStarted.load();
+  reader.join();
+
+  EXPECT_TRUE(WAITED_FOR_THE_PEER) << "the connection held the payload: no full socket was met";
+  EXPECT_EQ(SENT, static_cast<ssize_t>(PAYLOAD.size())) << err;
+  EXPECT_TRUE(wholeAndInOrder);
+  EXPECT_LT(CPU_USED, 300) << "the write used the processor while it waited";
+  EXPECT_EQ(client.stats().bytesTx, PAYLOAD.size());
+  EXPECT_EQ(client.stats().errorsTx, 0U);
+}
+
+/**
+ * @test TcpSocketClientTest.AWriteToAPeerThatNeverReadsEndsAtItsTimeout
+ * @brief A write whose socket stays full returns -1 once its timeout has passed, and counts
+ *        one transmit error.
+ */
+TEST(TcpSocketClientTest, AWriteToAPeerThatNeverReadsEndsAtItsTimeout) {
+  const std::string PORT = "9115";
+  QuietPeer peer(PORT);
+  ASSERT_TRUE(peer.listening);
+
+  TcpSocketClient client("127.0.0.1", PORT);
+  std::string err;
+  ASSERT_EQ(client.init(1000, err), TCP_CLIENT_SUCCESS) << err;
+  ASSERT_TRUE(peer.accept());
+
+  const std::vector<uint8_t> PAYLOAD = QuietPeer::payload();
+  const auto START = std::chrono::steady_clock::now();
+  const ssize_t SENT =
+      client.write(apex::compat::bytes_span(PAYLOAD.data(), PAYLOAD.size()), 300, err);
+  const auto TOOK = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - START)
+                        .count();
+
+  EXPECT_EQ(SENT, -1);
+  EXPECT_NE(err.find("write timeout"), std::string::npos) << err;
+  EXPECT_GE(TOOK, 300);
+  EXPECT_LT(TOOK, 3000);
+  EXPECT_EQ(client.stats().errorsTx, 1U);
+  EXPECT_EQ(client.stats().bytesTx, 0U);
 }
 
 /**

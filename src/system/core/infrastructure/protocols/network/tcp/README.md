@@ -214,7 +214,8 @@ TcpSocketClient(const std::string& addr, const std::string& port);
 uint8_t init(int timeoutMilliSecs,
              std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 
-// I/O (NOT RT-safe: blocks on epoll_wait for timeout)
+// I/O (NOT RT-safe: read() waits for data and write() for room in the socket, each up to
+// its timeout; write() returns -1 when the whole buffer was not sent in that time)
 ssize_t read(apex::compat::mutable_bytes_span bytes, int timeoutMilliSecs,
              std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
 ssize_t write(apex::compat::bytes_span bytes, int timeoutMilliSecs,
@@ -225,8 +226,8 @@ void processEvents(int timeoutMilliSecs);  // NOT RT-safe: blocks on epoll_wait
 
 // Callbacks (RT-safe Delegate, no heap allocation)
 void setOnReadable(apex::concurrency::Delegate<void> callback);
+// The client asks for readable events only: processEvents() has no writable event to pass on.
 void setOnWritable(apex::concurrency::Delegate<void> callback);
-void setOnDisconnected(apex::concurrency::Delegate<void> callback);
 
 // Statistics
 ConnectionStats stats() const noexcept;  // RT-safe
@@ -313,7 +314,7 @@ int main() {
 
 | Directory | Type | Tests | Runs with `make test` |
 | --------- | ---- | ----- | --------------------- |
-| `utst/`   | Unit | 2     | Yes                   |
+| `utst/`   | Unit | 25    | Yes                   |
 | `ptst/`   | Perf | 6     | No (manual)           |
 
 ### Test Requirements
