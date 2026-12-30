@@ -14,6 +14,11 @@
  * the turn-on and saturation voltages and the two junction currents, each as
  * ngspice reports it for the device.
  *
+ * What is compared is evaluate()'s result as it returns it: at the terminal
+ * voltages ngspice's load holds the device at, which at some biases are one
+ * unit in the last place off the bias's, and there at the bias's own as
+ * well.
+ *
  * The grid crosses both body-bias signs, cut-off, weak and strong inversion,
  * the linear region, saturation, a channel with no voltage across it and a
  * reversed channel.
@@ -97,6 +102,33 @@ inline std::vector<Bias> grid() {
   return points;
 }
 
+/// The drain and bulk voltages ngspice's load evaluates the device at for a bias.
+///
+/// Its step limiter takes the drain voltage as vgs - (vgs - vds) in floating point,
+/// which at some biases is one unit in the last place off vds, and for a channel
+/// biased the other way takes the bulk-source voltage as the bulk-drain voltage
+/// plus that drain voltage.
+struct Held {
+  double vds;
+  double vbs;
+
+  /// Whether these are the bias's own voltages.
+  [[nodiscard]] bool isThe(const Bias& bias) const noexcept {
+    return vds == bias.vds && vbs == bias.vbs;
+  }
+};
+
+inline Held ngspiceHolds(const Bias& bias) {
+  const double VDS = bias.vgs - (bias.vgs - bias.vds);
+  return {VDS, VDS < 0.0 ? (bias.vbs - bias.vds) + VDS : bias.vbs};
+}
+
+/// The bulk's voltage above the channel's acting drain end (V). A level's body-bias
+/// expression at that end is one at zero and below and another above.
+inline double bulkAboveDrainEnd(double vds, double vbs) noexcept {
+  return vds < 0.0 ? vbs : vbs - vds;
+}
+
 /// ngspice's operating point of the one-transistor circuit at a bias.
 ///
 /// @param pChannel The device is a PMOS.
@@ -147,10 +179,14 @@ inline bool ngspiceAt(NgspiceWrapper& ngspice, bool pChannel, const std::string&
  * @param card The model's `.model` card.
  * @param parameters The same card as a .model parameter list, LEVEL included.
  * @param instance Geometry and temperature of the transistor.
+ * @param acrossZero Relative agreement required of `gmbs` at a bias's own voltages
+ *                   where ngspice holds the device on the other side of zero at the
+ *                   drain end: REL_TOL for a level whose expressions do not change
+ *                   there.
  */
 template <typename Level, typename Device, typename Model>
 void compareCard(const Model& card, const std::string& parameters,
-                 const MosfetSpiceInstance& instance) {
+                 const MosfetSpiceInstance& instance, double acrossZero = REL_TOL) {
   ASSERT_TRUE(NgspiceWrapper::isLibngspiceAvailable()) << "libngspice not available";
   NgspiceWrapper ngspice;
 
@@ -165,8 +201,11 @@ void compareCard(const Model& card, const std::string& parameters,
   Worst von;
   Worst vdsat;
   Worst junctions;
+  Worst gmbsAcross;
   int points = 0;
   int conducting = 0;
+  int moved = 0;
+  int across = 0;
   for (const Bias& bias : grid()) {
     SCOPED_TRACE(testing::Message()
                  << "vgs = " << bias.vgs << ", vds = " << bias.vds << ", vbs = " << bias.vbs);
@@ -178,20 +217,13 @@ void compareCard(const Model& card, const std::string& parameters,
       ++conducting;
     }
 
-    // The junctions at the terminal voltages. The channel at the voltages
-    // ngspice evaluates it at: its step limiter leaves the drain voltage as
-    // vgs - (vgs - vds) in floating point, one unit in the last place off vds
-    // at some biases, and one branch of the model turns on that bit.
-    auto ours = Level::evaluate(SIGN * bias.vds, SIGN * bias.vgs, 0.0, SIGN * bias.vbs, device);
-    const double VGD = bias.vgs - bias.vds;
-    const double VDS = bias.vgs - VGD;
-    ours.reversed = VDS < 0.0;
-    ours.channel = ours.reversed ? Level::channel(VGD, -VDS, bias.vbs - bias.vds, device)
-                                 : Level::channel(bias.vgs, VDS, bias.vbs, device);
-
-    // ngspice reports the device in the N-channel frame: its drain current
-    // is the channel's, signed by its direction, less the drain junction's.
-    const double OUR_ID = (ours.reversed ? -ours.channel.id : ours.channel.id) - ours.ibd;
+    // The device as evaluate() gives it at the voltages ngspice holds it at. ngspice
+    // reports it in the N-channel frame: its drain current is the channel's, signed
+    // by its direction, less the drain junction's.
+    const Held HELD = ngspiceHolds(bias);
+    const auto OURS =
+        Level::evaluate(SIGN * HELD.vds, SIGN * bias.vgs, 0.0, SIGN * HELD.vbs, device);
+    const double OUR_ID = (OURS.reversed ? -OURS.channel.id : OURS.channel.id) - OURS.ibd;
     const auto COMPARE = [](Worst& worst, double value, double expected, const char* what) {
       EXPECT_NEAR(value, expected, REL_TOL * std::abs(expected) + ABS_TOL) << what;
       worst.take(value, expected, REPORT_FLOOR);
@@ -201,13 +233,41 @@ void compareCard(const Model& card, const std::string& parameters,
       worst.take(value, expected, VOLTAGE_REPORT_FLOOR);
     };
     COMPARE(id, OUR_ID, reference.id, "id");
-    COMPARE(gm, ours.channel.gm, reference.gm, "gm");
-    COMPARE(gds, ours.channel.gds, reference.gds, "gds");
-    COMPARE(gmbs, ours.channel.gmbs, reference.gmbs, "gmbs");
-    COMPARE_VOLTAGE(von, SIGN * ours.channel.von, reference.von, "von");
-    COMPARE_VOLTAGE(vdsat, SIGN * ours.channel.vdsat, reference.vdsat, "vdsat");
-    COMPARE(junctions, ours.ibd, reference.ibd, "ibd");
-    COMPARE(junctions, ours.ibs, reference.ibs, "ibs");
+    COMPARE(gm, OURS.channel.gm, reference.gm, "gm");
+    COMPARE(gds, OURS.channel.gds, reference.gds, "gds");
+    COMPARE(gmbs, OURS.channel.gmbs, reference.gmbs, "gmbs");
+    COMPARE_VOLTAGE(von, SIGN * OURS.channel.von, reference.von, "von");
+    COMPARE_VOLTAGE(vdsat, SIGN * OURS.channel.vdsat, reference.vdsat, "vdsat");
+    COMPARE(junctions, OURS.ibd, reference.ibd, "ibd");
+    COMPARE(junctions, OURS.ibs, reference.ibs, "ibs");
+
+    // At the bias's own voltages, where ngspice holds the device at others: the same
+    // to the same tolerance, but for gmbs where the two are on either side of zero at
+    // the drain end.
+    if (!HELD.isThe(bias)) {
+      SCOPED_TRACE("at the bias's own voltages");
+      ++moved;
+      const auto AT =
+          Level::evaluate(SIGN * bias.vds, SIGN * bias.vgs, 0.0, SIGN * bias.vbs, device);
+      const double ID = (AT.reversed ? -AT.channel.id : AT.channel.id) - AT.ibd;
+      COMPARE(id, ID, reference.id, "id");
+      COMPARE(gm, AT.channel.gm, reference.gm, "gm");
+      COMPARE(gds, AT.channel.gds, reference.gds, "gds");
+      if ((bulkAboveDrainEnd(bias.vds, bias.vbs) <= 0.0) ==
+          (bulkAboveDrainEnd(HELD.vds, HELD.vbs) <= 0.0)) {
+        COMPARE(gmbs, AT.channel.gmbs, reference.gmbs, "gmbs");
+      } else {
+        ++across;
+        EXPECT_NEAR(AT.channel.gmbs, reference.gmbs,
+                    acrossZero * std::abs(reference.gmbs) + ABS_TOL)
+            << "gmbs across zero";
+        gmbsAcross.take(AT.channel.gmbs, reference.gmbs, REPORT_FLOOR);
+      }
+      COMPARE_VOLTAGE(von, SIGN * AT.channel.von, reference.von, "von");
+      COMPARE_VOLTAGE(vdsat, SIGN * AT.channel.vdsat, reference.vdsat, "vdsat");
+      COMPARE(junctions, AT.ibd, reference.ibd, "ibd");
+      COMPARE(junctions, AT.ibs, reference.ibs, "ibs");
+    }
   }
 
   fmt::print(".model NM {} ({})  W={} L={} M={} at {:.2f} C\n", card.pChannel ? "PMOS" : "NMOS",
@@ -216,6 +276,9 @@ void compareCard(const Model& card, const std::string& parameters,
              "gds {:.1e}, gmbs {:.1e}, von {:.1e}, vdsat {:.1e}, junctions {:.1e}\n",
              points, conducting, id.relative, gm.relative, gds.relative, gmbs.relative,
              von.relative, vdsat.relative, junctions.relative);
+  fmt::print("  {} of them held by ngspice at other voltages than the bias's, {} across zero "
+             "at the drain end, where gmbs at the bias's own differs by {:.1e}\n",
+             moved, across, gmbsAcross.relative);
 }
 
 } // namespace sim::electronics::algorithms::spice::ngspice::verification

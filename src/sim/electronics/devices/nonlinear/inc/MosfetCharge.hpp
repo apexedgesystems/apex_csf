@@ -14,7 +14,9 @@
  *   - depletionCharge(): the charge and the capacitance of a bulk junction;
  *   - the three overlap capacitances, fixed, in the prepared device.
  *
- * RT-safety: RT-safe (no allocations, pure math).
+ * RT-safety: preparation, evaluation and the stamps are RT-safe (no allocations,
+ *            pure math), with the sparse system's entries declared beforehand.
+ *            declareMosfetGateEntries() may allocate.
  * Thread-safety: Safe (no shared state).
  */
 
@@ -578,6 +580,10 @@ struct MosfetGateEntries {
 /**
  * @brief Add a folded stamp to a sparse system through the device's declared entries.
  *
+ * With terminals on one net, the sums of those terminals' rows and columns go to one
+ * matrix entry, one after another. The stamps that write a folded stamp leave out
+ * what such terminals make nothing of, so no two of its sums only cancel there.
+ *
  * @param mna System the entries were declared in.
  * @param entries The device's entries, from declareMosfetEntries() for these nets.
  * @param gate Its gate row, from declareMosfetGateEntries() for these nets.
@@ -602,18 +608,23 @@ inline void stampMosfetFolded(MnaSystemSparse& mna, const MosfetEntries& entries
   mna.addCurrentInto(bulkNet, folded.amperes[MosfetFoldedStamp::BULK]);
 }
 
-/// The stamp of a step's branches, into a sparse system or a folded stamp.
+/// The stamp of a step's branches, into a sparse system or a folded stamp, leaving out
+/// a branch with both ends on one net.
+/// @tparam Ties MosfetTies, or MosfetNoTies for a device on four nets of its own.
 /// @note RT-safe.
-template <typename System>
-inline void stampMosfetChargeInto(System& mna, const MosfetEntries& entries,
+template <typename System, typename Ties>
+inline void stampMosfetChargeWith(System& mna, const MosfetEntries& entries,
                                   const MosfetGateEntries& gate, NetID drainNet, NetID gateNet,
-                                  NetID sourceNet, NetID bulkNet,
-                                  const MosfetChargeStep& step) noexcept {
+                                  NetID sourceNet, NetID bulkNet, const MosfetChargeStep& step,
+                                  Ties tied) noexcept {
   const auto& E = entries.entry;
   const auto& G = gate.entry;
   // From the gate to one of the other three terminals.
-  const auto FROM_GATE = [&mna, &E, &G, gateNet](const MosfetChargeBranch& branch, std::size_t row,
-                                                 std::size_t column, NetID net) {
+  const auto FROM_GATE = [&](const MosfetChargeBranch& branch, std::size_t row, std::size_t column,
+                             NetID net) {
+    if (tied.same(MosfetEntries::COLUMN_GATE, column)) {
+      return;
+    }
     mna.addToEntry(G[MosfetEntries::COLUMN_GATE], branch.siemens);
     mna.addToEntry(G[column], -branch.siemens);
     mna.addToEntry(E[row][MosfetEntries::COLUMN_GATE], -branch.siemens);
@@ -624,8 +635,11 @@ inline void stampMosfetChargeInto(System& mna, const MosfetEntries& entries,
   FROM_GATE(step.gateDrain, MosfetEntries::ROW_DRAIN, MosfetEntries::COLUMN_DRAIN, drainNet);
   FROM_GATE(step.gateBulk, MosfetEntries::ROW_BULK, MosfetEntries::COLUMN_BULK, bulkNet);
   // From the bulk to a channel end.
-  const auto FROM_BULK = [&mna, &E, bulkNet](const MosfetChargeBranch& branch, std::size_t row,
-                                             std::size_t column, NetID net) {
+  const auto FROM_BULK = [&](const MosfetChargeBranch& branch, std::size_t row, std::size_t column,
+                             NetID net) {
+    if (tied.same(MosfetEntries::COLUMN_BULK, column)) {
+      return;
+    }
     mna.addToEntry(E[MosfetEntries::ROW_BULK][MosfetEntries::COLUMN_BULK], branch.siemens);
     mna.addToEntry(E[MosfetEntries::ROW_BULK][column], -branch.siemens);
     mna.addToEntry(E[row][MosfetEntries::COLUMN_BULK], -branch.siemens);
@@ -634,6 +648,22 @@ inline void stampMosfetChargeInto(System& mna, const MosfetEntries& entries,
   };
   FROM_BULK(step.bulkDrain, MosfetEntries::ROW_DRAIN, MosfetEntries::COLUMN_DRAIN, drainNet);
   FROM_BULK(step.bulkSource, MosfetEntries::ROW_SOURCE, MosfetEntries::COLUMN_SOURCE, sourceNet);
+}
+
+/// The stamp of a step's branches with a device's ties. A device on four nets of its
+/// own takes the stamp compiled without ties: the writes alone.
+/// @note RT-safe.
+template <typename System>
+inline void stampMosfetChargeInto(System& mna, const MosfetEntries& entries,
+                                  const MosfetGateEntries& gate, MosfetTies ties, NetID drainNet,
+                                  NetID gateNet, NetID sourceNet, NetID bulkNet,
+                                  const MosfetChargeStep& step) noexcept {
+  if (ties.none()) {
+    stampMosfetChargeWith(mna, entries, gate, drainNet, gateNet, sourceNet, bulkNet, step,
+                          MosfetNoTies{});
+  } else {
+    stampMosfetChargeWith(mna, entries, gate, drainNet, gateNet, sourceNet, bulkNet, step, ties);
+  }
 }
 
 /**
@@ -650,17 +680,20 @@ inline void stampMosfetCharge(MnaSystemSparse& mna, const MosfetEntries& entries
                               const MosfetGateEntries& gate, NetID drainNet, NetID gateNet,
                               NetID sourceNet, NetID bulkNet,
                               const MosfetChargeStep& step) noexcept {
-  stampMosfetChargeInto(mna, entries, gate, drainNet, gateNet, sourceNet, bulkNet, step);
+  stampMosfetChargeInto(mna, entries, gate, entries.ties, drainNet, gateNet, sourceNet, bulkNet,
+                        step);
 }
 
 /**
  * @brief Add a step's five capacitance branches to a folded stamp.
  * @param folded What the device adds at this iterate, so far.
+ * @param ties The device's terminals on one net: its declared entries' `ties`.
  * @param step The branches, from mosfetChargeStep().
  * @note RT-safe.
  */
-inline void stampMosfetCharge(MosfetFoldedStamp& folded, const MosfetChargeStep& step) noexcept {
-  stampMosfetChargeInto(folded, MosfetFoldedStamp::entries(), foldedMosfetGateEntries(),
+inline void stampMosfetCharge(MosfetFoldedStamp& folded, MosfetTies ties,
+                              const MosfetChargeStep& step) noexcept {
+  stampMosfetChargeInto(folded, MosfetFoldedStamp::entries(), foldedMosfetGateEntries(), ties,
                         MosfetFoldedStamp::DRAIN, MosfetFoldedStamp::GATE,
                         MosfetFoldedStamp::SOURCE, MosfetFoldedStamp::BULK, step);
 }

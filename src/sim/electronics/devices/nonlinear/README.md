@@ -194,12 +194,23 @@ MosfetLevel2::stamp(mna, drain, gate, source, bulk, vd, vg, vs, vb, AT);
 
 `prepare()` does everything that does not depend on the terminal voltages:
 the parameters a card leaves out, their change with temperature and the
-geometry. It refuses a card or geometry that is not a device (`TOX`, `W`,
-`M` or the channel length `L - 2 LD` not positive, `PHI` not positive, `NSUB`
-given at or below the intrinsic concentration) and leaves the device
-untouched. `evaluate()` takes the four terminal voltages of an N- or
-P-channel device, with either channel end acting as the drain. `channel()`
-is the channel alone, for `vds >= 0` in the N-channel frame.
+geometry. It refuses a card, geometry or temperature that is not a device
+and leaves the device untouched:
+
+- `TOX`, `W`, `M` or the channel length `L - 2 LD` not positive, `PHI` not
+  positive, `NSUB` given at or below the intrinsic concentration;
+- the device temperature or `TNOM` not a finite number of kelvins above
+  zero;
+- `PHI` or `PB` not positive at the device temperature (the model takes the
+  root of both, and both fall as the device heats: a `PHI` of 0.65 V is
+  0.32 V at 450 K and below zero at 600 K), or `KP` or the junctions'
+  saturation current not finite there.
+
+The temperature laws are SPICE's, fitted to silicon around room temperature;
+a device far from it is taken as long as those quantities exist. `evaluate()`
+takes the four terminal voltages of an N- or P-channel device, with either
+channel end acting as the drain. `channel()` is the channel alone, for
+`vds >= 0` in the N-channel frame.
 
 What the card's parameters do:
 
@@ -234,19 +245,37 @@ grid crosses body bias from -3 V to 0.3 V, gate voltage from 0 to 5 V and
 drain voltage from -2 to 5 V. At every point the drain current, `gm`, `gds`,
 `gmbs`, the turn-on and saturation voltages and both junction currents agree
 with ngspice's device to 1e-9 of the value and 1e-18 A or S besides (1e-12 V
-for the two voltages), which is what the test allows. The largest
-differences measured, relative to the larger value and to at least 1 pA or
-1 pS:
+for the two voltages), which is what the test allows. What is compared is
+the result of `evaluate()` as it returns it, at the terminal voltages
+ngspice holds the device at. The largest differences measured, relative to
+the larger value and to at least 1 pA or 1 pS:
 
 | Cards                          | Drain current | `gm`, `gds`, `gmbs` |
 | ------------------------------ | ------------- | ------------------- |
 | 14 without a limiting velocity | 7.9e-12       | 7.9e-12             |
-| 2 with `VMAX` and `NFS`        | 4.5e-13       | 2.7e-11             |
+| 2 with `VMAX` and `NFS`        | 2.8e-12       | 2.7e-11             |
 | 1 with `VMAX` and no `NFS`     | 1.4e-08       | 3.3e-08             |
 
 The last row is on a drain current below 0.1 nA and a `gmbs` below 0.1 nS.
 The two models differ there by no more than 1.1e-18 A and S, which is within
 the absolute allowance.
+
+ngspice's step limiter takes the drain voltage as `vgs - (vgs - vds)` in
+floating point, which is one unit in the last place off the grid's at 99 of
+the 320 biases. There the comparison also holds `evaluate()` at the grid's
+own voltages, to the same tolerance, with one exception. At `vgs = 0.8 V`,
+`vds = -2 V`, `vbs = 0` the channel runs the other way with the bulk at its
+drain end's voltage, and ngspice holds the bulk one unit in the last place
+above it. The level's body-bias expression at the drain end is one at zero
+and below and another above, and `gmbs` differs between the two: by 1.2e-4
+to 1.6e-4 of its value on the three cards that combine the short-channel
+and narrow-channel effects, and within the tolerance on the others. Every
+other quantity is the same on both sides. `evaluate()` at the terminal
+voltages themselves gives the value at zero, which is what ngspice reports
+where it holds the bulk at the drain end exactly (`vgs = 1.0 V` at the same
+drain and bulk voltages), and the comparison allows `gmbs` 1e-3 of its
+value at that one bias. `MosfetLevel2_uTest.cpp` holds both sides against
+ngspice's values.
 
 **Behaviour shared with ngspice's device.** The model reproduces these, so
 a result here is the result ngspice gives:
@@ -257,6 +286,11 @@ a result here is the result ngspice gives:
   below the threshold, and the device then carries current there: 35.7 uA at
   `vgs = 0`, `vds = 2 V` on the comparison's card of `VTO = 0.8 V` and
   `VMAX = 5e4`.
+- With `DELTA` the narrow-channel factor is taken against the oxide
+  capacitance of all `M` devices together. The threshold of a device with
+  `M` above 1 is raised less than that of one device of its width, and it
+  carries more than `M` times that device's current. The comparison's card
+  with every effect has an `M` of 2.
 - `gm`, `gds` and `gmbs` are the level's own expressions, and are the slopes
   of the current only in part of the bias range. Against slopes taken
   numerically at random biases:
@@ -269,9 +303,11 @@ a result here is the result ngspice gives:
   | Below the turn-on voltage                                   | `gds`, `gmbs`, and with `VMAX` `gm`, off by up to the value itself |
   | Forward body bias                                           | Off by up to the value itself                                      |
 
-  A Newton solve converges to the current's own operating point whatever
-  the derivatives, in more or fewer iterations; a small-signal result is
-  made of the derivatives as they are.
+  The stamp carries the model's current at each iterate, so a Newton solve
+  that converges has converged to the current's own operating point. The
+  derivatives decide whether and how fast it does: where they are not the
+  current's slopes a solve takes more iterations and may not converge. A
+  small-signal result is made of the derivatives as they are.
 
 #### MosfetLevel3
 
@@ -303,8 +339,12 @@ the rest, which makes it the cheaper of the two and the one usually
 extracted for channels near a micron. `prepare()` refuses a card or geometry
 that is not a device (`TOX`, `M`, the channel length `L - 2 LD + XL` or the
 channel width `W - 2 WD + XW` not positive, `PHI` not positive, `NSUB` given
-at or below the intrinsic concentration at `TNOM`). Both levels evaluate to
-the same `MosfetOperatingPoint` and stamp through the same function
+at or below the intrinsic concentration at `TNOM`) and a temperature that is
+not one, as level 2 does: the device temperature or `TNOM` not a finite
+number of kelvins above zero, `PHI` not positive at the device temperature,
+`KP` or the junctions' saturation current not finite there. Both levels
+evaluate to the same `MosfetOperatingPoint` and stamp through the same
+function
 (`MosfetOperatingPoint.hpp`).
 
 `stampMosfetOperatingPoint` has two forms. Into a dense `MnaSystem` it
@@ -312,14 +352,24 @@ stamps by net. Into an `MnaSystemSparse` it stamps through a
 `MosfetEntries`, the twelve matrix entries `declareMosfetEntries` declares
 once for a device's four nets, with one indexed add per term and no sorting
 at assembly. Both carry the same currents, and both hold with terminals on
-one net or on ground: a junction whose two ends are one net carries nothing.
+one net or on ground. A branch whose two ends are one net carries nothing,
+and a term controlled by the voltage between two terminals on one net is
+zero: the channel with the drain on the source, what the gate or the bulk
+controls from the acting source's net, the substrate current with the bulk
+on the acting drain, a junction or a capacitance between tied terminals.
+None of these is written, so a device adds to an entry what it carries and
+never two values that only cancel, which beside a small entry would leave
+the rounding of the large ones. `declareMosfetEntries` records the ties
+(`MosfetEntries::ties`, a `MosfetTies`), and a device on four nets of its
+own stamps by the path compiled without them.
 
 A `MosfetFoldedStamp` is everything one device adds to a sparse system at
 an iterate, summed: a value for each of the sixteen entries of its four
 rows and a current into each of its four nets. `stampMosfetOperatingPoint`
 and `stampMosfetCharge` each have a form that adds to one in place of a
-system, and `stampMosfetFolded()` adds the sums to a
-system through the device's declared entries. A device whose linearization
+system, given the device's ties so that the same terms are left out, and
+`stampMosfetFolded()` adds the sums to a system through the device's
+declared entries. A device whose linearization
 and charge step hold over several iterates is summed once and added at
 each, twenty adds an iterate. The system solves to the same voltages
 either way, to rounding: the sums are the same terms added in another
@@ -439,9 +489,13 @@ same tightened tolerances. The cards cover the electrical and the process
 parameters, each effect alone, the effects together, a channel shortened
 past half its length, both channel types and three temperatures. At every
 point the drain current, `gm`, `gds`, `gmbs`, the turn-on and saturation
-voltages and both junction currents agree with ngspice's device to 1e-9
-relative, which the test requires. The largest differences measured,
-relative to the larger value and to at least 1 pA, 1 pS or 1 mV:
+voltages and both junction currents agree with ngspice's device to 1e-9 of
+the value and 1e-18 A or S besides (1e-12 V for the two voltages), which is
+what the test allows: of `evaluate()` as it returns it, at the terminal
+voltages ngspice holds the device at and, at the 99 biases where those are
+one unit in the last place off the grid's, at the grid's own as well, with
+no bias excepted. The largest differences measured, relative to the larger
+value and to at least 1 pA, 1 pS or 1 mV:
 
 | Quantity                        | Largest difference |
 | ------------------------------- | ------------------ |
@@ -555,7 +609,8 @@ ZenerDiode::stamp(mna, anode, cathode, /*vDiode=*/-5.5, params);
   allocation.
 - `prepare()`, `channel()`, `evaluate()` and `stamp()` of `MosfetLevel2`
   and `MosfetLevel3`.
-- `stampMosfetOperatingPoint` in its forms, and `stampMosfetFolded`.
+- `stampMosfetOperatingPoint` in its forms, and `stampMosfetFolded`, through
+  entries declared beforehand.
 - `prepareMosfetCharge`, `meyerCapacitances`, `gateCapacitancesAt`,
   `depletionCharge`, `mosfetChargeStateAt`, `mosfetChargeStep` and
   `stampMosfetCharge`.

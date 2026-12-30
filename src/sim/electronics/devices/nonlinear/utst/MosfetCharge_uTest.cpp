@@ -870,8 +870,8 @@ TEST(MosfetChargeTest, FoldedStampSolvesLikeTheStampsItSums) {
             declareMosfetGateEntries(summed, w.drain, w.gate, w.source, w.bulk);
         LOAD(summed);
         MosfetFoldedStamp folded;
-        stampMosfetOperatingPoint(folded, AT[0], AT[1], AT[2], AT[3], at);
-        stampMosfetCharge(folded, step);
+        stampMosfetOperatingPoint(folded, ENTRIES.ties, AT[0], AT[1], AT[2], AT[3], at);
+        stampMosfetCharge(folded, ENTRIES.ties, step);
         stampMosfetFolded(summed, ENTRIES, GATE_ROW, w.drain, w.gate, w.source, w.bulk, folded);
         ASSERT_TRUE(summed.factorize());
         const auto SUMMED = summed.solve();
@@ -887,6 +887,127 @@ TEST(MosfetChargeTest, FoldedStampSolvesLikeTheStampsItSums) {
         EXPECT_GT(moved, 1.0e-3);
       }
     }
+  }
+}
+
+/* ----------------------------- Terminals on one net ----------------------------- */
+
+namespace {
+
+/** @brief A device with two terminals on net 2 and the branch between them. */
+struct Tie {
+  const char* name;
+  std::array<NetID, 4> nets; // Drain, gate, source, bulk.
+  MosfetChargeBranch MosfetChargeStep::* between;
+};
+
+const std::array<Tie, 5> TIES = {
+    Tie{"gate on source", {1, 2, 2, 3}, &MosfetChargeStep::gateSource},
+    Tie{"gate on drain", {2, 2, 1, 3}, &MosfetChargeStep::gateDrain},
+    Tie{"gate on bulk", {1, 2, 3, 2}, &MosfetChargeStep::gateBulk},
+    Tie{"bulk on drain", {2, 1, 3, 2}, &MosfetChargeStep::bulkDrain},
+    Tie{"bulk on source", {1, 3, 2, 2}, &MosfetChargeStep::bulkSource}};
+
+enum class Route { NOTHING, DIRECT, FOLDED };
+
+/**
+ * @brief Voltages of nets 1 to 3, each with @p load siemens to ground and @p load amperes
+ *        into it through the entries the device shares, and a step's branches stamped
+ *        by a route.
+ */
+std::array<double, 3> tiedSolve(const std::array<NetID, 4>& nets, double load,
+                                const MosfetChargeStep& step, Route route) {
+  MnaSystemSparse mna(4);
+  const MosfetEntries ENTRIES = declareMosfetEntries(mna, nets[0], nets[1], nets[2], nets[3]);
+  const MosfetGateEntries GATE_ROW =
+      declareMosfetGateEntries(mna, nets[0], nets[1], nets[2], nets[3]);
+  for (NetID net = 1; net < 4; ++net) {
+    mna.addConductance(mna.declareConductance(net, 0), load);
+    mna.addCurrentInto(net, load);
+  }
+  if (route == Route::DIRECT) {
+    stampMosfetCharge(mna, ENTRIES, GATE_ROW, nets[0], nets[1], nets[2], nets[3], step);
+  } else if (route == Route::FOLDED) {
+    MosfetFoldedStamp folded;
+    stampMosfetCharge(folded, ENTRIES.ties, step);
+    stampMosfetFolded(mna, ENTRIES, GATE_ROW, nets[0], nets[1], nets[2], nets[3], folded);
+  }
+  if (!mna.factorize()) {
+    ADD_FAILURE() << "not factorized";
+    return {};
+  }
+  const auto RESULT = mna.solve();
+  if (!RESULT.success || RESULT.nodeVoltages.size() < 4) {
+    ADD_FAILURE() << "not solved";
+    return {};
+  }
+  return {RESULT.nodeVoltages[1], RESULT.nodeVoltages[2], RESULT.nodeVoltages[3]};
+}
+
+} // namespace
+
+/**
+ * @test A branch between two terminals on one net adds nothing to the system. Each of the
+ *       five branches, with its ends on a net that has a picosiemens to ground and a
+ *       picoampere into it, leaves every net at the volt it has without the device, bit
+ *       for bit: stamped through the entries and folded, at 100 S and at 16384 S, with
+ *       3 A through it.
+ */
+TEST(MosfetChargeTest, BranchBetweenTerminalsOnOneNetAddsNothing) {
+  constexpr double LOAD = 1.0e-12;
+  for (const Tie& tie : TIES) {
+    SCOPED_TRACE(tie.name);
+    const auto WITHOUT = tiedSolve(tie.nets, LOAD, {}, Route::NOTHING);
+    for (const double SIEMENS : {100.0, 16384.0}) {
+      MosfetChargeStep step;
+      step.*tie.between = {SIEMENS, 3.0};
+      for (const Route ROUTE : {Route::DIRECT, Route::FOLDED}) {
+        SCOPED_TRACE(ROUTE == Route::DIRECT ? "through the entries" : "folded");
+        const auto WITH = tiedSolve(tie.nets, LOAD, step, ROUTE);
+        for (std::size_t k = 0; k < 3; ++k) {
+          EXPECT_EQ(WITH[k], WITHOUT[k]) << SIEMENS << " S, net " << k + 1;
+          EXPECT_DOUBLE_EQ(WITHOUT[k], 1.0);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * @test A branch between two terminals on one net is left out and the other four stay,
+ *       conductances and currents. With the tied branch at a million siemens and 5 A
+ *       beside millisiemens, the system solves as with that branch zero, bit for bit,
+ *       through the entries and folded, and the two routes agree. The four move a net
+ *       by a millivolt at least.
+ */
+TEST(MosfetChargeTest, BranchesBesideATiedOneStay) {
+  constexpr double LOAD = 1.0e-6;
+  for (const Tie& tie : TIES) {
+    SCOPED_TRACE(tie.name);
+    MosfetChargeStep others;
+    others.gateSource = {1.0e-3, 2.0e-4};
+    others.gateDrain = {3.0e-3, -5.0e-4};
+    others.gateBulk = {7.0e-4, 1.1e-4};
+    others.bulkDrain = {1.3e-3, -1.7e-4};
+    others.bulkSource = {1.9e-3, 2.3e-4};
+    others.*tie.between = {};
+    MosfetChargeStep step = others;
+    step.*tie.between = {1.0e6, 5.0};
+
+    const auto WITHOUT = tiedSolve(tie.nets, LOAD, {}, Route::NOTHING);
+    const auto EXPECTED = tiedSolve(tie.nets, LOAD, others, Route::DIRECT);
+    const auto EXPECTED_FOLDED = tiedSolve(tie.nets, LOAD, others, Route::FOLDED);
+    const auto DIRECT = tiedSolve(tie.nets, LOAD, step, Route::DIRECT);
+    const auto FOLDED = tiedSolve(tie.nets, LOAD, step, Route::FOLDED);
+    double moved = 0.0;
+    for (std::size_t k = 0; k < 3; ++k) {
+      EXPECT_EQ(DIRECT[k], EXPECTED[k]) << "through the entries, net " << k + 1;
+      EXPECT_EQ(FOLDED[k], EXPECTED_FOLDED[k]) << "folded, net " << k + 1;
+      EXPECT_NEAR(EXPECTED_FOLDED[k], EXPECTED[k], 1.0e-9 * std::abs(EXPECTED[k]))
+          << "net " << k + 1;
+      moved = std::max(moved, std::abs(EXPECTED[k] - WITHOUT[k]));
+    }
+    EXPECT_GT(moved, 1.0e-3);
   }
 }
 
