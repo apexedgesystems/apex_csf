@@ -249,15 +249,6 @@ std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes,
 /// One batch of events being told. A callback may enter processEvents() again, so the
 /// batches form a stack, each on the frame of its call.
 struct TcpSocketServer::Pass {
-  Pass(TcpSocketServer& of, epoll_event* batch, int batchCount)
-      : server(of), events(batch), count(batchCount), outer(of.pass_) {
-    server.pass_ = this;
-  }
-  Pass(const Pass&) = delete;
-  Pass& operator=(const Pass&) = delete;
-  ~Pass() { server.pass_ = outer; }
-
-  TcpSocketServer& server;
   epoll_event* const events;
   const int count;
   Pass* const outer;
@@ -265,17 +256,27 @@ struct TcpSocketServer::Pass {
 
 /// A client whose closed callback is running, on the frame of the close that called it.
 struct TcpSocketServer::Closing {
-  Closing(TcpSocketServer& of, int clientfd) : server(of), fd(clientfd), outer(of.closing_) {
-    server.closing_ = this;
-  }
-  Closing(const Closing&) = delete;
-  Closing& operator=(const Closing&) = delete;
-  ~Closing() { server.closing_ = outer; }
-
-  TcpSocketServer& server;
   const int fd;
   Closing* const outer;
 };
+
+namespace {
+
+/// Keeps a node at the head of one of the server's stacks for a scope. The head goes back
+/// to the node beneath when the scope ends, by a return or by a callback's exception.
+template <typename Node> class Pushed {
+public:
+  Pushed(Node*& head, Node& node) : head_(head), outer_(node.outer) { head = &node; }
+  Pushed(const Pushed&) = delete;
+  Pushed& operator=(const Pushed&) = delete;
+  ~Pushed() { head_ = outer_; }
+
+private:
+  Node*& head_;
+  Node* const outer_;
+};
+
+} // namespace
 
 void TcpSocketServer::closeConnection(int clientfd) {
   // A number that is no client is not this server's to close: it may be a client closed
@@ -296,7 +297,8 @@ void TcpSocketServer::closeConnection(int clientfd) {
   // The callback runs before the cleanup, for final reads and inspection, and without the
   // mutex.
   if (onConnectionClosed_) {
-    const Closing UNDER_WAY(*this, clientfd);
+    Closing underWay{clientfd, closing_};
+    const Pushed<Closing> PUSHED(closing_, underWay);
     onConnectionClosed_(clientfd);
   }
   {
@@ -337,7 +339,8 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
 
   // closeConnection() reaches the events of this pass through this for as long as the pass
   // lasts.
-  const Pass PASS(*this, events.data(), nfds);
+  Pass pass{events.data(), nfds, pass_};
+  const Pushed<Pass> PUSHED(pass_, pass);
 
   for (int i = 0; i < nfds; ++i) {
     const int FD = events[i].data.fd;
