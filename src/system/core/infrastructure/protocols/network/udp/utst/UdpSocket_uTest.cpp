@@ -3,7 +3,8 @@
  * @brief Unit tests for the UDP socket server and UDP socket client.
  *
  * These tests verify that the UDP server correctly echoes datagrams sent from a UDP client.
- * We cover CONNECTED single echo, CONNECTED multiple clients, and UNCONNECTED mode.
+ * We cover CONNECTED single echo, CONNECTED multiple clients, a CONNECTED client's
+ * hold on its local port, and UNCONNECTED mode.
  */
 
 #include "src/utilities/compatibility/inc/compat_span.hpp" // apex::compat::bytes_span
@@ -15,11 +16,15 @@
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <netdb.h>
+#include <optional>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using apex::protocols::udp::UDP_CLIENT_SUCCESS;
@@ -229,6 +234,57 @@ TEST(UdpSocketServerClientTest, MultipleClients) {
   ioExit = true;
   server.stop();
   ioThread.join();
+}
+
+/**
+ * @test UdpSocketServerClientTest.ConnectedClientKeepsItsLocalPort
+ * @brief No other socket can take a CONNECTED client's local port.
+ *
+ * connect() chooses the port. Were the client to allow address reuse, Linux
+ * could give a second such client the same port, and the replies to both
+ * would reach only one of them. The case reads the client's port at the
+ * server and requires a bind to it, with address reuse allowed, to be refused.
+ */
+TEST(UdpSocketServerClientTest, ConnectedClientKeepsItsLocalPort) {
+  const std::string IP = "127.0.0.1";
+  const std::string PORT = "9105";
+
+  UdpSocketServer server(IP, PORT);
+  std::string srvError;
+  ASSERT_EQ(server.init(srvError), UDP_SERVER_SUCCESS) << srvError;
+
+  UdpSocketClient client(IP, PORT);
+  std::string cliError;
+  ASSERT_EQ(client.init(UdpSocketMode::CONNECTED, cliError), UDP_CLIENT_SUCCESS) << cliError;
+
+  std::array<uint8_t, 2> payload = {0x5A, 0xA5};
+  std::string writeErr;
+  ASSERT_EQ(client.write(apex::compat::bytes_span(payload.data(), payload.size()), 0, writeErr),
+            static_cast<ssize_t>(payload.size()))
+      << writeErr;
+
+  std::array<uint8_t, 64> buffer{};
+  UdpSocketServer::RecvInfo from{};
+  const ssize_t NREAD = pollUntil(
+      [&]() {
+        return server.read(apex::compat::bytes_span(buffer.data(), buffer.size()), from,
+                           std::nullopt);
+      },
+      std::chrono::milliseconds(500));
+  ASSERT_EQ(NREAD, static_cast<ssize_t>(payload.size()));
+  ASSERT_EQ(from.addr.ss_family, AF_INET);
+
+  const int OTHER = ::socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_GE(OTHER, 0);
+  const int ON = 1;
+  ASSERT_EQ(::setsockopt(OTHER, SOL_SOCKET, SO_REUSEADDR, &ON, sizeof(ON)), 0);
+  errno = 0;
+  const int BOUND =
+      ::bind(OTHER, reinterpret_cast<const struct sockaddr*>(&from.addr), from.addrLen);
+  const int BIND_ERRNO = errno;
+  ::close(OTHER);
+  EXPECT_EQ(BOUND, -1);
+  EXPECT_EQ(BIND_ERRNO, EADDRINUSE);
 }
 
 /**

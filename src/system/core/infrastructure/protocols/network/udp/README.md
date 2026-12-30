@@ -57,6 +57,11 @@ High-performance, datagram-oriented UDP socket implementation with epoll-based e
 | **CONNECTED**   | Single peer, frequent messages       | `read()` / `write()`       |
 | **UNCONNECTED** | Multiple peers, broadcast, multicast | `readFrom()` / `writeTo()` |
 
+A CONNECTED client's local port is its own: the client sets `SO_REUSEADDR`
+only when it binds, in UNCONNECTED mode. Linux may give two connected UDP
+sockets that both allow address reuse the same local port, and the replies to
+both then reach only one of them.
+
 ### UDP vs TCP vs Unix
 
 | Aspect             | UDP         | TCP                    | Unix Socket     |
@@ -351,7 +356,7 @@ while (true) {
 
 | Directory | Type | Tests | Runs with `make test` |
 | --------- | ---- | ----- | --------------------- |
-| `utst/`   | Unit | 5     | Yes                   |
+| `utst/`   | Unit | 13    | Yes                   |
 | `ptst/`   | Perf | 6     | No (manual)           |
 
 ### Test Requirements
