@@ -314,12 +314,12 @@ entry that begins with **Breaking:**.
   a build on a bare host needs toolkeeper installed, and sccache named in
   `CMAKE_<LANG>_COMPILER_LAUNCHER`.
   ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
-- The format tools, their versions and the commit hook are stated in
-  `toolkeeper.toml` and run by toolkeeper in place of pre-commit. `make format`,
-  `make format-check` and `make PRE_COMMIT_INSTALL=yes prep` keep their names;
-  a check no longer rewrites files or downloads tools, and `PC_SCOPE` is
-  removed. `apex.lint` is built from `docker/toolkeeper.Dockerfile`, which
-  toolkeeper writes.
+- **Breaking:** The format tools, their versions and the commit hook are
+  stated in `toolkeeper.toml` and run by toolkeeper in place of pre-commit;
+  `PC_SCOPE` is removed, and `make format-check` reports without rewriting a
+  file. Drop `PC_SCOPE` from commands, since the tools read every file the
+  manifest includes, and in a checkout that has the old hook run
+  `make PRE_COMMIT_INSTALL=yes prep` again, which replaces it.
   ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes

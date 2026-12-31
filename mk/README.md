@@ -458,4 +458,5 @@ make PRE_COMMIT_INSTALL=yes prep
 The hook runs where it was installed. In the dev container it calls the
 container's toolkeeper. On a host without toolkeeper the same command installs
 a hook that runs the tools in the lint image, so commits on the host need
-docker and none of the tools.
+docker and none of the tools. A hook that pre-commit wrote is replaced; any
+other hook already there stops the command, and is left as it is.
