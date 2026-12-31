@@ -77,6 +77,7 @@ Configure-only variants available: `configure-jetson`, `configure-rpi`, etc.
 | `make format-check` | Check formatting without fixing                        |
 | `make coverage`     | Generate code coverage report                          |
 | `make static`       | Run static analysis (clang-tidy)                       |
+| `make lint-iwyu`    | Print include advice (include-what-you-use)            |
 | `make asan`         | Build and test with AddressSanitizer                   |
 | `make tsan`         | Build and test with ThreadSanitizer                    |
 | `make ubsan`        | Build and test with UndefinedBehaviorSanitizer         |

@@ -25,16 +25,10 @@ format-check:
 	$(call log,format,Checking formatting (no fixes))
 	@toolkeeper run --tier format
 
-# Run include-what-you-use analysis (requires build dir, invoked manually)
-lint-iwyu:
-	$(call log,format,Running include-what-you-use)
-	@command -v iwyu_tool.py >/dev/null 2>&1 || { echo "iwyu_tool.py not found, skipping"; exit 0; }; \
-	  iwyu_tool.py -p "$(BUILD_DIR)" --max-threads=0 --quiet
-
 # ------------------------------------------------------------------------------
 # Phony Declarations
 # ------------------------------------------------------------------------------
 
-.PHONY: format format-check lint-iwyu
+.PHONY: format format-check
 
 endif  # FORMAT_MK_GUARD

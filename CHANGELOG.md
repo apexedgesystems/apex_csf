@@ -564,6 +564,9 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- `make lint-iwyu` runs include-what-you-use on the static preset's compile
+  database and prints its advice.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - The gitleaks binary in the lint and dev images is owned by root.
   ([#202](https://github.com/apexedgesystems/apex_csf/pull/202))
 - Firmware releases fail when the build produces no firmware image.
