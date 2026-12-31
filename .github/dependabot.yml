@@ -50,6 +50,14 @@ updates:
     directories:
       - /docker
       - /docker/dev
+    # docker/toolkeeper.Dockerfile is written by `toolkeeper image` from
+    # toolkeeper.toml and checked against it by the lint job: its versions
+    # move in the manifest, by hand. The file is named from the listed
+    # directory and from the repository root, since the reference states the
+    # base of a pattern for `directory` alone.
+    exclude-paths:
+      - toolkeeper.Dockerfile
+      - docker/toolkeeper.Dockerfile
     schedule:
       interval: weekly
     # Wait out newly published versions: a fresh release can be malicious or

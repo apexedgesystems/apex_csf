@@ -57,21 +57,32 @@ layer). Dev images extend `apex.base` (CPU-derived) or `apex.dev.cuda`
 
 Includes: LLVM toolchain, formatters (clang-format, black, shfmt, hadolint),
 math/crypto libraries (OpenBLAS, LAPACK, SuiteSparse, OpenSSL), Doxygen, UPX,
-FlameGraph, google-perftools, bpftrace.
+FlameGraph, google-perftools, bpftrace. The tools `toolkeeper.toml` names
+(ccache, UPX, Doxygen, clang-tidy, llvm-cov and the formatters among them)
+are installed by what toolkeeper writes, not by a line of
+`docker/base.Dockerfile`.
 
 ### CI Tiers
 
-Two more targets of `docker/base.Dockerfile`, each carrying only what its
-jobs run:
+Two more images, each carrying only what its jobs run. `apex.build-base` is
+a target of `docker/base.Dockerfile`; `apex.lint` is built from
+`docker/toolkeeper.Dockerfile`, which toolkeeper writes from
+`toolkeeper.toml`. That file names each image it starts or copies from by
+the digest `toolkeeper.lock` holds; `toolkeeper image --lock` asks the
+registries again and writes both:
 
-| Image             | Base         | Description                                                                                                                      |
-| ----------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `apex.build-base` | Ubuntu 24.04 | Compile, link and test: the toolchain and the baked dependencies, offline. The builders inherit it.                              |
-| `apex.lint`       | Ubuntu 24.04 | `make format-check` and `make gitleaks`: pre-commit, the tools its hooks call, gitleaks. No C++ or CUDA compiler stack, no bake. |
+| Image             | Base         | Description                                                                                                                        |
+| ----------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `apex.build-base` | Ubuntu 24.04 | Compile, link and test: the toolchain and the baked dependencies, offline. The builders inherit it.                                |
+| `apex.lint`       | Ubuntu 24.04 | `make format-check` and `make gitleaks`: toolkeeper and the tools `toolkeeper.toml` names. No C++ or CUDA compiler stack, no bake. |
 
-`apex.base` copies its format tools from the lint target, so a dev shell and
-the CI lint job format with the same files. Build one with
-`docker compose build build-base` or `docker compose build lint`.
+`docker/toolkeeper.Dockerfile` has two parts, and the base images take
+both from it. Its stage `build` holds toolkeeper, its CMake package and what
+the build calls (the `build-tools` service): `apex.build-base` copies it and
+installs the compiler cache and llvm-cov from it, `apex.base` Doxygen and
+clang-tidy as well. `apex.base` also copies its format tools from the lint
+image, so a dev shell and the CI lint job format with the same files. Build
+one with `docker compose build build-base` or `docker compose build lint`.
 
 ### Development Shells
 

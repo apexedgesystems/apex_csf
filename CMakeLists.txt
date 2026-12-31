@@ -30,6 +30,14 @@ project(
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 
+# The tools the build calls: toolkeeper.toml names each and its version, the
+# images install them, and toolkeeper's package gives the functions that call
+# them (toolkeeper_ccache, toolkeeper_sanitizers, toolkeeper_upx, ...). The
+# package is the build machine's, so a cross toolchain's sysroot is not where
+# to look for it.
+find_package(Toolkeeper REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+toolkeeper_init()
+
 # Build-tier classification (hosted / cross-linux / baremetal / rtos)
 include(apex/Tiers)
 
@@ -118,6 +126,7 @@ endif ()
 # ------------------------------------------------------------------------------
 option(PROJECT_BUILD_DOCS "Enable Doxygen doc targets" ON)
 option(ENABLE_UPX "Create UPX-compressed copies" ON)
+option(UPX_COMPRESS_SHARED "Allow UPX on shared libraries" OFF)
 option(ENABLE_CLANG_TIDY "Enable clang-tidy integration" OFF)
 option(APEX_BUILD_TOOLS "Build CLI tools (Rust, Python, Shell)" ON)
 
@@ -212,14 +221,11 @@ endif ()
 # ------------------------------------------------------------------------------
 # Sanitizers
 # ------------------------------------------------------------------------------
-# Sanitizers compose as a set: asan -> address, tsan -> thread, ubsan ->
-# undefined, rtsan -> realtime. undefined combines with any of the others; the
-# illegal pairs are address+thread and realtime+(address|thread), since those
-# runtimes use conflicting shadow-memory / interception models. So build the
-# -fsanitize argument from the requested set and validate the illegal pairs,
-# rather than enumerating combinations.
-#
-# SANITIZER accepts a ; or , separated list, e.g. "asan" or "asan,ubsan".
+# SANITIZER accepts a ; or , separated list, e.g. "asan" or "asan,ubsan": asan
+# -> address, tsan -> thread, ubsan -> undefined, rtsan -> realtime. Which of
+# them combine is the compiler's to say (undefined goes with any other;
+# address with thread, and realtime with either, do not), and a finding ends
+# the process. Native builds only: the runtimes are the host's.
 set(SANITIZER
     ""
     CACHE STRING "Sanitizers: ; or , separated list of asan | tsan | ubsan | rtsan"
@@ -229,54 +235,7 @@ if (SANITIZER
     AND NOT CMAKE_CROSSCOMPILING
     AND NOT APEX_PLATFORM_BAREMETAL
 )
-  string(REPLACE "," ";" _san_req "${SANITIZER}")
-  list(REMOVE_DUPLICATES _san_req)
-
-  # Map each requested sanitizer to its -fsanitize check name.
-  set(_san_checks "")
-  foreach (_s IN LISTS _san_req)
-    if (_s STREQUAL "asan")
-      list(APPEND _san_checks address)
-    elseif (_s STREQUAL "tsan")
-      list(APPEND _san_checks thread)
-    elseif (_s STREQUAL "ubsan")
-      list(APPEND _san_checks undefined)
-    elseif (_s STREQUAL "rtsan")
-      list(APPEND _san_checks realtime)
-    else ()
-      message(FATAL_ERROR "SANITIZER: unknown '${_s}' (expected asan, tsan, ubsan, or rtsan)")
-    endif ()
-  endforeach ()
-
-  if ("address" IN_LIST _san_checks AND "thread" IN_LIST _san_checks)
-    message(FATAL_ERROR "SANITIZER: asan and tsan are mutually exclusive")
-  endif ()
-
-  # RTSan instruments via function interception that conflicts with the
-  # asan/tsan shadow-memory runtimes; keep it in its own build.
-  if ("realtime" IN_LIST _san_checks AND ("address" IN_LIST _san_checks OR "thread" IN_LIST
-                                                                           _san_checks)
-  )
-    message(FATAL_ERROR "SANITIZER: rtsan cannot combine with asan or tsan")
-  endif ()
-
-  list(JOIN _san_checks "," _san_fsanitize)
-  set(_san_flags "-fsanitize=${_san_fsanitize}")
-
-  # Frame pointers keep stack traces readable under AddressSanitizer.
-  if ("address" IN_LIST _san_checks)
-    list(APPEND _san_flags -fno-omit-frame-pointer)
-  endif ()
-
-  # UBSan gates: undefined behavior aborts (and fails the test) instead of
-  # logging and continuing.
-  if ("undefined" IN_LIST _san_checks)
-    list(APPEND _san_flags -fno-sanitize-recover=undefined)
-  endif ()
-
-  add_compile_options(${_san_flags})
-  add_link_options(${_san_flags})
-  message(STATUS "[Sanitizer] -fsanitize=${_san_fsanitize}")
+  toolkeeper_sanitizers(${SANITIZER})
 endif ()
 
 # ------------------------------------------------------------------------------
@@ -368,13 +327,10 @@ include_directories("${PROJECT_SOURCE_DIR}")
 # ------------------------------------------------------------------------------
 # clang-tidy
 # ------------------------------------------------------------------------------
+# Beside each C++ compile of the targets made from here on: the project's own,
+# since the dependencies were configured above.
 if (ENABLE_CLANG_TIDY)
-  find_program(CLANG_TIDY_EXE NAMES clang-tidy)
-  if (CLANG_TIDY_EXE)
-    set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
-  else ()
-    message(WARNING "ENABLE_CLANG_TIDY=ON but clang-tidy not found")
-  endif ()
+  toolkeeper_clang_tidy(LANGUAGES CXX)
 endif ()
 
 # ------------------------------------------------------------------------------

@@ -20,7 +20,16 @@ RUN --mount=target=/src true
 RUN --mount=type=cache,target=/var/cache/fixture \
     --mount=type=bind,source=fixture/mounted.bin,target=/tmp/mounted.bin \
     true
-COPY <<END /tmp/inline.txt
+# A here-document that is not a word of its own with a plain name, one after
+# ONBUILD and one in a RUN. Their bodies are read as lines of no known
+# instruction.
+COPY <<END.txt /tmp/inline.txt
+inline
+END.txt
+
+COPY 3<<END /tmp/inline.txt
+
+ONBUILD COPY <<END /tmp/inline.txt
 inline
 END
 

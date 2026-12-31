@@ -31,10 +31,8 @@ include(apex/Coverage)
 # Testing infrastructure
 include(apex/Testing)
 
-# Documentation (Doxygen), UPX compression, clang-tidy for CUDA
+# Documentation (Doxygen)
 include(apex/Docs)
-include(apex/Upx)
-include(apex/ClangTidy)
 
 # Data definitions (struct dictionaries for C2)
 include(apex/DataDefinitions)

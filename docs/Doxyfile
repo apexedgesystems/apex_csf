@@ -1,9 +1,10 @@
-PROJECT_NAME           = @LIB_NAME@
-OUTPUT_DIRECTORY       = @DOCS_DIR@
-HTML_OUTPUT            = .
+# The settings every library's documentation shares. cmake/apex/Docs.cmake
+# gives each library its own through toolkeeper_doxygen(): the name, the
+# input directories, the main page, the output directory, the theme's style
+# sheets and the other libraries' tag files. Doxygen runs in this file's
+# directory, where a relative path here leads.
 
-INPUT                  = @SRC_DIR@ @INC_DIR@ @TST_DIR@ @DOCS_SRC_DIR@ @TOOLS_DIR@ @TEMPLATES_DIR@ @EXTRA_DIRS@ @README_FILE@
-USE_MDFILE_AS_MAINPAGE = @README_FILE@
+HTML_OUTPUT            = .
 
 RECURSIVE              = YES
 
@@ -18,8 +19,6 @@ MARKDOWN_ID_STYLE      = GITHUB
 DISABLE_INDEX          = NO
 FULL_SIDEBAR           = NO
 HTML_COLORSTYLE        = LIGHT
-HTML_EXTRA_STYLESHEET  = @DOXYGEN_AWESOME_CSS_DIR@/doxygen-awesome.css \
-                         @DOXYGEN_AWESOME_CSS_DIR@/doxygen-awesome-sidebar-only.css
 
 EXTRACT_ALL            = YES
 EXTRACT_PRIVATE        = YES
@@ -34,12 +33,9 @@ HAVE_DOT               = YES
 DOT_IMAGE_FORMAT       = png
 DOT_GRAPH_MAX_NODES    = 100
 
-STRIP_FROM_PATH        = @CMAKE_SOURCE_DIR@
+# The repository's root.
+STRIP_FROM_PATH        = ..
 
 QUIET                  = YES
-WARN_IF_DOC_ERROR      = @WARN_IF_DOC_ERROR@
 
 FILE_PATTERNS          = *.cpp *.hpp *.tpp *.cu *.cuh *.md
-GENERATE_HTML          = @GENERATE_HTML@
-GENERATE_TAGFILE       = @GENERATE_TAGFILE_VALUE@
-TAGFILES               = @TAGFILES_LIST@

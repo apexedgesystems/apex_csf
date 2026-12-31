@@ -70,6 +70,8 @@ sh                      | tools/build/sh/package-tools.sh
 # --- the gate images' own definition: every job rebuilds its image -------------
 cpp rust_build rust_ops rust_analysis py sh images | docker/base.Dockerfile
 cpp rust_build rust_ops rust_analysis py sh images | docker/dev/cuda.Dockerfile
+# The lint image's own definition, which the base file's dev stage copies from.
+cpp rust_build rust_ops rust_analysis py sh images | docker/toolkeeper.Dockerfile
 cpp rust_build rust_ops rust_analysis py sh images | docker-compose.yml
 # How CI rebuilds them: the registry-cache overlay and the image setup action.
 cpp rust_build rust_ops rust_analysis py sh images | docker-compose.ci-cache.yml
@@ -242,10 +244,39 @@ cpp rust_build rust_ops rust_analysis py sh | -
 # A space outside ASCII does not end a flag for docker (an em space here), so
 # the --from after it is part of the flag before it.
 @reader refused:2       | FROM scratch AS bakes\nCOPY --exclude=x\xe2\x80\x83--from=y a.bin /tmp/\n
-# A --from that names nothing takes from the repository; a here-document is
-# refused whatever comes before it.
+# A --from that names nothing takes from the repository.
 @reader bakes:a.bin     | FROM scratch AS bakes\nCOPY --from= a.bin /tmp/\n
-@reader refused:4       | FROM scratch AS other\nCOPY a.bin /a.bin\nFROM scratch\nCOPY --from=other <<END /tmp/inline.txt\nFROM scratch AS bakes\nEND\nCOPY b.bin /tmp/\n
+# A COPY or ADD here-document names no file of the repository, and the lines
+# of its body are not instructions: not a FROM, not a COPY, and a comment, an
+# empty line and a closing backslash are body too. Whatever comes before it,
+# a source beside it is still read.
+@reader other:a.bin :b.bin | FROM scratch AS other\nCOPY a.bin /a.bin\nFROM scratch\nCOPY --from=other <<END /tmp/inline.txt\nFROM scratch AS bakes\nEND\nCOPY b.bin /tmp/\n
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<END /tmp/inline.txt\nCOPY inside.bin /tmp/\n\x23 body\n\nCOPY inside.bin \\\nEND\nCOPY b.bin /tmp/\n
+@reader -               | FROM scratch AS bakes\nADD <<END /tmp/inline.txt\nCOPY inside.bin /tmp/\nEND\n
+@reader bakes:a.bin     | FROM scratch AS bakes\nCOPY a.bin <<END /tmp/\nCOPY inside.bin /tmp/\nEND\n
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<END \\\n /tmp/inline.txt\nCOPY inside.bin /tmp/\nEND\nCOPY b.bin /tmp/\n
+# The body ends at the line that is the name and nothing else; `<<-` sets
+# leading tabs aside, and only tabs. The name may stand in quotes, and two
+# here-documents end in the order they are named. A carriage return before
+# the newline is no part of the line.
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<END /tmp/inline.txt\nEND \n END\n\tEND\nCOPY inside.bin /tmp/\nEND\nCOPY b.bin /tmp/\n
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<-END /tmp/inline.txt\n END\nCOPY inside.bin /tmp/\n\t\tEND\nCOPY b.bin /tmp/\n
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<'END' /tmp/inline.txt\nCOPY inside.bin /tmp/\nEND\nCOPY b.bin /tmp/\n
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<"END" /tmp/inline.txt\nCOPY inside.bin /tmp/\nEND\nCOPY b.bin /tmp/\n
+@reader bakes:b.bin     | FROM scratch AS bakes\nCOPY <<A <<B /tmp/\nCOPY one.bin /tmp/\nB\nA\nCOPY two.bin /tmp/\nB\nCOPY b.bin /tmp/\n
+@reader bakes:b.bin     | FROM scratch AS bakes\r\nCOPY <<END /tmp/inline.txt\r\nCOPY inside.bin /tmp/\r\nEND\r\nCOPY b.bin /tmp/\r\n
+# A body the file ends inside is refused at its instruction. So is a
+# here-document in a RUN or after ONBUILD, as the destination, or written
+# any other way: with a number before it, another character in its name,
+# unlike quotes, or in the JSON form.
+@reader refused:2       | FROM scratch AS bakes\nCOPY <<END /tmp/inline.txt\nCOPY inside.bin /tmp/\n
+@reader refused:2       | FROM busybox AS bakes\nRUN cat <<END >/tmp/out\ntrue\nEND\n
+@reader refused:2       | FROM scratch AS bakes\nONBUILD COPY <<END /tmp/inline.txt\ninline\nEND\n
+@reader refused:2       | FROM scratch AS bakes\nCOPY a.bin <<END\ninline\nEND\n
+@reader refused:2       | FROM scratch AS bakes\nCOPY 3<<END /tmp/inline.txt\ninline\nEND\n
+@reader refused:2       | FROM scratch AS bakes\nCOPY <<END.txt /tmp/inline.txt\ninline\nEND.txt\n
+@reader refused:2       | FROM scratch AS bakes\nCOPY <<'END" /tmp/inline.txt\ninline\nEND\n
+@reader refused:2       | FROM scratch AS bakes\nCOPY ["<<END", "/tmp/inline.txt"]\ninline\nEND\n
 # A source with a colon that is not a URL docker fetches; a character outside
 # printable ASCII, written out or as a JSON escape; a byte that is not UTF-8.
 @reader -               | FROM scratch AS bakes\nADD https://example.com/a.bin http://example.com/b.bin /tmp/\n

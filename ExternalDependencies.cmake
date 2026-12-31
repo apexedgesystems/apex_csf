@@ -78,6 +78,15 @@ set(PROJECT_BUILD_DOCS
     CACHE BOOL "" FORCE
 )
 
+# This build's clang-tidy and compiler cache are switched by its own options.
+# Vernier and Seeker each read ENABLE_CLANG_TIDY for their own sources, and
+# each sets the compiler launcher as a cache entry, which keeps ccache on for
+# every target after APEX_USE_CCACHE=OFF. Both are held off while they are
+# added, as ordinary variables, so the cache's own values are untouched.
+set(ENABLE_CLANG_TIDY OFF)
+set(VERNIER_USE_CCACHE OFF)
+set(SEEKER_USE_CCACHE OFF)
+
 # Declare and make the Vernier benchmarking library available.
 fetchcontent_declare(
   vernier
@@ -115,4 +124,7 @@ set(PROJECT_BUILD_DOCS
 )
 unset(_apex_save_BUILD_TESTING)
 unset(_apex_save_PROJECT_BUILD_DOCS)
+unset(ENABLE_CLANG_TIDY)
+unset(VERNIER_USE_CCACHE)
+unset(SEEKER_USE_CCACHE)
 include(CTest)

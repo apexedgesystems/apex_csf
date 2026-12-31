@@ -124,7 +124,7 @@ notices: sbom
 # secret. Runs on the PR gate and nightly.
 gitleaks:
 	$(call log,gitleaks,Scanning for secrets)
-	@gitleaks detect --source . --no-banner --redact
+	@toolkeeper run --tool gitleaks
 
 # osv-scanner: dependency CVEs from lockfiles (Cargo.lock, uv, ...). Respects
 # .gitignore, so build/ vendored crates are skipped. Advisory (trailing

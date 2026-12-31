@@ -218,13 +218,14 @@ zenith-validate: zenith-target
 
 STATIC_PRESET ?= hosted-x86_64-static
 STATIC_DIR    := build/$(STATIC_PRESET)
-CLANG_TIDY    ?= run-clang-tidy-21
 
 # Static analysis with clang-tidy. The static preset disables precompiled
 # headers, so the analyzer runs straight off compile_commands.json with no
 # build step. .clang-tidy picks the checks and gates the clean set via
-# WarningsAsErrors; modernize-avoid-c-arrays stays advisory. Only first-party
-# sources under src/ are scanned -- fetched dependencies are excluded.
+# WarningsAsErrors; modernize-avoid-c-arrays stays advisory, and --verbose
+# keeps what the advisory checks print in the log of a run that passes.
+# toolkeeper.toml names the files: first-party sources under src/ -- fetched
+# dependencies are excluded. One stream, so the result ends the log.
 static: prep
 	$(call _configure,$(STATIC_PRESET),$(STATIC_DIR))
 	@command -v nvcc >/dev/null 2>&1 || printf '%s\n' \
@@ -232,7 +233,15 @@ static: prep
 	  '[static] from the compile database. CI runs this lens in dev-cuda; use' \
 	  '[static] `make compose-dev-cuda` + `make static` there for full coverage.'
 	$(call log,static,Running clang-tidy)
-	@$(CLANG_TIDY) -p "$(STATIC_DIR)" -quiet "$(CURDIR)/src/.*\.(cpp|cc)$$"
+	@toolkeeper run --tool clang-tidy --build-dir "$(STATIC_DIR)" --verbose 2>&1
+
+# include-what-you-use, invoked manually. It reads the compile database
+# `make static` does: the tool cannot load a precompiled header. Advice: what
+# it would change is printed, and the target passes.
+lint-iwyu: prep
+	$(call _configure,$(STATIC_PRESET),$(STATIC_DIR))
+	$(call log,static,Running include-what-you-use)
+	@toolkeeper run --tool include-what-you-use --build-dir "$(STATIC_DIR)" 2>&1
 
 # clippy: rust static analysis over the tools workspace, deny-all-warnings --
 # the rust counterpart of clang-tidy's WarningsAsErrors gate. Deterministic:
@@ -249,22 +258,17 @@ clippy:
 
 # cppcheck: an independent static-analysis engine that catches different defects
 # than clang-tidy (warning/style/performance/portability). Advisory for now --
-# it reports but does not fail the build; add --error-exitcode=1 to gate. build/
-# is excluded. The MISRA addon is intentionally NOT used: it implements MISRA C
-# 2012, which is noise against this C++23 codebase; real MISRA C++ conformance
-# needs a dedicated tool and is tracked separately.
+# it reports but does not fail the build; take `on_finding = "report"` off its
+# entry in toolkeeper.toml to gate. Real MISRA C++ conformance needs a
+# dedicated tool and is tracked separately.
 cppcheck: prep
 	$(call log,cppcheck,Running cppcheck static analysis)
-	@cppcheck --enable=warning,style,performance,portability \
-	  --std=c++23 --language=c++ --inline-suppr --quiet \
-	  --suppress=missingInclude --suppress=missingIncludeSystem \
-	  --suppress=unmatchedSuppression --suppress=syntaxError \
-	  -i build src
+	@toolkeeper run --tool cppcheck 2>&1
 
 # ------------------------------------------------------------------------------
 # Phony Declarations
 # ------------------------------------------------------------------------------
 
-.PHONY: static cppcheck clippy tools apex-data-db tprm-templates ops-deck ops-artifacts ops-sdk zenith-target zenith-validate
+.PHONY: static lint-iwyu cppcheck clippy tools apex-data-db tprm-templates ops-deck ops-artifacts ops-sdk zenith-target zenith-validate
 
 endif  # TOOLS_MK_GUARD

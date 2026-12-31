@@ -308,6 +308,20 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** The build calls its tools (the compiler cache, UPX,
+  clang-tidy, the sanitizers, coverage and Doxygen) through toolkeeper's CMake
+  package, so `APEX_COVERAGE_LLVM_VERSION` and the `APEX_CLANG_TIDY_CUDA_*`
+  options are removed and sccache is no longer picked up. Rebuild the images;
+  a build on a bare host needs toolkeeper installed, and sccache named in
+  `CMAKE_<LANG>_COMPILER_LAUNCHER`.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- **Breaking:** The format tools, their versions and the commit hook are
+  stated in `toolkeeper.toml` and run by toolkeeper in place of pre-commit;
+  `PC_SCOPE` is removed, and `make format-check` reports without rewriting a
+  file. Drop `PC_SCOPE` from commands, since the tools read every file the
+  manifest includes, and in a checkout that has the old hook run
+  `make PRE_COMMIT_INSTALL=yes prep` again, which replaces it.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
   effect from the next step, and the layout and exported symbols of
@@ -551,6 +565,19 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- `make docs-check` fails when the documentation build fails, where it
+  passed a build that had stopped.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- A build with `-DENABLE_CLANG_TIDY=ON` checks this project's sources and
+  completes, where it stopped in a fetched dependency that read the same
+  option. ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- `APEX_USE_CCACHE=OFF` turns the compiler cache off, where the fetched
+  dependencies kept it on for every target. A build directory configured
+  before this keeps their `CMAKE_<LANG>_COMPILER_LAUNCHER` entries: remove it
+  once. ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- `make lint-iwyu` runs include-what-you-use on the static preset's compile
+  database and prints its advice.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - The gitleaks binary in the lint and dev images is owned by root.
   ([#202](https://github.com/apexedgesystems/apex_csf/pull/202))
 - Firmware releases fail when the build produces no firmware image.

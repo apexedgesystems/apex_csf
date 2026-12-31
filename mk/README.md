@@ -77,6 +77,7 @@ Configure-only variants available: `configure-jetson`, `configure-rpi`, etc.
 | `make format-check` | Check formatting without fixing                        |
 | `make coverage`     | Generate code coverage report                          |
 | `make static`       | Run static analysis (clang-tidy)                       |
+| `make lint-iwyu`    | Print include advice (include-what-you-use)            |
 | `make asan`         | Build and test with AddressSanitizer                   |
 | `make tsan`         | Build and test with ThreadSanitizer                    |
 | `make ubsan`        | Build and test with UndefinedBehaviorSanitizer         |
@@ -340,7 +341,7 @@ mk/
 +-- test.mk              # CTest wrappers (test, testp, test-py, test-rust)
 +-- coverage.mk          # LLVM coverage instrumentation and reporting
 +-- sanitizers.mk        # ASan/TSan/UBSan build and test
-+-- format.mk            # Pre-commit formatting (format, format-check)
++-- format.mk            # Formatting and lint (format, format-check)
 +-- tools.mk             # Tool builds, static analysis, data generation
 +-- firmware.mk          # Firmware flashing and reset (STM32, Arduino, Pico, ESP32)
 +-- docker.mk            # Docker image builds and management
@@ -357,7 +358,7 @@ mk/
 | `test.mk`       | CTest wrappers (serial, parallel, py, rust)    | Native only |
 | `coverage.mk`   | LLVM source-based code coverage                | Native only |
 | `sanitizers.mk` | ASan/TSan/UBSan builds                         | Native only |
-| `format.mk`     | Pre-commit formatting and lint                 | All         |
+| `format.mk`     | Formatting and lint through toolkeeper         | All         |
 | `tools.mk`      | Tool builds, static analysis, data generation  | Native only |
 | `firmware.mk`   | Flash and reset for embedded targets           | Embedded    |
 | `docker.mk`     | Container image builds and shells              | All         |
@@ -445,10 +446,17 @@ make ccache-stats
 grep CMAKE_CXX_COMPILER_LAUNCHER build/hosted-x86_64-debug/CMakeCache.txt
 ```
 
-### Pre-commit Hooks
+### Commit Hook
 
-Install hooks for automatic formatting on commit:
+Install the hook that runs the format tools on the files of each commit.
+The tools, their versions and their arguments are `toolkeeper.toml`'s:
 
 ```bash
 make PRE_COMMIT_INSTALL=yes prep
 ```
+
+The hook runs where it was installed. In the dev container it calls the
+container's toolkeeper. On a host without toolkeeper the same command installs
+a hook that runs the tools in the lint image, so commits on the host need
+docker and none of the tools. A hook that pre-commit wrote is replaced; any
+other hook already there stops the command, and is left as it is.

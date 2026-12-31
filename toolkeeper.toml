@@ -1,0 +1,233 @@
+# The tools Apex CSF formats and checks its files with, and the ones its
+# build calls: which run, at which version, on which files and in which tier.
+# toolkeeper reads this file. It writes docker/toolkeeper.Dockerfile, the
+# image every tool here is installed in and the share of it the build images
+# copy, with the digest toolkeeper.lock holds for each image and archive that
+# file names. It runs the tools for `make format`, `make format-check`, the
+# commit hook, `make static`, `make lint-iwyu`, `make cppcheck` and
+# `make gitleaks`, and CMake calls the build's tools through the functions of
+# toolkeeper's module.
+
+# What the format tier reads: these directories and root files.
+include = [
+    "src/**", "demos/**", "apps/**", "cmake/**", "mk/**", "docs/**", "docker/**", "tools/**", ".github/**",
+    "CMakeLists.txt", "ExternalDependencies.cmake", "Makefile",
+    "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SECURITY.md", "SUPPORT.md",
+    "LICENSE*", "Dockerfile*",
+    ".cmake-format.yaml", ".clang-format", ".clang-tidy", ".hadolint.yaml",
+    ".markdownlint.yaml", ".flake8", ".gitignore", "toolkeeper.toml", "toolkeeper.lock",
+]
+exclude = ["**/.auto/**", "**/compile_commands.json"]
+
+[tiers]
+commit = "at each commit, on the staged files"
+format = "formatters and linters that read files: what `make format-check` runs"
+
+# The git hook `toolkeeper install-hooks` writes, and the tier it runs.
+[hooks]
+pre-commit = "commit"
+
+# The lint image: docker/toolkeeper.Dockerfile, which the `lint` compose
+# service builds and the dev image copies its format tools from. make is what
+# the checks are started through inside it. toolkeeper is built into the
+# image from this commit of its repository: its CMake functions for the
+# build's tools are in no release yet.
+[image]
+name           = "apex.lint"
+dir            = "docker"
+node           = "26.13.0-bookworm-slim"
+packages       = ["make"]
+toolkeeper_rev = "94d474c87bfdd58784321016728ba48ab6364403"
+
+# --- Formatters and linters (catalogue tools, run on files) --------------
+
+[tool.clang-format]
+version = "21"
+tiers   = ["commit", "format"]
+
+# The Rust tools' workspace; the version is the toolchain's. It reads the
+# whole workspace in one run, so `files` says when: at a commit, only when a
+# Rust source is staged.
+[tool.cargo-fmt]
+version = "1.98.0"
+args    = ["--manifest-path", "tools/Cargo.toml"]
+files   = ["*.rs"]
+tiers   = ["commit", "format"]
+
+[tool.cmake-format]
+version = "0.6.13"
+tiers   = ["commit", "format"]
+
+[tool.cmake-lint]
+version = "0.6.13"
+tiers   = ["commit", "format"]
+
+[tool.black]
+version = "24.8.0"
+args    = ["--line-length=100"]
+tiers   = ["commit", "format"]
+
+[tool.isort]
+version = "7.0.0"
+args    = ["--profile=black", "--line-length=100"]
+tiers   = ["commit", "format"]
+
+[tool.flake8]
+version = "7.1.1"
+with    = ["flake8-bugbear", "flake8-comprehensions"]
+tiers   = ["commit", "format"]
+
+[tool.mypy]
+version = "1.14.1"
+with    = ["types-toml"]
+args    = [
+    "--ignore-missing-imports", "--no-strict-optional", "--allow-untyped-defs", "--allow-untyped-calls",
+    "--explicit-package-bases", "--disable-error-code=attr-defined", "--disable-error-code=return-value",
+    "--disable-error-code=var-annotated", "--disable-error-code=assignment",
+]
+tiers   = ["commit", "format"]
+
+[tool.prettier]
+version = "3.1.0"
+tiers   = ["commit", "format"]
+
+# Reports only: `make format` leaves a Markdown file's wording and list markers
+# to prettier, so --fix runs the check.
+[tool.markdownlint]
+version = "0.42.0"
+config  = ".markdownlint.yaml"
+fix     = ["{files}"]
+tiers   = ["commit", "format"]
+
+[tool.shfmt]
+version = "3.12.0"
+tiers   = ["commit", "format"]
+
+[tool.shellcheck]
+version = "0.10.0"
+tiers   = ["commit", "format"]
+
+[tool.hadolint]
+version = "2.14.0"
+config  = ".hadolint.yaml"
+tiers   = ["commit", "format"]
+
+[tool.check-json]
+version = "5.0.0"
+tiers   = ["commit", "format"]
+
+[tool.check-toml]
+version = "5.0.0"
+tiers   = ["commit", "format"]
+
+[tool.check-xml]
+version = "5.0.0"
+tiers   = ["commit", "format"]
+
+[tool.check-yaml]
+version = "5.0.0"
+tiers   = ["commit", "format"]
+
+[tool.check-docstring-first]
+version = "5.0.0"
+tiers   = ["commit", "format"]
+
+[tool.trailing-whitespace]
+tiers = ["commit", "format"]
+
+[tool.mixed-line-ending]
+tiers = ["commit", "format"]
+
+# What git's index says about the tree.
+[tool.check-added-large-files]
+tiers = ["commit", "format"]
+
+[tool.check-merge-conflict]
+tiers = ["commit", "format"]
+
+[tool.check-symlinks]
+tiers = ["commit", "format"]
+
+[tool.forbid-submodules]
+tiers = ["commit", "format"]
+
+[tool.forbid-new-submodules]
+tiers = ["commit", "format"]
+
+# --- Called by the build (no tier runs them) ------------------------------
+# The images install each at the version named here; cmake/apex calls them
+# through toolkeeper_upx(), toolkeeper_ccache(), toolkeeper_clang_tidy(),
+# toolkeeper_coverage_report() and toolkeeper_doxygen(). ccache and doxygen
+# are the distribution's.
+
+# Quiet at each level: a packed copy is written without a line in the build
+# log, as it was before toolkeeper called UPX.
+[tool.upx]
+version = "5.1.0"
+args    = ["--best", "--lzma", "-qqq"]
+
+[tool.ccache]
+
+# The compilers' release line, as clang-format is. `make static` runs it by
+# name over the sources under src/ that the static preset's compile database
+# holds; fetched dependencies are not read.
+[tool.clang-tidy]
+version = "21"
+files   = ["src/**/*.cpp", "src/**/*.cc"]
+
+# llvm-profdata is the file beside it: both read what clang 21 writes.
+[tool.llvm-cov]
+version = "21"
+
+[tool.doxygen]
+
+# --- Run by name: `make lint-iwyu`, `make cppcheck`, `make gitleaks` ------
+
+# Advice on a source's includes: what it would change is printed and the run
+# passes. The distribution's package, read against the static preset's
+# compile database as clang-tidy is.
+[tool.include-what-you-use]
+on_finding = "report"
+
+# Advisory: it reports and does not fail. The sources under src/. The MISRA
+# addon is not used: it implements MISRA C 2012, which is noise against
+# this C++23 code.
+[tool.cppcheck]
+files      = ["src/**/*.cpp", "src/**/*.tpp"]
+args       = [
+    "--std=c++23", "--language=c++", "--suppress=missingInclude", "--suppress=missingIncludeSystem",
+    "--suppress=unmatchedSuppression", "--suppress=syntaxError",
+]
+on_finding = "report"
+
+# The repository's history, not only the working tree. Clean through the
+# .gitleaks.toml allowlist (crypto test vectors), which gitleaks reads from
+# the scanned directory.
+[tool.gitleaks]
+version = "8.30.1"
+run     = ["gitleaks", "detect", "--source", ".", "--no-banner", "--redact"]
+
+# --- The project's own commands, in the same tiers -----------------------
+
+# Each reads one set of files and takes no file argument: `files` says when
+# it runs, which at a commit is when one of them is staged.
+[tool.pinned-deps]
+files = ["ExternalDependencies.cmake"]
+run   = "bash scripts/check-pinned-deps.sh"
+tiers = ["commit", "format"]
+
+# The image files are written from this manifest: stale or missing ones fail
+# here.
+[tool.tools-image]
+files = ["toolkeeper.toml", "toolkeeper.lock", "docker/toolkeeper.Dockerfile", "docker/docker-compose.toolkeeper.yml"]
+run   = "toolkeeper image --check"
+tiers = ["commit", "format"]
+
+# Formats TOML where taplo is installed, and passes where it is not. No image
+# installs it: the entry is this project's command and not toolkeeper's
+# catalogue tool of that name, which the lint image would install and run.
+[tool.taplo-local]
+files = ["*.toml"]
+run   = ["sh", "-c", 'command -v taplo >/dev/null 2>&1 || { echo "taplo not found, skipping"; exit 0; }; taplo fmt --check "$@"', "taplo", "{files}"]
+fix   = ["-c", 'command -v taplo >/dev/null 2>&1 || { echo "taplo not found, skipping"; exit 0; }; taplo fmt "$@"', "taplo", "{files}"]
+tiers = ["commit", "format"]

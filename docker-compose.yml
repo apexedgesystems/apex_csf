@@ -44,6 +44,11 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: dev-base
+      # The toolchain stage copies the build's tools from toolkeeper's share,
+      # and the dev stage the rest from the lint image.
+      additional_contexts:
+        "tools:build": service:build-tools
+        "tools:lint": service:lint
       args:
         <<: *build-args
     profiles: ["build-only"]
@@ -59,23 +64,43 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: build-base
+      # The toolchain stage copies the build's tools from toolkeeper's share.
+      additional_contexts:
+        "tools:build": service:build-tools
       args:
         <<: *build-args
     privileged: true
     command: bash
 
-  # Lint tier: pre-commit, the tools its hooks call, and gitleaks, on the
-  # distro image alone (no C++ or CUDA compiler stack, no baked dependencies).
+  # toolkeeper's share, built and never run: the stage `build` of the
+  # Dockerfile toolkeeper writes, which is /opt/toolkeeper and nothing else --
+  # toolkeeper, its CMake package and the tools the build calls. The base
+  # file's toolchain stage copies it, so every image that builds has them.
+  # It is in no profile: a service that names another as a build context must
+  # find it among the services Compose has enabled, and build-base is enabled
+  # by default.
+  build-tools:
+    image: apex.build-tools
+    build:
+      context: docker
+      dockerfile: toolkeeper.Dockerfile
+      target: build
+
+  # Lint image: toolkeeper and the tools toolkeeper.toml names, with make and
+  # no C++ or CUDA compiler stack. toolkeeper writes its Dockerfile from that
+  # manifest. The image's own user is 1000:1000; the container runs as the
+  # host's ids, so a fix writes files the caller owns, and keeps what the
+  # tools cache under /tmp.
   # The CI lint job runs `make format-check` and `make gitleaks` here.
   lint:
     <<: *common
     image: apex.lint
     build:
-      context: .
-      dockerfile: docker/base.Dockerfile
-      target: lint
-      args:
-        <<: *build-args
+      context: docker
+      dockerfile: toolkeeper.Dockerfile
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      HOME: /tmp
     command: bash
 
   # ============================================================================

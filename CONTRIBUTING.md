@@ -227,7 +227,8 @@ passing test suite shows correctness, not that a deadline is met.
 - Formatting is mechanical: `make compose-format`, or `make format` inside
   `make shell-dev`, applies the formatter settings committed at the
   repository root (clang-format, cmake-format, shfmt, black, cargo fmt,
-  prettier).
+  prettier). `toolkeeper.toml` names each tool, its version and the files
+  it reads.
 - Zero warnings from the compiler, the linters and the documentation
   build.
 - ASCII only, in every file.

@@ -1,6 +1,12 @@
 # ==============================================================================
 # apex/Docs.cmake - Doxygen documentation generation (per-lib HTML + landing page)
 # ==============================================================================
+#
+# Doxygen is the one toolkeeper.toml names, and toolkeeper_doxygen() runs it:
+# the targets, what each waits for and when it runs again. What is here is the
+# project's: which directories a library documents, the READMEs no library
+# owns, the cross-library tag files, the theme and the landing page. The
+# settings every library shares are docs/Doxyfile.
 
 include_guard(GLOBAL)
 
@@ -126,10 +132,12 @@ endfunction ()
 # pipeline:
 #
 #   Pass 1 (<target>_doctags): doxygen runs with GENERATE_HTML=NO, producing
-#     only the .tag file. Fast; no sibling deps.
+#     only the .tag file. Fast; no sibling deps. Runs again when the README or
+#     docs/Doxyfile changes.
 #
 #   Pass 2 (<target>_docs): doxygen runs with GENERATE_HTML=YES and TAGFILES
-#     populated with every other library's .tag file. Depends on every Pass 1.
+#     populated with every other library's .tag file. Depends on every Pass 1,
+#     and runs again when the library is rebuilt.
 #
 # Result: cross-module markdown links like [Foo](../foo/README.md) resolve
 # cleanly through doxygen's tag-file mechanism. Must be called from the root
@@ -140,8 +148,9 @@ function (apex_finalize_doxygen)
     return()
   endif ()
 
-  find_package(Doxygen QUIET)
-  if (NOT DOXYGEN_FOUND)
+  # The path toolkeeper_init() gave for the manifest's Doxygen, where this
+  # image holds it.
+  if (NOT TOOLKEEPER_DOXYGEN_EXECUTABLE)
     message(WARNING "Doxygen not found; no docs targets created")
     return()
   endif ()
@@ -231,164 +240,96 @@ function (apex_finalize_doxygen)
 
   _apex_fetch_doxygen_awesome()
 
-  set(_doxyfile_in "${CMAKE_SOURCE_DIR}/docs/Doxyfile.common.in")
-  if (NOT EXISTS "${_doxyfile_in}")
-    message(WARNING "Doxygen template not found: ${_doxyfile_in} -- no docs targets created")
-    return()
-  endif ()
-
   list(REMOVE_DUPLICATES _libs)
 
-  # First sweep: configure two Doxyfiles per lib (tag-only + full) and the
-  # tag-only custom command. Tag generation has no sibling dependency.
+  set(_doxyfile "${CMAKE_SOURCE_DIR}/docs/Doxyfile")
+  set(_docs_root "${CMAKE_BINARY_DIR}/docs")
+
+  # Every library's Pass 1, which each Pass 2 waits for, and what a Pass 2
+  # reads of another library: its tag file, and where its pages are from a
+  # sibling's.
+  set(_doctags "")
+  set(_tagfiles "")
   foreach (_target IN LISTS _libs)
-    get_property(_src GLOBAL PROPERTY APEX_DOXYGEN_${_target}_SRC)
-    get_property(_inc GLOBAL PROPERTY APEX_DOXYGEN_${_target}_INC)
-    get_property(_tst GLOBAL PROPERTY APEX_DOXYGEN_${_target}_TST)
-    get_property(_docs GLOBAL PROPERTY APEX_DOXYGEN_${_target}_DOCS)
-    get_property(_tools GLOBAL PROPERTY APEX_DOXYGEN_${_target}_TOOLS)
-    get_property(_tplt GLOBAL PROPERTY APEX_DOXYGEN_${_target}_TEMPLATES)
-    get_property(_extras GLOBAL PROPERTY APEX_DOXYGEN_${_target}_EXTRA_DIRS)
-    get_property(_readme GLOBAL PROPERTY APEX_DOXYGEN_${_target}_README)
+    list(APPEND _doctags "${_target}_doctags")
+    list(
+      APPEND _tagfiles
+      "\"${_docs_root}/lib${_target}/doxygen/html/${_target}.tag=../../lib${_target}/doxygen/html\""
+    )
+  endforeach ()
 
-    set(LIB_NAME "${_target}")
-    set(DOCS_BASE "${CMAKE_BINARY_DIR}/docs/lib${_target}")
-    set(DOCS_DIR "${DOCS_BASE}/doxygen/html")
-    set(SRC_DIR "${_src}")
-    set(INC_DIR "${_inc}")
-    set(TST_DIR "${_tst}")
-    set(DOCS_SRC_DIR "${_docs}")
-    set(TOOLS_DIR "${_tools}")
-    set(TEMPLATES_DIR "${_tplt}")
-    set(EXTRA_DIRS "${_extras}")
-    set(README_FILE "${_readme}")
-
-    # Build the cross-library TAGFILES list (every other lib). Pass-1 leaves
-    # this empty so doxygen never tries to read a not-yet-generated tag file.
-    set(_tagfiles_list "")
-    foreach (_other IN LISTS _libs)
-      if (NOT _other STREQUAL _target)
-        string(
-          APPEND
-          _tagfiles_list
-          " \"${CMAKE_BINARY_DIR}/docs/lib${_other}/doxygen/html/${_other}.tag=../../lib${_other}/doxygen/html\""
-        )
-      endif ()
+  foreach (_target IN LISTS _libs)
+    set(_inputs "")
+    foreach (
+      _kind IN
+      ITEMS SRC
+            INC
+            TST
+            DOCS
+            TOOLS
+            TEMPLATES
+            EXTRA_DIRS
+            README
+    )
+      get_property(_value GLOBAL PROPERTY APEX_DOXYGEN_${_target}_${_kind})
+      list(APPEND _inputs ${_value})
     endforeach ()
-
-    # Pass 1: tag-only Doxyfile. No TAGFILES loaded yet, so cross-module
-    # \ref resolution would fail; silence doc-error warnings for this pass.
-    set(GENERATE_HTML "NO")
-    set(GENERATE_TAGFILE_VALUE "${DOCS_DIR}/${LIB_NAME}.tag")
-    set(TAGFILES_LIST "")
-    set(WARN_IF_DOC_ERROR "NO")
-    configure_file("${_doxyfile_in}" "${DOCS_BASE}/Doxyfile.tags" @ONLY)
-
-    # Pass 2: full HTML Doxyfile with cross-library TAGFILES. Refs resolve;
-    # WARN_IF_DOC_ERROR stays on so genuine drift surfaces.
-    set(GENERATE_HTML "YES")
-    set(GENERATE_TAGFILE_VALUE "")
-    set(TAGFILES_LIST "${_tagfiles_list}")
-    set(WARN_IF_DOC_ERROR "YES")
-    configure_file("${_doxyfile_in}" "${DOCS_BASE}/Doxyfile" @ONLY)
-
-    set(_tag_file "${DOCS_DIR}/${LIB_NAME}.tag")
-    set(_docs_stamp "${DOCS_BASE}/.doxygen.stamp")
-
-    set(_tag_deps "${DOCS_BASE}/Doxyfile.tags")
-    if (README_FILE AND NOT README_FILE STREQUAL "")
-      list(APPEND _tag_deps "${README_FILE}")
-    endif ()
-
-    add_custom_command(
-      OUTPUT "${_tag_file}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${DOCS_DIR}"
-      COMMAND "${DOXYGEN_EXECUTABLE}" "${DOCS_BASE}/Doxyfile.tags"
-      DEPENDS ${_tag_deps}
-      COMMENT "Doxygen tags: ${_target}"
-      VERBATIM
-    )
-
-    # Stash per-target state so the HTML pass can read it back without
-    # re-reading global properties.
-    set_property(GLOBAL PROPERTY APEX_DOXYGEN_${_target}_TAG_FILE "${_tag_file}")
-    set_property(GLOBAL PROPERTY APEX_DOXYGEN_${_target}_DOCS_BASE "${DOCS_BASE}")
-    set_property(GLOBAL PROPERTY APEX_DOXYGEN_${_target}_DOCS_STAMP "${_docs_stamp}")
-  endforeach ()
-
-  # Collect every lib's tag file so each HTML pass depends on all of them.
-  set(_all_tag_files "")
-  foreach (_target IN LISTS _libs)
-    get_property(_tag_file GLOBAL PROPERTY APEX_DOXYGEN_${_target}_TAG_FILE)
-    list(APPEND _all_tag_files "${_tag_file}")
-  endforeach ()
-
-  # Second sweep: HTML pass custom commands + per-lib docs targets + wire to
-  # the global docs target.
-  foreach (_target IN LISTS _libs)
-    get_property(_docs_base GLOBAL PROPERTY APEX_DOXYGEN_${_target}_DOCS_BASE)
-    get_property(_docs_stamp GLOBAL PROPERTY APEX_DOXYGEN_${_target}_DOCS_STAMP)
     get_property(_readme GLOBAL PROPERTY APEX_DOXYGEN_${_target}_README)
-    set(DOCS_DIR "${_docs_base}/doxygen/html")
 
-    set(_html_deps "${_docs_base}/Doxyfile" ${_all_tag_files})
-    if (_readme AND NOT _readme STREQUAL "")
-      list(APPEND _html_deps "${_readme}")
-    endif ()
-
-    if (TARGET "${_target}")
-      get_target_property(_tgt_type "${_target}" TYPE)
-      # Only file-producing targets have a $<TARGET_FILE:>; INTERFACE / OBJECT /
-      # UTILITY targets (e.g. a custom docs target) do not, and referencing it
-      # for them aborts generation.
-      if (_tgt_type STREQUAL "EXECUTABLE"
-          OR _tgt_type STREQUAL "STATIC_LIBRARY"
-          OR _tgt_type STREQUAL "SHARED_LIBRARY"
-          OR _tgt_type STREQUAL "MODULE_LIBRARY"
-      )
-        list(APPEND _html_deps "$<TARGET_FILE:${_target}>")
-      endif ()
-    endif ()
-
-    if (_readme AND NOT _readme STREQUAL "")
-      add_custom_command(
-        OUTPUT "${_docs_stamp}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${DOCS_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_readme}" "${_docs_base}/README.md"
-        COMMAND "${DOXYGEN_EXECUTABLE}" "${_docs_base}/Doxyfile"
-        COMMAND ${CMAKE_COMMAND} -E touch "${_docs_stamp}"
-        DEPENDS ${_html_deps}
-        COMMENT "Doxygen: ${_target} -> ${DOCS_DIR}"
-        VERBATIM
-      )
-    else ()
-      add_custom_command(
-        OUTPUT "${_docs_stamp}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${DOCS_DIR}"
-        COMMAND "${DOXYGEN_EXECUTABLE}" "${_docs_base}/Doxyfile"
-        COMMAND ${CMAKE_COMMAND} -E touch "${_docs_stamp}"
-        DEPENDS ${_html_deps}
-        COMMENT "Doxygen: ${_target} -> ${DOCS_DIR}"
-        VERBATIM
-      )
-    endif ()
-
-    add_custom_target(${_target}_docs DEPENDS "${_docs_stamp}")
-    if (TARGET "${_target}")
-      add_dependencies(${_target}_docs ${_target})
-    endif ()
-
-    if (TARGET docs)
-      add_dependencies(docs ${_target}_docs)
-    endif ()
-
-    set_property(
-      TARGET ${_target}_docs
-      APPEND
-      PROPERTY
-        ADDITIONAL_CLEAN_FILES
-        "${DOCS_DIR};${_docs_base}/Doxyfile;${_docs_base}/Doxyfile.tags;${_docs_base}/README.md;${_docs_stamp}"
+    set(_out "${_docs_root}/lib${_target}/doxygen/html")
+    set(_settings
+        "PROJECT_NAME=${_target}"
+        "USE_MDFILE_AS_MAINPAGE=${_readme}"
+        "HTML_EXTRA_STYLESHEET=${DOXYGEN_AWESOME_CSS_DIR}/doxygen-awesome.css ${DOXYGEN_AWESOME_CSS_DIR}/doxygen-awesome-sidebar-only.css"
     )
+
+    # Pass 1: the tag file alone. No TAGFILES loaded yet, so cross-module
+    # \ref resolution would fail; silence doc-error warnings for this pass.
+    toolkeeper_doxygen(
+      ${_target}_doctags
+      DOXYFILE
+      "${_doxyfile}"
+      INPUT
+      ${_inputs}
+      OUTPUT
+      "${_out}"
+      SET
+      ${_settings}
+      GENERATE_HTML=NO
+      "GENERATE_TAGFILE=${_out}/${_target}.tag"
+      WARN_IF_DOC_ERROR=NO
+      DEPENDS
+      "${_doxyfile}"
+      ${_readme}
+    )
+
+    # Pass 2: full HTML with every other library's tag file. Refs resolve;
+    # WARN_IF_DOC_ERROR stays on so genuine drift surfaces.
+    set(_others ${_tagfiles})
+    list(REMOVE_ITEM _others "\"${_out}/${_target}.tag=../../lib${_target}/doxygen/html\"")
+    list(JOIN _others " " _others)
+    set(_built "")
+    if (TARGET "${_target}")
+      set(_built "${_target}")
+    endif ()
+    toolkeeper_doxygen(
+      ${_target}_docs
+      DOXYFILE
+      "${_doxyfile}"
+      INPUT
+      ${_inputs}
+      OUTPUT
+      "${_out}"
+      SET
+      ${_settings}
+      "TAGFILES=${_others}"
+      DEPENDS
+      ${_doctags}
+      ${_built}
+      ${_readme}
+    )
+
+    add_dependencies(docs ${_target}_docs)
   endforeach ()
 
   _apex_write_docs_index("${_libs}")

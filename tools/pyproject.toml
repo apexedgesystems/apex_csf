@@ -39,5 +39,5 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["*/py/*/tests"]
 
-# Note: black, isort, and flake8 configs are managed by root .pre-commit-config.yaml
+# Note: black, isort, and flake8 configs are managed by root toolkeeper.toml
 # and .flake8 - no local overrides needed here.

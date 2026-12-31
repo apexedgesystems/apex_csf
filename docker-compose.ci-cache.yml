@@ -24,7 +24,7 @@ services:
         - ${REGISTRY}/apex.base:latest
         # dev-base shares build-base's lower half; reuse those layers too.
         - ${REGISTRY}/apex.build-base:latest
-        # It copies its format tools from the lint stage.
+        # It copies its format tools from the lint image.
         - ${REGISTRY}/apex.lint:latest
       cache_to: *inline-cache
 

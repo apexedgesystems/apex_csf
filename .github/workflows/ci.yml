@@ -22,7 +22,7 @@
 # dependency only the jobs that build with it (the Python lock rebuilds for
 # the Python tests alone; lint uses no bake). Lint has an image of its own
 # (apex.lint: the format and secret-scan tools, no C++ or CUDA compiler
-# stack), so its rebuild is that one stage.
+# stack), so its rebuild is that one image.
 #
 # The build/test/smoke/docs chain runs in dev-cuda so the .cu surface is compile
 # and link verified; docker-compose.ci.yml drops the GPU reservation so it
@@ -94,11 +94,11 @@ jobs:
     name: Lint and secret scan
     needs: changes
     runs-on: ubuntu-24.04
-    # Runs in the lint image: pre-commit, the tools its hooks call and
-    # gitleaks, with no C++ or CUDA compiler stack and no baked dependency.
+    # Runs in the lint image: toolkeeper and the tools toolkeeper.toml names,
+    # with no C++ or CUDA compiler stack and no baked dependency.
     # It is rebuilt only when an image definition changed (`images`), and that
-    # rebuild is of the lint stage alone, so a lock bump leaves the job on
-    # the pulled image and a Dockerfile change costs it one small stage.
+    # rebuild is of the lint image alone, so a lock bump leaves the job on
+    # the pulled image and a Dockerfile change costs it one small image.
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -348,9 +348,14 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           service: dev-cuda
           rebuild: ${{ needs.changes.outputs.images == 'true' || needs.changes.outputs.bakes_gate == 'true' }}
-      # No ccache here: clang-tidy does not compile through the launcher --
-      # every cache this job ever saved was ~191 bytes (see CHECKS_CCACHE in
-      # mk/checks.mk for the same rule on nightly legs).
+      # No ccache is restored or saved here: clang-tidy does not compile
+      # through the launcher (see CHECKS_CCACHE in mk/checks.mk for the same
+      # rule on nightly legs). The documentation build below does compile the
+      # libraries its pages depend on, and the launcher needs a directory it
+      # can write: without this step Docker creates the bind's source as root
+      # and the first compile stops on it.
+      - name: Prepare ccache dir
+        run: mkdir -p .ccache
       - name: clang-tidy (gated checks)
         run: docker compose run --rm -T dev-cuda make static
       # Doxygen ships in dev-base, which dev-cuda extends, so the docs

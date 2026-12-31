@@ -1,6 +1,12 @@
 # ==============================================================================
 # apex/Coverage.cmake - Code coverage infrastructure (LLVM source-based)
 # ==============================================================================
+#
+# The instrumentation and the report are toolkeeper's, made with the llvm-cov
+# toolkeeper.toml names (toolkeeper_coverage, toolkeeper_coverage_report). What
+# is here is the project's: which targets are instrumented, which library each
+# source file is counted for, the landing page and the figures the coverage
+# gate reads.
 
 include_guard(GLOBAL)
 
@@ -9,11 +15,6 @@ include_guard(GLOBAL)
 # ------------------------------------------------------------------------------
 
 option(ENABLE_COVERAGE "Enable code coverage instrumentation" OFF)
-
-set(APEX_COVERAGE_LLVM_VERSION
-    "21"
-    CACHE STRING "LLVM tools version suffix (e.g., 21 for llvm-cov-21)"
-)
 
 set(APEX_COVERAGE_OUTPUT_DIR
     "${CMAKE_BINARY_DIR}/coverage"
@@ -41,7 +42,7 @@ set_property(GLOBAL PROPERTY APEX_COVERAGE_MAPPINGS "")
 # apex_coverage_init()
 #
 # Initialize coverage infrastructure. Call once after project().
-# Creates interface library for coverage flags and locates LLVM tools.
+# Creates the interface library that carries the instrumentation.
 # ------------------------------------------------------------------------------
 function (apex_coverage_init)
   if (NOT ENABLE_COVERAGE)
@@ -77,52 +78,27 @@ function (apex_coverage_init)
     return()
   endif ()
 
-  # Locate LLVM tools
-  set(_ver "${APEX_COVERAGE_LLVM_VERSION}")
-
-  find_program(APEX_LLVM_PROFDATA NAMES "llvm-profdata-${_ver}" "llvm-profdata")
-  find_program(APEX_LLVM_COV NAMES "llvm-cov-${_ver}" "llvm-cov")
-
-  if (NOT APEX_LLVM_PROFDATA OR NOT APEX_LLVM_COV)
-    message(FATAL_ERROR "[Coverage] llvm-profdata/llvm-cov not found")
+  # Coverage is measured on unoptimized code
+  if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(WARNING "[Coverage] Requires a Debug build (found: ${CMAKE_BUILD_TYPE})")
+    set(ENABLE_COVERAGE
+        OFF
+        PARENT_SCOPE
+    )
+    return()
   endif ()
 
-  # Interface library for coverage flags
+  # What links the interface library is compiled and linked with Clang's
+  # instrumentation, MC/DC included. A build that asked for coverage and has
+  # no llvm-cov stops here.
   if (NOT TARGET apex_coverage_flags)
     add_library(apex_coverage_flags INTERFACE)
     add_library(apex::coverage_flags ALIAS apex_coverage_flags)
-
-    target_compile_options(
-      apex_coverage_flags
-      INTERFACE $<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:
-                -fprofile-instr-generate
-                -fcoverage-mapping
-                -fcoverage-mcdc>
-                $<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:C>>:
-                -fprofile-instr-generate
-                -fcoverage-mapping
-                -fcoverage-mcdc>
-    )
-
-    # Link options conditional on Clang linker (CUDA links with GCC)
-    target_link_options(
-      apex_coverage_flags
-      INTERFACE
-      $<$<AND:$<CONFIG:Debug>,$<LINK_LANG_AND_ID:CXX,Clang>>:
-      -fprofile-instr-generate
-      -fcoverage-mapping>
-      $<$<AND:$<CONFIG:Debug>,$<LINK_LANG_AND_ID:C,Clang>>:
-      -fprofile-instr-generate
-      -fcoverage-mapping>
-    )
-
+    toolkeeper_coverage(apex_coverage_flags MCDC REQUIRED)
     install(TARGETS apex_coverage_flags EXPORT apexTargets)
   endif ()
 
-  message(STATUS "[Coverage] Enabled (LLVM ${_ver})")
-  message(STATUS "[Coverage]   profdata: ${APEX_LLVM_PROFDATA}")
-  message(STATUS "[Coverage]   cov:      ${APEX_LLVM_COV}")
-  message(STATUS "[Coverage]   output:   ${APEX_COVERAGE_OUTPUT_DIR}")
+  message(STATUS "[Coverage] Enabled, output: ${APEX_COVERAGE_OUTPUT_DIR}")
 
   # Generate targets at end of configure
   cmake_language(DEFER CALL _apex_coverage_finalize)
@@ -173,8 +149,6 @@ function (_apex_coverage_finalize)
   list(LENGTH _mappings _count)
   message(STATUS "[Coverage] Generating targets for ${_count} mapping(s)")
 
-  file(MAKE_DIRECTORY "${APEX_COVERAGE_OUTPUT_DIR}")
-
   # Compute area per lib from filesystem layout (dir under src/, demos/, or apps/).
   # This is the only place the build infra encodes layout, and it only knows
   # about the top-level roots -- everything beneath is auto-discovered.
@@ -194,24 +168,56 @@ function (_apex_coverage_finalize)
     endif ()
   endforeach ()
 
-  # Write manifest
-  set(_manifest "${APEX_COVERAGE_OUTPUT_DIR}/manifest.cmake")
+  # Write manifest. It and the page's script are kept with the build's own
+  # files: the report's directory is removed whole before each report.
+  set(_manifest "${CMAKE_BINARY_DIR}/CMakeFiles/coverage_manifest.cmake")
   # Per-library source dirs (dedup: a lib registered by several tests appears
-  # once) let each library's report scope to its own sources.
+  # once) let each library's figures scope to its own sources.
   set(_lib_dirs "${_lib_sources}")
   list(REMOVE_DUPLICATES _lib_dirs)
-  _apex_coverage_write_manifest("${_manifest}" "${_mappings}" "${_lib_areas}" "${_lib_dirs}")
+  _apex_coverage_write_manifest("${_manifest}" "${_lib_areas}" "${_lib_dirs}")
 
-  # Write generator script
-  set(_generator "${APEX_COVERAGE_OUTPUT_DIR}/generate_report.cmake")
-  _apex_coverage_write_generator("${_generator}")
+  # Write the landing page's script
+  set(_page "${CMAKE_BINARY_DIR}/CMakeFiles/coverage_landing_page.cmake")
+  _apex_coverage_write_page_script("${_page}")
 
-  # Target: coverage-report
-  add_custom_target(
+  # Object set: every instrumented unit-test binary (unique) plus its library.
+  # Passing every binary lets each covered function resolve regardless of
+  # which test exercised it.
+  set(_objects "")
+  foreach (_mapping IN LISTS _mappings)
+    string(REPLACE ":" ";" _parts "${_mapping}")
+    list(GET _parts 0 _test)
+    list(APPEND _objects "${_test}")
+  endforeach ()
+  foreach (_mapping IN LISTS _mappings)
+    string(REPLACE ":" ";" _parts "${_mapping}")
+    list(GET _parts 1 _lib)
+    list(APPEND _objects "${_lib}")
+  endforeach ()
+  list(REMOVE_DUPLICATES _objects)
+
+  # Target: coverage-report. One measure over the union of every unit test's
+  # profile: the annotated sources, the LCOV export and the per-file summary.
+  # The landing page and the gate's figures are then derived from the summary.
+  toolkeeper_coverage_report(
     coverage-report
-    COMMAND ${CMAKE_COMMAND} -DMANIFEST=${_manifest} -P "${_generator}"
-    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-    COMMENT "[Coverage] Generating reports..."
+    OBJECTS
+    ${_objects}
+    PROFILES
+    "${CMAKE_BINARY_DIR}"
+    OUTPUT
+    "${APEX_COVERAGE_OUTPUT_DIR}"
+    IGNORE
+    "${APEX_COVERAGE_IGNORE_REGEX}"
+    MCDC
+    QUIET
+    REQUIRED
+  )
+  add_custom_command(
+    TARGET coverage-report
+    POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -DMANIFEST=${_manifest} -P "${_page}"
     VERBATIM
   )
 
@@ -228,33 +234,20 @@ endfunction ()
 # ------------------------------------------------------------------------------
 # Internal: Write manifest
 # ------------------------------------------------------------------------------
-function (_apex_coverage_write_manifest _file _mappings _lib_areas _lib_dirs)
+function (_apex_coverage_write_manifest _file _lib_areas _lib_dirs)
   set(_content "# Coverage manifest (auto-generated)\n")
-  string(APPEND _content "set(COVERAGE_MAPPINGS\n")
-  foreach (_m IN LISTS _mappings)
-    string(APPEND _content "  \"${_m}\"\n")
-  endforeach ()
-  string(APPEND _content ")\n")
   string(APPEND _content "set(COVERAGE_LIB_AREAS\n")
   foreach (_a IN LISTS _lib_areas)
     string(APPEND _content "  \"${_a}\"\n")
   endforeach ()
   string(APPEND _content ")\n")
-  # lib|abs-source-dir, used to scope each library's report to its own sources.
+  # lib|abs-source-dir, used to scope each library's figures to its own sources.
   string(APPEND _content "set(COVERAGE_LIB_SOURCES\n")
   foreach (_s IN LISTS _lib_dirs)
     string(APPEND _content "  \"${_s}\"\n")
   endforeach ()
   string(APPEND _content ")\n")
-  string(APPEND _content "set(LLVM_PROFDATA \"${APEX_LLVM_PROFDATA}\")\n")
-  string(APPEND _content "set(LLVM_COV \"${APEX_LLVM_COV}\")\n")
   string(APPEND _content "set(OUTPUT_DIR \"${APEX_COVERAGE_OUTPUT_DIR}\")\n")
-  string(APPEND _content "set(IGNORE_REGEX \"${APEX_COVERAGE_IGNORE_REGEX}\")\n")
-  string(APPEND _content "set(BUILD_DIR \"${CMAKE_BINARY_DIR}\")\n")
-  string(APPEND _content "set(LIB_DIR \"${CMAKE_LIBRARY_OUTPUT_DIRECTORY}\")\n")
-  # Coverage is measured from unit tests only; they live in bin/utests/ (the
-  # per-test-type output dir). ptest/dtest do not register coverage mappings.
-  string(APPEND _content "set(TEST_DIR \"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/utests\")\n")
   file(
     GENERATE
     OUTPUT "${_file}"
@@ -263,12 +256,12 @@ function (_apex_coverage_write_manifest _file _mappings _lib_areas _lib_dirs)
 endfunction ()
 
 # ------------------------------------------------------------------------------
-# Internal: Write report generator script
+# Internal: Write the landing page's script
 # ------------------------------------------------------------------------------
-function (_apex_coverage_write_generator _file)
+function (_apex_coverage_write_page_script _file)
   set(_script
       [=[
-# Coverage report generator (auto-generated)
+# Coverage landing page and gate figures (auto-generated)
 cmake_minimum_required(VERSION 3.20)
 
 if (NOT DEFINED MANIFEST)
@@ -291,34 +284,10 @@ function (_pct _v _c _out)
   endif ()
 endfunction ()
 
-# Find .profraw files
-file(GLOB_RECURSE _profraw "${BUILD_DIR}/*.profraw")
-list(LENGTH _profraw _count)
-
-if (_count EQUAL 0)
-  message(FATAL_ERROR "[Coverage] No .profraw files found. Run tests first.")
-endif ()
-
-message(STATUS "[Coverage] Found ${_count} .profraw file(s)")
-
-# Merge into single profdata
-set(_profdata "${OUTPUT_DIR}/merged.profdata")
-execute_process(
-  COMMAND "${LLVM_PROFDATA}" merge -sparse ${_profraw} -o "${_profdata}"
-  RESULT_VARIABLE _rc
-)
-if (NOT _rc EQUAL 0)
-  message(FATAL_ERROR "[Coverage] profdata merge failed")
-endif ()
-
-message(STATUS "[Coverage] Merged: ${_profdata}")
-
-# Single-pass union coverage.
-#
 # Every covered file is measured once, from the merged profile of all unit tests
 # (the union): a library is credited for every test that exercises its code, and
 # each source file is counted exactly once -- no per-include header duplication,
-# no per-test under-crediting. One `llvm-cov export` emits per-file summaries for
+# no per-test under-crediting. The report's summary holds per-file figures for
 # the whole tree; the per-library table and the aggregate are both derived from
 # it by attributing each file to the library whose source directory owns it.
 #
@@ -332,98 +301,10 @@ foreach (_entry IN LISTS COVERAGE_LIB_SOURCES)
   list(APPEND _lib_dirs "${_slib}")
 endforeach ()
 
-# Object set: every instrumented unit-test binary (unique) plus its shared
-# library. The first test is llvm-cov's positional binary, the rest are -object;
-# passing every binary lets each covered function resolve regardless of which
-# test exercised it.
-set(_all_tests "")
-set(_reg_libs "")
-foreach (_mapping IN LISTS COVERAGE_MAPPINGS)
-  string(REPLACE ":" ";" _parts "${_mapping}")
-  list(GET _parts 0 _test)
-  list(GET _parts 1 _lib)
-  if (NOT "${_test}" IN_LIST _all_tests)
-    list(APPEND _all_tests "${_test}")
-  endif ()
-  if (NOT "${_lib}" IN_LIST _reg_libs)
-    list(APPEND _reg_libs "${_lib}")
-  endif ()
-endforeach ()
-
-set(_main "")
-set(_objs "")
-foreach (_test IN LISTS _all_tests)
-  set(_test_exe "${TEST_DIR}/${_test}")
-  if (NOT EXISTS "${_test_exe}")
-    message(WARNING "[Coverage] Test not found: ${_test_exe}")
-    continue()
-  endif ()
-  if (NOT _main)
-    set(_main "${_test_exe}")
-  else ()
-    list(APPEND _objs "-object=${_test_exe}")
-  endif ()
-endforeach ()
-foreach (_lib IN LISTS _reg_libs)
-  set(_lib_so "${LIB_DIR}/lib${_lib}.so")
-  # Header-only (INTERFACE) libs have no .so; their code lives in the test binary.
-  if (EXISTS "${_lib_so}")
-    list(APPEND _objs "-object=${_lib_so}")
-  endif ()
-endforeach ()
-if (NOT _main)
-  message(FATAL_ERROR "[Coverage] No usable test binaries for the report")
-endif ()
-
-# One annotated HTML report over every binary -- each source file rendered once.
-file(MAKE_DIRECTORY "${OUTPUT_DIR}/html")
-execute_process(
-  COMMAND "${LLVM_COV}" show "${_main}" ${_objs}
-    "-instr-profile=${_profdata}"
-    "-format=html"
-    "-show-mcdc"
-    "-output-dir=${OUTPUT_DIR}/html"
-    "-ignore-filename-regex=${IGNORE_REGEX}"
-  OUTPUT_QUIET ERROR_QUIET
-)
-message(STATUS "[Coverage] Annotated report: ${OUTPUT_DIR}/html/index.html")
-
-# One aggregate LCOV export over the union (downloadable with the report
-# artifact; consumed by no workflow today, but kept as a standard interchange
-# format for external coverage tooling).
-execute_process(
-  COMMAND "${LLVM_COV}" export "${_main}" ${_objs}
-    "-instr-profile=${_profdata}"
-    "-ignore-filename-regex=${IGNORE_REGEX}"
-    "-format=lcov"
-  OUTPUT_FILE "${OUTPUT_DIR}/lcov.info"
-  ERROR_QUIET
-)
-
-# One per-file summary export drives every per-library and aggregate number.
-# stderr is quieted: a whole-tree union over every binary reports functions whose
-# structural hash differs across the binaries they were inlined into ("N
-# functions have mismatched data"). The matching records are still applied, so
-# the counted coverage is unaffected (the export totals equal an independent
-# union report); the warning would otherwise be non-actionable noise every run.
-set(_summary_json "${OUTPUT_DIR}/summary.json")
-execute_process(
-  COMMAND "${LLVM_COV}" export "${_main}" ${_objs}
-    "-instr-profile=${_profdata}"
-    "-ignore-filename-regex=${IGNORE_REGEX}"
-    "-summary-only" "-format=text"
-  OUTPUT_FILE "${_summary_json}"
-  RESULT_VARIABLE _rc
-  ERROR_QUIET
-)
-if (NOT _rc EQUAL 0)
-  message(FATAL_ERROR "[Coverage] summary export failed")
-endif ()
-
 # Attribute each file's per-metric counts to its owning library. Files under no
 # registered library's source dir are pooled under "__unattributed__" so they
 # still count in the aggregate and are reported, never silently dropped.
-file(READ "${_summary_json}" _json)
+file(READ "${OUTPUT_DIR}/summary.json" _json)
 string(JSON _nfiles LENGTH "${_json}" "data" 0 "files")
 set(_metrics regions functions lines branches mcdc)
 set(_seen_libs "")

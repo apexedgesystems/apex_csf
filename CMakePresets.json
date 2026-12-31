@@ -118,8 +118,7 @@
       "inherits": "hosted-x86_64-debug",
       "binaryDir": "build/hosted-x86_64-coverage",
       "cacheVariables": {
-        "ENABLE_COVERAGE": "ON",
-        "APEX_COVERAGE_LLVM_VERSION": "21"
+        "ENABLE_COVERAGE": "ON"
       }
     },
     {

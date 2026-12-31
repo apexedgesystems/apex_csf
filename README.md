@@ -210,6 +210,9 @@ make compose-testp
 
 ### Build Without Docker
 
+The host needs what [Requirements](#7-requirements) lists, toolkeeper and
+its CMake package among it.
+
 ```bash
 cmake --preset hosted-x86_64-debug
 cmake --build --preset hosted-x86_64-debug -j$(nproc)
@@ -374,6 +377,9 @@ All toolchains are pre-configured in Docker images. See
 - C++23 compiler (Clang 21 recommended)
 - CMake 3.24+
 - Ninja build system
+- [toolkeeper](https://github.com/apexedgesystems/toolkeeper#install) with
+  its CMake package: the build calls its tools (compiler cache, UPX,
+  sanitizers, coverage, Doxygen) through toolkeeper's functions
 
 **Optional:**
 
@@ -382,8 +388,11 @@ All toolchains are pre-configured in Docker images. See
 - SuiteSparse (KLU sparse solver, circuit simulation)
 - Rust toolchain (CLI tools)
 - Python 3.11+ with uv (CLI tools)
-- Node.js 20+ on PATH when the pre-commit hooks run outside the container
-  (prettier and markdownlint run on the system node; the dev image ships one)
+- The tools `toolkeeper.toml` names (`toolkeeper doctor` lists what is
+  missing; the dev image ships them all). A build goes without a build tool
+  that is missing: no compiler cache, no packed copies, no docs target. The
+  format targets need theirs; the commit hook can run them in the lint
+  image, so commits on the host need docker alone.
 
 All dependencies are available in the provided Docker images.
 
