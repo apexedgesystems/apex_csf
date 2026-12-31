@@ -564,6 +564,9 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- `make docs-check` fails when the documentation build fails, where it
+  passed a build that had stopped.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - A build with `-DENABLE_CLANG_TIDY=ON` checks this project's sources and
   completes, where it stopped in a fetched dependency that read the same
   option. ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))

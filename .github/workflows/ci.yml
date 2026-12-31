@@ -348,9 +348,14 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           service: dev-cuda
           rebuild: ${{ needs.changes.outputs.images == 'true' || needs.changes.outputs.bakes_gate == 'true' }}
-      # No ccache here: clang-tidy does not compile through the launcher --
-      # every cache this job ever saved was ~191 bytes (see CHECKS_CCACHE in
-      # mk/checks.mk for the same rule on nightly legs).
+      # No ccache is restored or saved here: clang-tidy does not compile
+      # through the launcher (see CHECKS_CCACHE in mk/checks.mk for the same
+      # rule on nightly legs). The documentation build below does compile the
+      # libraries its pages depend on, and the launcher needs a directory it
+      # can write: without this step Docker creates the bind's source as root
+      # and the first compile stops on it.
+      - name: Prepare ccache dir
+        run: mkdir -p .ccache
       - name: clang-tidy (gated checks)
         run: docker compose run --rm -T dev-cuda make static
       # Doxygen ships in dev-base, which dev-cuda extends, so the docs
