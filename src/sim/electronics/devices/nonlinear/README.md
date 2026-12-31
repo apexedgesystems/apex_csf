@@ -208,8 +208,11 @@ and leaves the device untouched:
   zero;
 - `PHI` or `PB` not positive at the device temperature (the model takes the
   root of both, and both fall as the device heats: a `PHI` of 0.65 V is
-  0.32 V at 450 K and below zero at 600 K), or `KP` or the junctions'
-  saturation current not finite there.
+  0.32 V at 450 K and below zero at 600 K);
+- any quantity of the prepared device not a finite number: `KP` or a
+  junction's saturation current at the device temperature, with its area and
+  `M`, a value of the card that is not a number, or a product of card values
+  past the range of a `double`.
 
 The temperature laws are SPICE's, fitted to silicon around room temperature;
 a device far from it is taken as long as those quantities exist. `evaluate()`
@@ -266,21 +269,27 @@ The two models differ there by no more than 1.1e-18 A and S, which is within
 the absolute allowance.
 
 ngspice's step limiter takes the drain voltage as `vgs - (vgs - vds)` in
-floating point, which is one unit in the last place off the grid's at 99 of
-the 320 biases. There the comparison also holds `evaluate()` at the grid's
-own voltages, to the same tolerance, with one exception. At `vgs = 0.8 V`,
-`vds = -2 V`, `vbs = 0` the channel runs the other way with the bulk at its
-drain end's voltage, and ngspice holds the bulk one unit in the last place
+floating point, and for a channel that runs the other way takes the bulk
+voltage from that. At 99 of the 320 biases one or both of the voltages it
+holds differ from the grid's by that rounding: the drain's alone at 81, the
+bulk's alone at 15 and both at 3. A held drain voltage is between 1 and 123
+representable values off the grid's (123 at `vgs = 5 V`, `vds = 10 mV`).
+There the comparison also holds `evaluate()` at the grid's own voltages, to
+the same tolerance, with one exception, at one bias of three cards. At
+`vgs = 0.8 V`, `vds = -2 V`, `vbs = 0` the channel runs the other way with
+the bulk at its drain end's voltage, and ngspice holds the bulk 2.2e-16 V
 above it. The level's body-bias expression at the drain end is one at zero
-and below and another above, and `gmbs` differs between the two: by 1.2e-4
-to 1.6e-4 of its value on the three cards that combine the short-channel
-and narrow-channel effects, and within the tolerance on the others. Every
-other quantity is the same on both sides. `evaluate()` at the terminal
-voltages themselves gives the value at zero, which is what ngspice reports
-where it holds the bulk at the drain end exactly (`vgs = 1.0 V` at the same
-drain and bulk voltages), and the comparison allows `gmbs` 1e-3 of its
-value at that one bias. `MosfetLevel2_uTest.cpp` holds both sides against
-ngspice's values.
+and below and another above, and `gmbs` differs between the two: by 1.2e-4 to
+1.6e-4 of its value on the three cards that combine the short-channel and
+narrow-channel effects, and within the tolerance on the others. Every other
+quantity is the same on both sides. `evaluate()` at the terminal voltages
+themselves gives the value at zero, which is what ngspice reports where it
+holds the bulk at the drain end exactly (`vgs = 1.0 V` at the same drain and
+bulk voltages). For those three cards the comparison allows `gmbs` at the
+grid's own voltages 1e-3 of its value at that one bias; the largest
+difference it finds there is 1.6e-4. Every other card, and every other bias
+and quantity of those three, is held to the ordinary tolerance.
+`MosfetLevel2_uTest.cpp` holds both sides against ngspice's values.
 
 **Behaviour shared with ngspice's device.** The model reproduces these, so
 a result here is the result ngspice gives:
@@ -347,9 +356,10 @@ channel width `W - 2 WD + XW` not positive, `PHI` not positive, `NSUB` given
 at or below the intrinsic concentration at `TNOM`) and a temperature that is
 not one, as level 2 does: the device temperature or `TNOM` not a finite
 number of kelvins above zero, `PHI` not positive at the device temperature,
-`KP` or the junctions' saturation current not finite there. Both levels
-evaluate to the same `MosfetOperatingPoint` and stamp through the same
-function
+or any quantity of the prepared device not a finite number (at 4.2 K the
+intrinsic concentration is zero in a `double`, and a surface potential
+derived from `NSUB` is not finite). Both levels evaluate to the same
+`MosfetOperatingPoint` and stamp through the same function
 (`MosfetOperatingPoint.hpp`).
 
 `stampMosfetOperatingPoint` has two forms. Into a dense `MnaSystem` it
@@ -396,9 +406,10 @@ way (`MosfetCharge.hpp`), from the part of the card they share
 
 `prepare()` of either level fills the device's `charge` (a
 `MosfetChargeDevice`) and refuses a card whose capacitances, areas or
-perimeters are negative or not finite, and, where a junction has a
-capacitance, an `MJ`, `MJSW` or `FC` outside 0 to 1 or a junction potential
-that is not positive. At one bias:
+perimeters are negative or not finite, or come to a capacitance that is not
+finite at the device's size, and, where a junction has a capacitance, an
+`MJ`, `MJSW` or `FC` outside 0 to 1 or a junction potential that is not
+positive. At one bias:
 
 - `gateCapacitancesAt(at, vd, vg, vs, phi, oxide)` is Meyer's model: the
   oxide capacitance to the bulk while the device is off, two thirds of it to
@@ -497,9 +508,9 @@ point the drain current, `gm`, `gds`, `gmbs`, the turn-on and saturation
 voltages and both junction currents agree with ngspice's device to 1e-9 of
 the value and 1e-18 A or S besides (1e-12 V for the two voltages), which is
 what the test allows: of `evaluate()` as it returns it, at the terminal
-voltages ngspice holds the device at and, at the 99 biases where those are
-one unit in the last place off the grid's, at the grid's own as well, with
-no bias excepted. The largest differences measured, relative to the larger
+voltages ngspice holds the device at and, at the 99 biases where one or
+both of those differ from the grid's, at the grid's own as well, with no
+bias excepted. The largest differences measured, relative to the larger
 value and to at least 1 pA, 1 pS or 1 mV:
 
 | Quantity                        | Largest difference |

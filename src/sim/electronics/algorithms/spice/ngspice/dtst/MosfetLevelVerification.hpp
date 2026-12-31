@@ -15,9 +15,9 @@
  * ngspice reports it for the device.
  *
  * What is compared is evaluate()'s result as it returns it: at the terminal
- * voltages ngspice's load holds the device at, which at some biases are one
- * unit in the last place off the bias's, and there at the bias's own as
- * well.
+ * voltages ngspice's load holds the device at, which at some biases are a
+ * few representable values off the bias's (up to 123 on this grid), and
+ * there at the bias's own as well.
  *
  * The grid crosses both body-bias signs, cut-off, weak and strong inversion,
  * the linear region, saturation, a channel with no voltage across it and a
@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,16 @@ struct Bias {
   double vgs;
   double vds;
   double vbs;
+};
+
+/// One bias at which a card's `gmbs`, evaluated at the bias's own voltages, is held to
+/// a tolerance of its own in place of REL_TOL. It is for a bias where ngspice holds
+/// the device on the other side of zero at the drain end and the level's body-bias
+/// expression changes there; it applies at that bias alone, and only where the two
+/// are in fact on opposite sides.
+struct GmbsAllowance {
+  Bias at;         ///< The bias it applies at.
+  double relative; ///< Agreement required there, relative to ngspice's value.
 };
 
 /// What ngspice reports for the device at one bias.
@@ -105,9 +116,9 @@ inline std::vector<Bias> grid() {
 /// The drain and bulk voltages ngspice's load evaluates the device at for a bias.
 ///
 /// Its step limiter takes the drain voltage as vgs - (vgs - vds) in floating point,
-/// which at some biases is one unit in the last place off vds, and for a channel
-/// biased the other way takes the bulk-source voltage as the bulk-drain voltage
-/// plus that drain voltage.
+/// which at some biases is off vds by the rounding of the two subtractions (1 to 123
+/// representable values on this grid), and for a channel biased the other way takes
+/// the bulk-source voltage as the bulk-drain voltage plus that drain voltage.
 struct Held {
   double vds;
   double vbs;
@@ -179,14 +190,14 @@ inline bool ngspiceAt(NgspiceWrapper& ngspice, bool pChannel, const std::string&
  * @param card The model's `.model` card.
  * @param parameters The same card as a .model parameter list, LEVEL included.
  * @param instance Geometry and temperature of the transistor.
- * @param acrossZero Relative agreement required of `gmbs` at a bias's own voltages
- *                   where ngspice holds the device on the other side of zero at the
- *                   drain end: REL_TOL for a level whose expressions do not change
- *                   there.
+ * @param allowance The one bias, if any, at which this card's `gmbs` at the bias's
+ *                  own voltages is held to another tolerance. Everything else, at
+ *                  every bias of every card, is held to REL_TOL.
  */
 template <typename Level, typename Device, typename Model>
 void compareCard(const Model& card, const std::string& parameters,
-                 const MosfetSpiceInstance& instance, double acrossZero = REL_TOL) {
+                 const MosfetSpiceInstance& instance,
+                 const std::optional<GmbsAllowance>& allowance = std::nullopt) {
   ASSERT_TRUE(NgspiceWrapper::isLibngspiceAvailable()) << "libngspice not available";
   NgspiceWrapper ngspice;
 
@@ -201,11 +212,12 @@ void compareCard(const Model& card, const std::string& parameters,
   Worst von;
   Worst vdsat;
   Worst junctions;
-  Worst gmbsAcross;
+  Worst gmbsAllowed;
   int points = 0;
   int conducting = 0;
   int moved = 0;
   int across = 0;
+  int allowed = 0;
   for (const Bias& bias : grid()) {
     SCOPED_TRACE(testing::Message()
                  << "vgs = " << bias.vgs << ", vds = " << bias.vds << ", vbs = " << bias.vbs);
@@ -242,8 +254,8 @@ void compareCard(const Model& card, const std::string& parameters,
     COMPARE(junctions, OURS.ibs, reference.ibs, "ibs");
 
     // At the bias's own voltages, where ngspice holds the device at others: the same
-    // to the same tolerance, but for gmbs where the two are on either side of zero at
-    // the drain end.
+    // to the same tolerance, but for gmbs at the one bias the card has an allowance
+    // for, where the two are on either side of zero at the drain end.
     if (!HELD.isThe(bias)) {
       SCOPED_TRACE("at the bias's own voltages");
       ++moved;
@@ -253,15 +265,20 @@ void compareCard(const Model& card, const std::string& parameters,
       COMPARE(id, ID, reference.id, "id");
       COMPARE(gm, AT.channel.gm, reference.gm, "gm");
       COMPARE(gds, AT.channel.gds, reference.gds, "gds");
-      if ((bulkAboveDrainEnd(bias.vds, bias.vbs) <= 0.0) ==
-          (bulkAboveDrainEnd(HELD.vds, HELD.vbs) <= 0.0)) {
-        COMPARE(gmbs, AT.channel.gmbs, reference.gmbs, "gmbs");
-      } else {
+      const bool ACROSS = (bulkAboveDrainEnd(bias.vds, bias.vbs) <= 0.0) !=
+                          (bulkAboveDrainEnd(HELD.vds, HELD.vbs) <= 0.0);
+      if (ACROSS) {
         ++across;
+      }
+      if (ACROSS && allowance && allowance->at.vgs == bias.vgs && allowance->at.vds == bias.vds &&
+          allowance->at.vbs == bias.vbs) {
+        ++allowed;
         EXPECT_NEAR(AT.channel.gmbs, reference.gmbs,
-                    acrossZero * std::abs(reference.gmbs) + ABS_TOL)
-            << "gmbs across zero";
-        gmbsAcross.take(AT.channel.gmbs, reference.gmbs, REPORT_FLOOR);
+                    allowance->relative * std::abs(reference.gmbs) + ABS_TOL)
+            << "gmbs across zero, at the card's allowance";
+        gmbsAllowed.take(AT.channel.gmbs, reference.gmbs, REPORT_FLOOR);
+      } else {
+        COMPARE(gmbs, AT.channel.gmbs, reference.gmbs, "gmbs");
       }
       COMPARE_VOLTAGE(von, SIGN * AT.channel.von, reference.von, "von");
       COMPARE_VOLTAGE(vdsat, SIGN * AT.channel.vdsat, reference.vdsat, "vdsat");
@@ -277,8 +294,14 @@ void compareCard(const Model& card, const std::string& parameters,
              points, conducting, id.relative, gm.relative, gds.relative, gmbs.relative,
              von.relative, vdsat.relative, junctions.relative);
   fmt::print("  {} of them held by ngspice at other voltages than the bias's, {} across zero "
-             "at the drain end, where gmbs at the bias's own differs by {:.1e}\n",
-             moved, across, gmbsAcross.relative);
+             "at the drain end\n",
+             moved, across);
+  if (allowance) {
+    fmt::print("  gmbs at the bias's own voltages held to {:.1e} at {} bias (vgs = {}, vds = {}, "
+               "vbs = {}); it differs there by {:.1e}\n",
+               allowance->relative, allowed, allowance->at.vgs, allowance->at.vds,
+               allowance->at.vbs, gmbsAllowed.relative);
+  }
 }
 
 } // namespace sim::electronics::algorithms::spice::ngspice::verification

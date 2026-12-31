@@ -141,8 +141,11 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
    *         concentration at TNOM, TOX, M, the channel length L - 2 LD + XL or
    *         the channel width W - 2 WD + XW not positive, the device
    *         temperature or TNOM not a finite number of kelvins above zero, PHI
-   *         not positive at the device temperature, KP or the junctions'
-   *         saturation current not finite there. `device` is then not written.
+   *         not positive at the device temperature, or any quantity of the
+   *         prepared device not a finite number (KP or a junction's
+   *         saturation current at the device temperature, with its area and
+   *         M, and a surface potential derived from NSUB among them).
+   *         `device` is then not written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -221,7 +224,7 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
     const double IS_T = model.is * SATURATION_FACTOR;
     const double JS_T = model.js * SATURATION_FACTOR;
     // The model takes the root of the surface potential, which falls as the device heats.
-    if (!(PHI_T > 0.0) || !std::isfinite(KP_T) || !std::isfinite(SATURATION_FACTOR)) {
+    if (!(PHI_T > 0.0)) {
       return false;
     }
 
@@ -266,6 +269,38 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
       const double MOBILITY = model.u0 / RATIO_POWER * 1e-4; // m^2/V/s
       d.velocityScale = LEFF * model.vmax / MOBILITY;
       d.invVelocityScale = 1.0 / d.velocityScale;
+    }
+    // A device is given out only with every quantity a finite number: a
+    // saturation current times its area or M, or a surface potential from an
+    // intrinsic concentration that is zero in a double, can pass every test
+    // above and not be one.
+    if (!allFinite({d.beta,
+                    d.leff,
+                    d.weff,
+                    d.invL,
+                    d.vbi,
+                    d.phi,
+                    d.twoPhi,
+                    d.rootPhi,
+                    d.twoRootPhi3,
+                    d.gamma,
+                    d.xd,
+                    d.alpha,
+                    d.invXj,
+                    d.xjOverL,
+                    d.ldOverXj,
+                    d.narrowOverW,
+                    d.eta,
+                    d.vt,
+                    d.surfaceStates,
+                    d.theta,
+                    d.vmax,
+                    d.velocityScale,
+                    d.invVelocityScale,
+                    d.kappa,
+                    d.isDrain,
+                    d.isSource})) {
+      return false;
     }
     if (!prepareMosfetCharge(model.charge, instance,
                              {.oxide = OXIDE_CAP,

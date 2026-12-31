@@ -13,8 +13,10 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
 #include <string>
 
+using sim::electronics::algorithms::spice::ngspice::verification::GmbsAllowance;
 using sim::electronics::devices::nonlinear::MosfetLevel2;
 using sim::electronics::devices::nonlinear::MosfetLevel2Device;
 using sim::electronics::devices::nonlinear::MosfetLevel2Instance;
@@ -23,17 +25,21 @@ using sim::electronics::devices::nonlinear::spiceCardText;
 
 namespace {
 
-/// Agreement required of `gmbs`, relative to the value, at a bias's own voltages where
-/// ngspice holds the device on the other side of zero at the drain end. Level 2's
-/// body-bias expression there is one at zero and below and another above, and the two
-/// give `gmbs` up to 1.6e-4 of its value apart on the cards compared.
-constexpr double ACROSS_ZERO_TOL = 1e-3;
+/// The one bias at which three of the cards have `gmbs` at the bias's own voltages held
+/// to 1e-3 of its value. At vgs = 0.8 V, vds = -2 V, vbs = 0 ngspice holds the drain one
+/// unit in the last place above -2 V, which puts the bulk 2.2e-16 V above the channel's
+/// drain end, and the bias's own voltages put it at that end exactly. Level 2's
+/// body-bias expression is one at zero and below and another above. On the three cards
+/// that combine the short-channel and narrow-channel effects the two give `gmbs` up to
+/// 1.6e-4 of its value apart; on the others they agree to the ordinary tolerance.
+constexpr GmbsAllowance ACROSS_ZERO{.at = {.vgs = 0.8, .vds = -2.0, .vbs = 0.0}, .relative = 1e-3};
 
-/// Hold one card against ngspice over the grid.
-void compareCard(const MosfetLevel2Model& card, const MosfetLevel2Instance& instance) {
+/// Hold one card against ngspice over the grid, every quantity to the ordinary tolerance.
+void compareCard(const MosfetLevel2Model& card, const MosfetLevel2Instance& instance,
+                 const std::optional<GmbsAllowance>& allowance = std::nullopt) {
   sim::electronics::algorithms::spice::ngspice::verification::compareCard<MosfetLevel2,
                                                                           MosfetLevel2Device>(
-      card, spiceCardText(card), instance, ACROSS_ZERO_TOL);
+      card, spiceCardText(card), instance, allowance);
 }
 
 constexpr MosfetLevel2Instance WIDE{.w = 10e-6, .l = 2e-6};
@@ -156,7 +162,7 @@ TEST(MosfetLevel2Verification, EveryEffect) {
   card.vto = 0.75;
   card.u0 = 580.0;
   card.neff = 2.5;
-  compareCard(card, {.w = 8e-6, .l = 1.5e-6, .m = 2.0});
+  compareCard(card, {.w = 8e-6, .l = 1.5e-6, .m = 2.0}, ACROSS_ZERO);
 }
 
 /** @test Every effect but the limiting velocity, a given LAMBDA, junctions sized by their areas. */
@@ -167,7 +173,7 @@ TEST(MosfetLevel2Verification, GivenLambdaAndJunctionAreas) {
   card.vmax = 0.0;
   card.lambda = 0.03;
   card.js = 1e-4;
-  compareCard(card, {.w = 8e-6, .l = 1.5e-6, .m = 1.0, .ad = 20e-12, .as = 20e-12});
+  compareCard(card, {.w = 8e-6, .l = 1.5e-6, .m = 1.0, .ad = 20e-12, .as = 20e-12}, ACROSS_ZERO);
 }
 
 /* ----------------------------- P-Channel ----------------------------- */
@@ -223,7 +229,7 @@ TEST(MosfetLevel2Verification, PunchThroughHoldProcessParameters) {
 TEST(MosfetLevel2Verification, EveryEffectHot) {
   MosfetLevel2Instance instance{.w = 8e-6, .l = 1.5e-6};
   instance.temp = 273.15 + 85.0;
-  compareCard(everyEffectCard(), instance);
+  compareCard(everyEffectCard(), instance, ACROSS_ZERO);
 }
 
 /** @test Electrical parameters at -40 C, given at 25 C. */

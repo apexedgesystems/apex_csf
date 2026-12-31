@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 namespace sim::electronics::devices::nonlinear {
 
@@ -458,6 +459,18 @@ struct MosfetSpicePhysics {
   /// Whether a value can be a temperature (K): a finite number above zero.
   [[nodiscard]] static bool isTemperature(double kelvin) noexcept {
     return kelvin > 0.0 && std::isfinite(kelvin);
+  }
+
+  /// Whether every value of a list is a finite number. A prepared device is
+  /// tested with it before it is given out: a product or a quotient of card
+  /// values that leaves the range of a double is not a device's quantity.
+  [[nodiscard]] static bool allFinite(std::initializer_list<double> values) noexcept {
+    for (const double VALUE : values) {
+      if (!std::isfinite(VALUE)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Silicon's energy gap (eV) at a temperature (K).

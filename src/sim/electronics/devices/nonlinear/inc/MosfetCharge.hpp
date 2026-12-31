@@ -142,7 +142,9 @@ inline constexpr double CAPACITANCE_PER_KELVIN = 4.0e-4;
  *         area or a perimeter negative or not a number; and, where a
  *         junction has a capacitance, MJ or MJSW outside 0 to 1 (at 1 the
  *         charge has no finite value), FC outside 0 to 1, or a junction
- *         potential that is not positive. @p out is then not written.
+ *         potential that is not positive; and when a capacitance or a
+ *         junction's term is not finite at the given size. @p out is then
+ *         not written.
  * @note RT-safe.
  */
 [[nodiscard]] inline bool prepareMosfetCharge(const MosfetChargeModel& card,
@@ -199,6 +201,15 @@ inline constexpr double CAPACITANCE_PER_KELVIN = 4.0e-4;
     d.source = mosfet_charge_detail::junctionOf(SOURCE_ZERO_BIAS * BOTTOM, SIDEWALL * instance.ps,
                                                 card.fc, d);
     d.stores = true;
+  }
+  // The card's capacitances are multiplied by widths, lengths, areas,
+  // perimeters and M.
+  if (!MosfetSpicePhysics::allFinite(
+          {d.oxide, d.gateSourceOverlap, d.gateDrainOverlap, d.gateBulkOverlap, d.potential,
+           d.limit, d.drain.bottom, d.drain.sidewall, d.drain.forwardFarads, d.drain.forwardSlope,
+           d.drain.forwardCharge, d.source.bottom, d.source.sidewall, d.source.forwardFarads,
+           d.source.forwardSlope, d.source.forwardCharge})) {
+    return false;
   }
   out = d;
   return true;
