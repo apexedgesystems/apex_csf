@@ -1124,8 +1124,17 @@ struct ClosesAll {
     if (self->closeAllWhenFirstTold) {
       self->net->server.closeAllConnections();
     }
-    if (self->alsoCloseWhenFirstTold >= 0) {
-      self->net->server.closeConnection(self->alsoCloseWhenFirstTold);
+    if (self->closeAnotherWhenFirstTold) {
+      // Another client than the one being closed, whichever that turned out to be.
+      for (std::size_t i = 0; i < self->clientCount && self->closedInside < 0; ++i) {
+        self->closedInside = self->clients[i] != clientfd ? self->clients[i] : -1;
+      }
+      self->net->server.closeConnection(self->closedInside);
+      // Looked at here, before the call that is closing every client goes on.
+      self->otherToldInside = self->count == 2 && self->told[1] == self->closedInside;
+      self->otherGoneInside =
+          !self->isClient(self->closedInside) && ::fcntl(self->closedInside, F_GETFD) == -1;
+      self->firstStillAClientInside = self->isClient(clientfd) && ::fcntl(clientfd, F_GETFD) != -1;
     }
     if (self->acceptWhenFirstTold) {
       // The client being closed is in the set until this callback returns.
@@ -1148,6 +1157,11 @@ struct ClosesAll {
     return fds;
   }
 
+  [[nodiscard]] bool isClient(int clientfd) const {
+    std::lock_guard<std::mutex> lock(net->server.getMutex());
+    return net->server.getClientFds().count(clientfd) != 0;
+  }
+
   /// The clients told, ascending: a client told twice is in it twice.
   [[nodiscard]] std::vector<int> toldAscending() const {
     std::vector<int> fds(told.begin(), told.begin() + std::min(count, told.size()));
@@ -1157,10 +1171,16 @@ struct ClosesAll {
 
   Stepped* net{nullptr};
   bool closeAllWhenFirstTold{false};
-  int alsoCloseWhenFirstTold{-1};
+  bool closeAnotherWhenFirstTold{false};
   bool acceptWhenFirstTold{false};
   std::array<int, 8> told{};
   std::size_t count{0};
+  std::array<int, 3> clients{}; ///< The clients a callback may choose another from.
+  std::size_t clientCount{0};
+  int closedInside{-1}; ///< The client the first callback closed.
+  bool otherToldInside{false};
+  bool otherGoneInside{false};
+  bool firstStillAClientInside{false};
   std::unique_ptr<TcpSocketClient> late{};
   bool lateConnected{false};
   bool lateAccepted{false};
@@ -1236,7 +1256,8 @@ TEST(TcpSocketServerTest, CloseAllConnectionsFromAClosedCallbackLeavesThatClient
 /**
  * @test TcpSocketServerTest.AClientTheCallbackClosesDuringCloseAllIsToldOnce
  * @brief Verifies a client that a closed callback closes while closeAllConnections() runs
- *        is told once and not closed again.
+ *        is told and gone before that callback returns, the client being closed still a
+ *        client with an open descriptor, and that the call tells each client once.
  */
 TEST(TcpSocketServerTest, AClientTheCallbackClosesDuringCloseAllIsToldOnce) {
   Stepped net("9124");
@@ -1244,10 +1265,18 @@ TEST(TcpSocketServerTest, AClientTheCallbackClosesDuringCloseAllIsToldOnce) {
   net.server.setOnConnectionClosed({ClosesAll::closed, &calls});
   ASSERT_TRUE(net.connect(3));
   const std::vector<int> CLIENTS = calls.connected();
+  ASSERT_EQ(CLIENTS.size(), calls.clients.size());
+  std::copy(CLIENTS.begin(), CLIENTS.end(), calls.clients.begin());
+  calls.clientCount = CLIENTS.size();
 
-  // Whichever client is closed first, its callback closes one of the other two.
-  calls.alsoCloseWhenFirstTold = CLIENTS[1];
+  calls.closeAnotherWhenFirstTold = true;
   net.server.closeAllConnections();
+  ASSERT_GE(calls.closedInside, 0);
+  EXPECT_NE(calls.closedInside, calls.told[0]);
+  EXPECT_TRUE(calls.otherToldInside) << "the other client's callback had not run";
+  EXPECT_TRUE(calls.otherGoneInside) << "the other client was still a client or still open";
+  EXPECT_TRUE(calls.firstStillAClientInside) << "the client being closed was already gone";
+  EXPECT_EQ(calls.count, 3U);
   EXPECT_EQ(calls.toldAscending(), CLIENTS);
   EXPECT_EQ(net.server.connectionCount(), 0U);
 }
