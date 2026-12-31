@@ -44,8 +44,10 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: dev-base
-      # The dev stage copies its format tools from the lint image.
+      # The toolchain stage copies the build's tools from toolkeeper's share,
+      # and the dev stage the rest from the lint image.
       additional_contexts:
+        "tools:build": service:build-tools
         "tools:lint": service:lint
       args:
         <<: *build-args
@@ -62,10 +64,25 @@ services:
       context: .
       dockerfile: docker/base.Dockerfile
       target: build-base
+      # The toolchain stage copies the build's tools from toolkeeper's share.
+      additional_contexts:
+        "tools:build": service:build-tools
       args:
         <<: *build-args
     privileged: true
     command: bash
+
+  # toolkeeper's share (build-only): the stage `build` of the Dockerfile
+  # toolkeeper writes, which is /opt/toolkeeper and nothing else -- toolkeeper,
+  # its CMake package and the tools the build calls. The base file's toolchain
+  # stage copies it, so every image that builds has them.
+  build-tools:
+    image: apex.build-tools
+    build:
+      context: docker
+      dockerfile: toolkeeper.Dockerfile
+      target: build
+    profiles: ["build-only"]
 
   # Lint image: toolkeeper and the tools toolkeeper.toml names, with make and
   # no C++ or CUDA compiler stack. toolkeeper writes its Dockerfile from that

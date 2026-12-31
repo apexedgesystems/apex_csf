@@ -46,10 +46,11 @@ Dockerfile itself and every file a COPY or ADD takes from the repository. In
 docker/base.Dockerfile those copies are all in the `bakes` stage, which is
 what separates a bake from `images`. A Dockerfile is also built from the
 image of another when a stage copies from it (BUILT_ON): the base file from
-the lint image. One kind of copied file is not an
-input: a Cargo.toml. cargo needs every member manifest to read the workspace,
-but what it fetches is what Cargo.lock lists; a manifest edit that changed
-that would change the lock.
+the two images of the Dockerfile toolkeeper writes, its build tools and the
+lint image. One kind of copied file is not an input: a Cargo.toml. cargo
+needs every member manifest to read the workspace, but what it fetches is
+what Cargo.lock lists; a manifest edit that changed that would change the
+lock.
 
 A Dockerfile's lines are put together as docker's parser does it: a line
 that ends in one backslash continues on the next, and one that ends in two
@@ -195,9 +196,10 @@ IMAGE_BUILD_FILES = (
 )
 # A Dockerfile with a stage that copies from the image another one builds: a
 # change to the second rebuilds the images of the first. The base file's
-# dev-base stage copies its format tools from the lint image, which
-# docker-compose.yml gives it as a build context, so no COPY names a file of
-# the repository.
+# toolchain stage copies the build's tools from the stage `build` of the
+# Dockerfile toolkeeper writes, and its dev-base stage the format tools from
+# the lint image of the same file. docker-compose.yml gives it both as build
+# contexts, so no COPY names a file of the repository.
 BUILT_ON = {
     "docker/base.Dockerfile": ("docker/toolkeeper.Dockerfile",),
 }

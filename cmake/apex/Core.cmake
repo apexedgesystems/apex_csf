@@ -83,27 +83,32 @@ function (apex_module _name)
 endfunction ()
 
 # ------------------------------------------------------------------------------
-# apex_is_cuda_target(<target> <out_var>)
+# apex_add_upx_copy(<target>)
 #
-# Set <out_var> to TRUE if target has CUDA sources, FALSE otherwise.
+# A UPX-packed copy of an executable beside it, as upx/<file>.upx, in Release
+# and MinSizeRel builds; of a shared or module library too with
+# UPX_COMPRESS_SHARED. Respects the ENABLE_UPX toggle. A file UPX does not pack
+# is copied as it is, and the build says so.
 # ------------------------------------------------------------------------------
-function (apex_is_cuda_target _target _out_var)
-  set(_has_cuda FALSE)
-
-  get_target_property(_sources ${_target} SOURCES)
-  if (_sources)
-    foreach (_src IN LISTS _sources)
-      if (_src MATCHES "\\.(cu|cuh)$")
-        set(_has_cuda TRUE)
-        break()
-      endif ()
-    endforeach ()
+function (apex_add_upx_copy _target)
+  if (NOT ENABLE_UPX)
+    return()
   endif ()
 
-  set(${_out_var}
-      ${_has_cuda}
-      PARENT_SCOPE
+  get_target_property(_type ${_target} TYPE)
+  if (_type STREQUAL "EXECUTABLE" OR (UPX_COMPRESS_SHARED AND _type MATCHES
+                                                              "^(SHARED|MODULE)_LIBRARY$")
   )
+    toolkeeper_upx(
+      ${_target}
+      OUTPUT
+      "$<TARGET_FILE_DIR:${_target}>/upx/$<TARGET_FILE_NAME:${_target}>.upx"
+      CONFIGURATIONS
+      Release
+      MinSizeRel
+      ALLOW_UNPACKED
+    )
+  endif ()
 endfunction ()
 
 # ------------------------------------------------------------------------------
@@ -112,7 +117,8 @@ endfunction ()
 # Apply standard opt-in features to a target:
 #   - apex_add_doxygen (respects PROJECT_BUILD_DOCS)
 #   - apex_add_upx_copy (respects ENABLE_UPX)
-#   - apex_clang_tidy_cuda (if target has CUDA sources, respects ENABLE_CLANG_TIDY)
+#   - clang-tidy on its CUDA sources (respects ENABLE_CLANG_TIDY): the
+#     project's own headers, the findings alone, and the build goes on
 #
 # Safe to call on any target type. No-ops gracefully when features disabled
 # or when target was skipped (e.g., due to bare-metal BAREMETAL guard).
@@ -130,17 +136,20 @@ function (apex_standard_optins _target)
   apex_add_upx_copy(${_target})
 
   # CUDA-specific: clang-tidy on .cu files
-  apex_is_cuda_target(${_target} _has_cuda)
-  if (_has_cuda)
-    get_target_property(_sources ${_target} SOURCES)
-    set(_cu_files)
-    foreach (_src IN LISTS _sources)
-      if (_src MATCHES "\\.(cu)$")
-        list(APPEND _cu_files "${_src}")
-      endif ()
-    endforeach ()
+  if (ENABLE_CLANG_TIDY AND CMAKE_CUDA_COMPILER_LOADED)
+    get_target_property(_cu_files ${_target} SOURCES)
+    list(FILTER _cu_files INCLUDE REGEX "\\.cu$")
     if (_cu_files)
-      apex_clang_tidy_cuda(${_target} FILES ${_cu_files} ALLOW_FAILURE)
+      toolkeeper_clang_tidy_cuda(
+        ${_target}
+        FILES
+        ${_cu_files}
+        ARGS
+        --quiet
+        "--header-filter=^${CMAKE_SOURCE_DIR}/(src|prod)/"
+        --extra-arg=-Wno-everything
+        REPORT
+      )
     endif ()
   endif ()
 endfunction ()

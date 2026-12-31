@@ -7,7 +7,7 @@ include_guard(GLOBAL)
 # (after project() but before add_subdirectory calls).
 #
 # Features:
-#   - ccache/sccache for compiler caching
+#   - ccache for compiler caching
 #   - mold/lld for faster linking
 #   - Split DWARF for faster debug builds
 #   - Unity build support hints
@@ -16,40 +16,14 @@ include_guard(GLOBAL)
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# Compiler Cache (ccache or sccache)
+# Compiler Cache
 # ------------------------------------------------------------------------------
-option(APEX_USE_CCACHE "Use ccache/sccache if available" ON)
+# The compilers start through the ccache toolkeeper.toml names, where the image
+# holds it; a launcher given on the command line is kept.
+option(APEX_USE_CCACHE "Start the compilers through ccache" ON)
 
 if (APEX_USE_CCACHE)
-  # Prefer sccache (Rust-based, better for distributed builds), fall back to ccache
-  find_program(_CCACHE_PROGRAM NAMES sccache ccache)
-
-  if (_CCACHE_PROGRAM)
-    # Determine which one we found
-    get_filename_component(_CCACHE_NAME "${_CCACHE_PROGRAM}" NAME)
-
-    set(CMAKE_C_COMPILER_LAUNCHER
-        "${_CCACHE_PROGRAM}"
-        CACHE STRING ""
-    )
-    set(CMAKE_CXX_COMPILER_LAUNCHER
-        "${_CCACHE_PROGRAM}"
-        CACHE STRING ""
-    )
-
-    # CUDA support: ccache 4.4+, sccache 0.2.14+
-    # Check if nvcc wrapper works (some versions have issues)
-    if (CMAKE_CUDA_COMPILER)
-      set(CMAKE_CUDA_COMPILER_LAUNCHER
-          "${_CCACHE_PROGRAM}"
-          CACHE STRING ""
-      )
-    endif ()
-
-    message(STATUS "Compiler cache: ${_CCACHE_NAME} (${_CCACHE_PROGRAM})")
-  endif ()
-
-  unset(_CCACHE_PROGRAM CACHE)
+  toolkeeper_ccache()
 endif ()
 
 # ------------------------------------------------------------------------------

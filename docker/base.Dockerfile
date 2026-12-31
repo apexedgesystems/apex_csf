@@ -15,8 +15,9 @@
 #              format tools are the lint image's, copied from it.
 #
 # The lint image (`apex.lint`: the format check and the secret scan) is not a
-# stage of this file. toolkeeper writes its Dockerfile,
-# docker/toolkeeper.Dockerfile, from toolkeeper.toml.
+# stage of this file: toolkeeper writes docker/toolkeeper.Dockerfile from
+# toolkeeper.toml. That file's stage `build` is the share the toolchain copies:
+# toolkeeper, its CMake package and the tools the build calls.
 #
 # The bakes are the last layers of each tier. They are what changes most often
 # (a lock bump, a dependency pin), and a layer rebuilds whenever one beneath it
@@ -31,18 +32,18 @@
 #   docker compose build base                       # -> apex.base (dev-base)
 #   docker build --target build-base -f this .      # -> the lean compile/test tier
 #
-# dev-base copies from the `tools:lint` build context, which
-# docker-compose.yml points at the lint image. With plain docker, build
-# docker/toolkeeper.Dockerfile first and pass
-# --build-context tools:lint=docker-image://<its tag>.
+# The toolchain copies from the `tools:build` build context and dev-base from
+# `tools:lint`; docker-compose.yml points them at the share and the lint image.
+# With plain docker, build docker/toolkeeper.Dockerfile first (--target build
+# for the share) and pass --build-context <name>=docker-image://<its tag>.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
 # Versions more than one stage installs
 # ------------------------------------------------------------------------------
 # Declared before the first stage so each has one value; a stage that uses one
-# names it with a bare ARG. The format tools' versions are not here: they are
-# toolkeeper.toml's, and docker/toolkeeper.Dockerfile installs them.
+# names it with a bare ARG. The format and build tools' versions are not here:
+# they are toolkeeper.toml's, and docker/toolkeeper.Dockerfile installs them.
 #
 # RUST_VERSION: clippy's rule set and rustfmt's output move with the
 # toolchain, and CI treats both as code defects (-D warnings, the format
@@ -50,6 +51,16 @@
 # deliberately, with the tree clean under the new version, and with the
 # cargo-fmt version in toolkeeper.toml.
 ARG RUST_VERSION=1.98.0
+
+# ==============================================================================
+# Stages: build-tools, format-tools - toolkeeper's share and the lint image
+# ==============================================================================
+# `tools:build` and `tools:lint` are build contexts, not registry images:
+# docker-compose.yml points them at the stage `build` of the Dockerfile
+# toolkeeper writes (/opt/toolkeeper and nothing else) and at the lint image
+# built from it. Named here so a later stage copies from them; nothing is added.
+FROM tools:build AS build-tools
+FROM tools:lint AS format-tools
 
 # ==============================================================================
 # Stage: toolchain - what no lock or dependency pin decides
@@ -65,7 +76,6 @@ ARG USER
 ARG HOST_UID
 ARG HOST_GID
 ARG CMAKE_VERSION=4.2.3
-ARG UPX_VERSION=5.1.0
 ARG NINJA_VERSION=1.13.1
 ARG NINJA_SHA256=0830252db77884957a1a4b87b05a1e2d9b5f658b8367f82999a941884cbe0238
 
@@ -124,8 +134,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       git \
       # Build systems (ninja is installed from its release below)
       make cmake \
-      # Compiler acceleration (ccache=object cache, mold=fast linker)
-      ccache mold \
+      # Fast linker (the compiler cache is toolkeeper's, below)
+      mold \
       # Python for build scripts and the python tools
       python3 python3-pip python3-venv \
       # Privilege (sudoers entry below; profiling parity in dev-base)
@@ -138,18 +148,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       libssl-dev liblapacke-dev libopenblas-dev \
       # Archive and file utilities
       xz-utils file
-
-# ------------------------------------------------------------------------------
-# UPX - Executable Packer
-# ------------------------------------------------------------------------------
-# Compresses release executables. Distro version is outdated, so install from
-# GitHub.
-RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --waitretry=15 --timeout=30 -O /tmp/upx.tar.xz \
-      "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" && \
-    tar -C /tmp -xJf /tmp/upx.tar.xz && \
-    mv "/tmp/upx-${UPX_VERSION}-amd64_linux/upx" /usr/local/bin/upx && \
-    chmod +x /usr/local/bin/upx && \
-    rm -rf /tmp/upx.tar.xz "/tmp/upx-${UPX_VERSION}-amd64_linux"
 
 # ------------------------------------------------------------------------------
 # LLVM/Clang apt repository
@@ -170,18 +168,26 @@ RUN install -d -m 0755 /etc/apt/keyrings && \
     echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/$(lsb_release -sc)/ llvm-toolchain-$(lsb_release -sc)-20 main" \
       >> /etc/apt/sources.list.d/llvm.list
 
-# Compilers: full Clang 21 stack (primary) plus only the clang-20 driver, which
-# CMake selects as the CUDA host compiler when the toolkit is a clang major
-# behind (CMakeLists.txt). The rest of the 20 stack -- llvm-20, the sanitizer
-# runtimes, and the 20 analysis/format tooling -- has no consumer. Plus the
-# linker and the C++ runtime. The 21 analysis/format tooling lives in dev-base.
+# Compilers: the Clang 21 driver and runtimes (primary) plus only the clang-20
+# driver, which CMake selects as the CUDA host compiler when the toolkit is a
+# clang major behind (CMakeLists.txt). The rest of the 20 stack -- llvm-20, the
+# sanitizer runtimes, and the 20 analysis/format tooling -- has no consumer.
+# Plus the linker and the C++ runtime. llvm-21 comes with the build tools below.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
-      clang-21 llvm-21 libclang-rt-21-dev \
+      clang-21 libclang-rt-21-dev \
       clang-20 \
       lld libc++-dev libc++abi-dev
+
+# Build tools, toolkeeper's share: toolkeeper, its CMake package (found through
+# bin on the path) and UPX, at toolkeeper.toml's versions. Its apt.sh installs
+# the two tools both tiers call; dev-base runs it for the rest. It adds LLVM's
+# repository only where the image names none, so it runs after the lines above.
+COPY --from=build-tools /opt/toolkeeper /opt/toolkeeper
+RUN sh /opt/toolkeeper/apt.sh ccache llvm-cov
+ENV PATH="/opt/toolkeeper/bin:${PATH}"
 
 # Unversioned compiler symlinks default to Clang 21. cc/c++ also point at clang
 # so cargo and other tools that default to `cc` have a C/C++ driver -- the lean
@@ -452,14 +458,6 @@ USER ${USER}
 WORKDIR /home/${USER}
 
 # ==============================================================================
-# Stage: format-tools - the lint image, under a name dev-base copies from
-# ==============================================================================
-# `tools:lint` is a build context, not a registry image: docker-compose.yml
-# points it at the lint image, which is built from the Dockerfile toolkeeper
-# writes. Nothing is added here.
-FROM tools:lint AS format-tools
-
-# ==============================================================================
 # Stage: dev-base - toolchain + tooling (scanners, formatters, profilers, docs)
 #                   + the same baked dependencies build-base carries
 # ==============================================================================
@@ -495,31 +493,27 @@ USER root
 # ------------------------------------------------------------------------------
 # Dev System Packages
 # ------------------------------------------------------------------------------
-# Editor, docs generation, shell access, and manual CAN tooling.
+# Editor, Graphviz for the documentation, shell access, manual CAN tooling.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
       vim \
-      doxygen graphviz \
+      graphviz \
       ssh openssh-client \
       can-utils
 
 # ------------------------------------------------------------------------------
-# LLVM/Clang analysis and format tooling
+# LLVM/Clang analysis tooling
 # ------------------------------------------------------------------------------
-# clang-21 tidy/format/tools, the LLVM debugger, coverage, and
-# include-what-you-use. The compilers themselves live in the toolchain stage.
+# clang-tools-21, the debuggers and lcov. The compilers live in the toolchain
+# stage; the checks toolkeeper.toml names are installed below.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
-      clang-tidy-21 clang-tools-21 clang-format-21 \
-      lldb lcov iwyu gdb
-
-# Unversioned tooling symlinks default to Clang 21
-RUN ln -sf /usr/bin/clang-format-21 /usr/local/bin/clang-format && \
-    ln -sf /usr/bin/clang-tidy-21   /usr/local/bin/clang-tidy
+      clang-tools-21 \
+      lldb lcov gdb
 
 # ------------------------------------------------------------------------------
 # Bloaty - Binary Size Analysis
@@ -543,21 +537,28 @@ RUN git init -q /tmp/bloaty && \
     rm -rf /tmp/bloaty
 
 # ------------------------------------------------------------------------------
-# Format tools and the secret scanner (the lint image's)
+# The rest of the tools toolkeeper.toml names
 # ------------------------------------------------------------------------------
-# toolkeeper and what docker/toolkeeper.Dockerfile installed for it under
-# /opt/toolkeeper: the executables it copied, the Python environment that
-# holds the Python tools, and node with the node tools' packages. Copied from
-# the lint image, so the dev shell and the CI lint job run the same files at
-# the versions toolkeeper.toml names. clang-format, cargo fmt and cppcheck
-# are this image's own: the compilers' release line, the toolchain's Rust and
-# the distro package. So the lint image's Rust toolchain is not copied, and
-# its apt.sh is not run.
+# The share's script without a name installs what reads the build and the
+# toolchain stage left out: Doxygen, clang-tidy and include-what-you-use.
+RUN sh /opt/toolkeeper/apt.sh
+
+# What docker/toolkeeper.Dockerfile installed for the lint image: the
+# executables, the Python environment, node with its packages, and that
+# image's script for the distribution's checks (clang-format, cppcheck). The
+# dev shell and the CI lint job so run the same files. cargo fmt is the
+# toolchain's Rust, so the lint image's Rust toolchain is not copied.
 COPY --from=format-tools /opt/toolkeeper/bin /opt/toolkeeper/bin
 COPY --from=format-tools /opt/toolkeeper/python /opt/toolkeeper/python
 COPY --from=format-tools /opt/toolkeeper/node /opt/toolkeeper/node
-ENV PATH="/opt/toolkeeper/bin:${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
+COPY --from=format-tools /opt/toolkeeper/apt.sh /opt/toolkeeper/apt.sh
+RUN sh /opt/toolkeeper/apt.sh
+ENV PATH="${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
 RUN toolkeeper --version && node --version && black --version && cmake-format --version
+
+# Unversioned names for the two clang tools the distribution installs as -21.
+RUN ln -sf /usr/bin/clang-format-21 /usr/local/bin/clang-format && \
+    ln -sf /usr/bin/clang-tidy-21   /usr/local/bin/clang-tidy
 
 # ------------------------------------------------------------------------------
 # ninjatracing - Convert .ninja_log to chrome-tracing JSON
@@ -582,12 +583,11 @@ RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error
 #   semgrep     : pattern-based SAST
 # (mull mutation testing is deferred: no LLVM-21 release build yet.)
 
-# cppcheck + cbmc from the distro
+# cbmc from the distro (cppcheck is toolkeeper's, above)
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
-      cppcheck \
       cbmc
 
 # trivy: the release archive itself, checksum-verified. Upstream's install

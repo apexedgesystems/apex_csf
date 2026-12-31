@@ -33,13 +33,32 @@ All modules are included via `All.cmake` in strict dependency order:
 | `Coverage.cmake`          | Code coverage instrumentation and reporting                           |
 | `Testing.cmake`           | GTest/GMock unit, performance, and component tests                    |
 | `Docs.cmake`              | Doxygen per-library HTML + docs landing page                          |
-| `Upx.cmake`               | UPX-compressed artifact copies                                        |
-| `ClangTidy.cmake`         | clang-tidy for CUDA sources                                           |
 | `DataDefinitions.cmake`   | Struct dictionary manifest registration                               |
 | `Packaging.cmake`         | Application deployment packaging (`package_<APP>`)                    |
 | `Firmware.cmake`          | Bare-metal firmware targets (STM32, AVR, Pico, ESP32)                 |
 | `Summary.cmake`           | Configure-time build environment summary                              |
 | `All.cmake`               | Convenience include for all modules                                   |
+
+### Tools the build calls
+
+The modules wrap no tool. `toolkeeper.toml` names each tool the build calls
+and its version, the images install them, and the root `CMakeLists.txt` loads
+toolkeeper's CMake package, whose functions the modules call:
+
+| Function                     | Called from                         |
+| ---------------------------- | ----------------------------------- |
+| `toolkeeper_ccache`          | `BuildAcceleration.cmake`           |
+| `toolkeeper_upx`             | `Core.cmake` (`apex_add_upx_copy`)  |
+| `toolkeeper_sanitizers`      | root `CMakeLists.txt` (`SANITIZER`) |
+| `toolkeeper_clang_tidy`      | root `CMakeLists.txt`               |
+| `toolkeeper_clang_tidy_cuda` | `Core.cmake` (standard opt-ins)     |
+| `toolkeeper_coverage`        | `Coverage.cmake`                    |
+| `toolkeeper_coverage_report` | `Coverage.cmake`                    |
+| `toolkeeper_doxygen`         | `Docs.cmake`                        |
+
+What the modules keep is this project's own: which targets get a packed copy
+and where it goes, which libraries a coverage figure is attributed to, and
+which directories a library's pages are written from.
 
 ## Configuration Options
 
@@ -57,6 +76,7 @@ cmake -DCMAKE_BUILD_TYPE=Release  # Full optimization, NDEBUG defined
 | `APEX_TARGETS_VERBOSE` | OFF     | Print per-target details at configure |
 | `ENABLE_COVERAGE`      | OFF     | Enable code coverage (Debug only)     |
 | `ENABLE_UPX`           | ON      | Create UPX-compressed binaries        |
+| `UPX_COMPRESS_SHARED`  | OFF     | Pack shared libraries as well         |
 | `ENABLE_CLANG_TIDY`    | OFF     | Run clang-tidy during build           |
 | `PROJECT_BUILD_DOCS`   | ON      | Generate Doxygen documentation        |
 
@@ -245,13 +265,15 @@ This will:
 
 ### Output
 
-Reports are generated in `build/<preset>/coverage/<library>/`:
+Reports are generated in `build/<preset>/coverage/`:
 
-| File              | Purpose                                     |
-| ----------------- | ------------------------------------------- |
-| `html/index.html` | Interactive HTML report (browser)           |
-| `summary.txt`     | Text summary (terminal/CI logs)             |
-| `lcov.info`       | LCOV format (Codecov, Coveralls, GitLab CI) |
+| File               | Purpose                                         |
+| ------------------ | ----------------------------------------------- |
+| `index.html`       | Landing page: per-library and aggregate figures |
+| `html/index.html`  | Annotated source report (browser)               |
+| `lcov.info`        | LCOV format (Codecov, Coveralls, GitLab CI)     |
+| `summary.json`     | Per-file summary the figures are derived from   |
+| `.coverage-status` | Aggregate figures `make coverage-check` reads   |
 
 ### CUDA Limitations
 
@@ -574,7 +596,7 @@ The toolchain automatically:
 build/
   bin/
     MyApp           # Production apps (apex_add_app)
-    MyApp.upx       # UPX-compressed copy
+    upx/MyApp.upx   # UPX-compressed copy
     tools/          # Internal tools (apex_add_tool)
     utests/         # Unit tests
     ptests/         # Performance tests
@@ -584,11 +606,11 @@ build/
   docs/             # Doxygen output
   nvcc/             # CUDA intermediates (if enabled)
   packages/         # Release packages (per-app bin/ + lib/)
-  coverage/         # Coverage reports (per-library)
-    mylib/
-      html/         # Interactive HTML
-      summary.txt   # Text summary
-      lcov.info     # LCOV export
+  coverage/         # Coverage report
+    index.html      # Per-library and aggregate figures
+    html/           # Annotated sources
+    lcov.info       # LCOV export
+    summary.json    # Per-file summary
 ```
 
 ## Build Performance
@@ -597,7 +619,7 @@ The `BuildAcceleration` module auto-detects and enables optimizations:
 
 | Feature        | Tool              | Speedup          | Auto-enabled |
 | -------------- | ----------------- | ---------------- | ------------ |
-| Compiler cache | ccache/sccache    | 10-100x rebuilds | Yes          |
+| Compiler cache | ccache            | 10-100x rebuilds | Yes          |
 | Fast linker    | mold > lld > gold | 2-10x link time  | Yes (native) |
 | Split DWARF    | -gsplit-dwarf     | 2-5x debug link  | Yes (Debug)  |
 
@@ -605,7 +627,7 @@ The `BuildAcceleration` module auto-detects and enables optimizations:
 
 | Variable               | Default | Description                     |
 | ---------------------- | ------- | ------------------------------- |
-| `APEX_USE_CCACHE`      | ON      | Use ccache/sccache if found     |
+| `APEX_USE_CCACHE`      | ON      | Use ccache if found             |
 | `APEX_USE_FAST_LINKER` | ON      | Use mold/lld/gold if found      |
 | `APEX_USE_SPLIT_DWARF` | ON      | Split debug info (Debug builds) |
 

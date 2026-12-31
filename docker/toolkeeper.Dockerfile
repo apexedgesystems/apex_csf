@@ -3,7 +3,7 @@
 # pass --build-arg TOOLKEEPER=<an image holding /toolkeeper>.
 ARG TOOLKEEPER=toolkeeper-source
 FROM rust:1.89-slim-bullseye@sha256:a7a758a6c8493b507a3d75fa4dc3f41e2902f8f2eeb124ae5527df3d625539e6 AS toolkeeper-source
-RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '524733ff98183ddfabacd7b05b4a50ec6d2f9578' toolkeeper \
+RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '94d474c87bfdd58784321016728ba48ab6364403' toolkeeper \
  && mv /usr/local/bin/toolkeeper /toolkeeper
 FROM ${TOOLKEEPER} AS toolkeeper
 FROM node:26.13.0-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS node
@@ -14,30 +14,123 @@ RUN npm install --global --prefix /opt/toolkeeper/node \
 FROM rust:1.98.0-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS rust
 RUN rustup component add rustfmt \
  && mv "$(rustc --print sysroot)" /opt/rust
+FROM scratch AS amd64-upx
+ADD --checksum=sha256:946b7269d0f7fcc1c5da0f771ea7fe9c0fed3534cf41d285980830019b4bc95e https://github.com/upx/upx/releases/download/v5.1.0/upx-5.1.0-amd64_linux.tar.xz /archive
+FROM scratch AS arm64-upx
+ADD --checksum=sha256:222dde34dfa3244a31b06c97820ee651515270e524736f532ac8456783afe76e https://github.com/upx/upx/releases/download/v5.1.0/upx-5.1.0-arm64_linux.tar.xz /archive
+FROM ${TARGETARCH}-upx AS upx-archive
+# What needs the project's build: the tools a build calls and the checks
+# that read its compile database. The stage `build` is the share,
+# /opt/toolkeeper and nothing else: an image that builds the project
+# copies it and runs the apt.sh there.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build-tools
+COPY <<'EOF' /opt/toolkeeper/apt.sh
+#!/bin/sh
+# Written by toolkeeper: installs the distribution packages of the tools
+# that need the project's build, or of those among them its arguments
+# name. Run as root, in the image the tools are copied to.
+set -eu
+packages=
+repos=
+if [ $# -eq 0 ]; then
+  packages=""
+  set -- ccache clang-tidy doxygen include-what-you-use llvm-cov
+fi
+for tool in "$@"; do
+  case $tool in
+  ccache) packages="$packages ccache" ;;
+  clang-tidy) packages="$packages clang-tidy-21" repos="$repos a792d6c504c8035f" ;;
+  doxygen) packages="$packages doxygen" ;;
+  include-what-you-use) packages="$packages iwyu" ;;
+  llvm-cov) packages="$packages llvm-21" repos="$repos a792d6c504c8035f" ;;
+  *)
+    echo "apt.sh: $tool is not a tool this script installs" >&2
+    exit 2
+    ;;
+  esac
+done
+apt-get update
+if [ -n "$repos" ]; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl
+  . /etc/os-release
+  case " $repos " in *" a792d6c504c8035f "*)
+    if ! grep -rqsF "apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" /etc/apt/sources.list /etc/apt/sources.list.d; then
+      curl -fsSL --retry 5 -o /etc/apt/keyrings/toolkeeper-a792d6c504c8035f.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+      echo "deb [signed-by=/etc/apt/keyrings/toolkeeper-a792d6c504c8035f.asc] https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" \
+          > /etc/apt/sources.list.d/toolkeeper-a792d6c504c8035f.list
+    fi
+    ;;
+  esac
+  apt-get update
+fi
+set -f
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $packages
+set +f
+rm -rf /var/lib/apt/lists/*
+EOF
+
+COPY <<'EOF' /tmp/unpack.sh
+#!/bin/sh
+# Written by toolkeeper: takes each tool that comes as a release archive
+# out of its archive, which the build mounts. $1 is the architecture the
+# image is built for.
+set -eu
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xz-utils
+mkdir -p /opt/toolkeeper/bin
+tar -xOf /tmp/upx "upx-5.1.0-$1_linux/upx" >/opt/toolkeeper/bin/upx
+chmod 755 /opt/toolkeeper/bin/upx
+EOF
+
+ARG TARGETARCH
+RUN --mount=type=bind,from=upx-archive,source=/archive,target=/tmp/upx \
+    sh /tmp/unpack.sh "${TARGETARCH}"
+COPY --from=toolkeeper /toolkeeper /opt/toolkeeper/bin/toolkeeper
+RUN /opt/toolkeeper/bin/toolkeeper cmake --package /opt/toolkeeper/lib/cmake/Toolkeeper
+FROM scratch AS build
+COPY --from=build-tools /opt/toolkeeper /opt/toolkeeper
+# The tools image: toolkeeper and the checks that need the project's files
+# alone. What needs its build is the share's, above.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 COPY <<'EOF' /opt/toolkeeper/apt.sh
 #!/bin/sh
-# Written by toolkeeper: installs the distribution packages of the
-# manifest's tools. Run as root, in the image the tools are copied to.
+# Written by toolkeeper: installs the distribution packages of the tools
+# that need the project's files alone, or of those among them its
+# arguments name. Run as root, in the image the tools are copied to.
 set -eu
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates \
-      curl \
-      git \
-      libatomic1 \
-      make \
-      python3-venv
-. /etc/os-release
-if ! grep -rqsF "apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" /etc/apt/sources.list /etc/apt/sources.list.d; then
-  curl -fsSL --retry 5 -o /etc/apt/keyrings/toolkeeper-0.asc https://apt.llvm.org/llvm-snapshot.gpg.key
-  echo "deb [signed-by=/etc/apt/keyrings/toolkeeper-0.asc] https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" \
-      > /etc/apt/sources.list.d/toolkeeper-0.list
+packages=
+repos=
+if [ $# -eq 0 ]; then
+  packages="ca-certificates git libatomic1 make python3-venv"
+  set -- clang-format cppcheck
 fi
+for tool in "$@"; do
+  case $tool in
+  clang-format) packages="$packages clang-format-21" repos="$repos a792d6c504c8035f" ;;
+  cppcheck) packages="$packages cppcheck" ;;
+  *)
+    echo "apt.sh: $tool is not a tool this script installs" >&2
+    exit 2
+    ;;
+  esac
+done
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      clang-format-21 \
-      cppcheck
+if [ -n "$repos" ]; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl
+  . /etc/os-release
+  case " $repos " in *" a792d6c504c8035f "*)
+    if ! grep -rqsF "apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" /etc/apt/sources.list /etc/apt/sources.list.d; then
+      curl -fsSL --retry 5 -o /etc/apt/keyrings/toolkeeper-a792d6c504c8035f.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+      echo "deb [signed-by=/etc/apt/keyrings/toolkeeper-a792d6c504c8035f.asc] https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" \
+          > /etc/apt/sources.list.d/toolkeeper-a792d6c504c8035f.list
+    fi
+    ;;
+  esac
+  apt-get update
+fi
+set -f
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $packages
+set +f
 rm -rf /var/lib/apt/lists/*
 EOF
 
@@ -60,6 +153,7 @@ COPY --from=koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f93
 COPY --from=mvdan/shfmt:v3.12.0@sha256:307d265ffd25ce832899ae17c93ed5062fc3375c514bba8f52cbf52792735c4d /bin/shfmt /opt/toolkeeper/bin/shfmt
 COPY --from=node /opt/toolkeeper/node /opt/toolkeeper/node
 COPY --from=rust /opt/rust /opt/toolkeeper/rust
-COPY --from=toolkeeper /toolkeeper /opt/toolkeeper/bin/toolkeeper
+COPY --from=build /opt/toolkeeper/bin /opt/toolkeeper/bin
+COPY --from=build /opt/toolkeeper/lib /opt/toolkeeper/lib
 ENV PATH="/opt/toolkeeper/bin:/opt/toolkeeper/rust/bin:${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
 USER 1000:1000

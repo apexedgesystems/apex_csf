@@ -307,6 +307,13 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** The build calls its tools (the compiler cache, UPX,
+  clang-tidy, the sanitizers, coverage and Doxygen) through toolkeeper's CMake
+  package, so `APEX_COVERAGE_LLVM_VERSION` and the `APEX_CLANG_TIDY_CUDA_*`
+  options are removed and sccache is no longer picked up. Rebuild the images;
+  a build on a bare host needs toolkeeper installed, and sccache named in
+  `CMAKE_<LANG>_COMPILER_LAUNCHER`.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - The format tools, their versions and the commit hook are stated in
   `toolkeeper.toml` and run by toolkeeper in place of pre-commit. `make format`,
   `make format-check` and `make PRE_COMMIT_INSTALL=yes prep` keep their names;
