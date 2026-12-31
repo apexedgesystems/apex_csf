@@ -28,6 +28,8 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
+#include <vector>
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 
@@ -855,6 +857,149 @@ TEST(MosfetBsim3Test, PrepareRefusesATemperatureNotAboveZero) {
   for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs, AT.ibd,
                              AT.ibs, AT.gbd, AT.gbs}) {
     EXPECT_TRUE(std::isfinite(VALUE));
+  }
+}
+
+/**
+ * @test A device is given out only when every quantity of it is a finite number: a card and
+ *       temperatures that pass each test by themselves and leave the range of a double in
+ *       what is derived from them are refused and the device left alone. Beside each, a
+ *       card or a temperature near it is taken and its currents and derivatives are finite.
+ */
+TEST(MosfetBsim3Test, PrepareRefusesADeviceWithAQuantityThatIsNotFinite) {
+  const auto REFUSED = [](const MosfetBsim3Model& card, const MosfetBsim3Instance& instance) {
+    MosfetBsim3Device device;
+    device.leff = -1.0;
+    const bool TAKEN = MosfetBsim3::prepare(card, instance, device);
+    return !TAKEN && device.leff == -1.0;
+  };
+  const auto FINITE = [](const MosfetBsim3Model& card, const MosfetBsim3Instance& instance) {
+    MosfetBsim3Device device;
+    if (!MosfetBsim3::prepare(card, instance, device)) {
+      return false;
+    }
+    const auto AT = MosfetBsim3::evaluate(1.0, 1.0, 0.0, 0.0, device);
+    bool finite = true;
+    for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs,
+                               AT.ibd, AT.ibs, AT.gbd, AT.gbs}) {
+      finite = finite && std::isfinite(VALUE);
+    }
+    return finite;
+  };
+  const auto AT_KELVIN = [](MosfetBsim3Model card, MosfetBsim3Instance instance, double kelvin) {
+    card.tnom = kelvin;
+    instance.temp = kelvin;
+    return std::pair{card, instance};
+  };
+
+  // TNOM and the device at one cold temperature. At 4.2 K the intrinsic concentration is
+  // zero in a double; at 15 K it is not, and its square is. Liquid nitrogen is a device.
+  for (const bool SHORT_CHANNEL : {false, true}) {
+    const MosfetBsim3Model CARD = SHORT_CHANNEL ? shortChannelCard() : MosfetBsim3Model{};
+    const MosfetBsim3Instance INSTANCE = SHORT_CHANNEL ? SHORT : SQUARE;
+    for (const double KELVIN : {4.2, 15.0}) {
+      const auto [card, instance] = AT_KELVIN(CARD, INSTANCE, KELVIN);
+      EXPECT_TRUE(REFUSED(card, instance)) << KELVIN << " K, short channel " << SHORT_CHANNEL;
+    }
+    for (const double KELVIN : {77.0, 300.15}) {
+      const auto [card, instance] = AT_KELVIN(CARD, INSTANCE, KELVIN);
+      EXPECT_TRUE(FINITE(card, instance)) << KELVIN << " K, short channel " << SHORT_CHANNEL;
+    }
+  }
+
+  // A junction's current is its density times its area.
+  MosfetBsim3Model card;
+  MosfetBsim3Instance instance = SQUARE;
+  card.js = 1e300;
+  instance.ad = 1e10;
+  instance.as = 20e-12;
+  EXPECT_TRUE(REFUSED(card, instance)) << "JS times the drain's area not finite";
+  instance.ad = 20e-12;
+  instance.as = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "JS times the source's area not finite";
+  card.js = 1e-4;
+  instance.as = 20e-12;
+  EXPECT_TRUE(FINITE(card, instance)) << "JS = 1e-4 A/m^2 on 20 um^2";
+
+  // A junction's capacitance is the card's per area times its area. With no current
+  // density the junction's current is nothing whatever the area.
+  card = MosfetBsim3Model{};
+  card.js = 0.0;
+  card.jsw = 0.0;
+  card.cj = std::numeric_limits<double>::max();
+  instance = SQUARE;
+  instance.ad = 10.0;
+  instance.as = 20e-12;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CJ times the drain's area not finite";
+  instance.ad = 20e-12;
+  instance.as = 10.0;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CJ times the source's area not finite";
+  card.cj = 5.0e-4;
+  instance.as = 20e-12;
+  EXPECT_TRUE(FINITE(card, instance)) << "CJ = 0.5 mF/m^2 on 20 um^2";
+
+  // A value of the card that is not finite, or not a number.
+  card = chargeCard();
+  card.cgdo = std::numeric_limits<double>::infinity();
+  EXPECT_TRUE(REFUSED(card, SHORT)) << "CGDO not finite";
+  card.cgdo = 2.6e-10;
+  EXPECT_TRUE(FINITE(card, SHORT)) << "CGDO = 0.26 nF/m";
+  card = shortChannelCard();
+  card.keta = {std::numeric_limits<double>::quiet_NaN()};
+  EXPECT_TRUE(REFUSED(card, SHORT)) << "KETA not a number";
+  card = shortChannelCard();
+  card.ijth = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(REFUSED(card, SHORT)) << "IJTH not a number";
+
+  // A junction with no IJTH has no voltage at which it carries it, and a card with no
+  // substrate current no voltage at which that sets in: such a device is taken.
+  card = shortChannelCard();
+  card.ijth = 0.0;
+  EXPECT_TRUE(FINITE(card, SHORT)) << "IJTH = 0";
+}
+
+/**
+ * @test At any temperature a card is refused or gives a device whose currents and
+ *       derivatives are finite: TNOM and the device together from 4.2 K, where the
+ *       temperature laws are far outside what they were fitted to, to 1e8 K, and one of
+ *       the two at room temperature with the other at either end.
+ */
+TEST(MosfetBsim3Test, DeviceAtAnyTemperatureIsRefusedOrFinite) {
+  struct Kelvins {
+    double nominal;
+    double device;
+  };
+  std::vector<Kelvins> temperatures;
+  for (const double KELVIN : {4.2, 15.0, 77.0, 218.15, 300.15, 450.0, 1000.0, 1.0e8}) {
+    temperatures.push_back({KELVIN, KELVIN});
+  }
+  for (const double KELVIN : {4.2, 15.0, 1000.0, 1.0e8}) {
+    temperatures.push_back({300.15, KELVIN});
+    temperatures.push_back({KELVIN, 300.15});
+  }
+  for (const Kelvins& AT_T : temperatures) {
+    int which = 0;
+    for (MosfetBsim3Model model :
+         {MosfetBsim3Model{}, shortChannelCard(), chargeCard(), profileCard(), pChannelCard()}) {
+      model.tnom = AT_T.nominal;
+      MosfetBsim3Instance instance = SHORT_WITH_DIFFUSIONS;
+      instance.temp = AT_T.device;
+      MosfetBsim3Device device;
+      device.leff = -1.0;
+      if (!MosfetBsim3::prepare(model, instance, device)) {
+        EXPECT_EQ(device.leff, -1.0) << AT_T.nominal << " K, " << AT_T.device << " K, " << which;
+      } else {
+        for (const double GATE : {0.0, 1.0, 3.0}) {
+          const auto AT = MosfetBsim3::evaluate(1.0, GATE, 0.0, 0.0, device);
+          for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs,
+                                     AT.ibd, AT.ibs, AT.gbd, AT.gbs}) {
+            EXPECT_TRUE(std::isfinite(VALUE)) << AT_T.nominal << " K, " << AT_T.device
+                                              << " K, card " << which << ", gate " << GATE;
+          }
+        }
+      }
+      ++which;
+    }
   }
 }
 

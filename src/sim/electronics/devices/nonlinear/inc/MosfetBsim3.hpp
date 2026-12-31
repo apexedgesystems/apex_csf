@@ -419,9 +419,14 @@ struct MosfetBsim3 {
    *         MULU0 not positive, PSCBE1 negative with PSCBE2 positive, a
    *         channel doping at or below the intrinsic concentration, which
    *         leaves no surface potential, and a device temperature or TNOM
-   *         that is not a finite number of kelvins above zero. Of the charge: CLC negative and a
-   *         length or width of the charge not positive after its offsets,
-   *         as the model refuses them, and a CAPMOD other than 3.
+   *         that is not a finite number of kelvins above zero. Of the charge:
+   *         CLC negative and a length or width of the charge not positive
+   *         after its offsets, as the model refuses them, and a CAPMOD other
+   *         than 3. Refused last, a device with a quantity that is not a
+   *         finite number: a temperature at which the laws leave the range
+   *         of a double (TNOM and the device at 15 K), or a value of the
+   *         card that does so times a width, a length or an area. An IJTH
+   *         that is not a number is refused with the negative ones.
    *         `device` is then not written.
    *
    * @note RT-safe (no allocations, pure math).
@@ -432,7 +437,7 @@ struct MosfetBsim3 {
     const double TYPE = model.pChannel ? -1.0 : 1.0;
     const double TOXM = model.toxm.value_or(model.tox);
     if (!(model.tox > 0.0) || !(TOXM > 0.0) || !(instance.m > 0.0) || !(instance.mulu0 > 0.0) ||
-        !(model.nj > 0.0) || model.ijth < 0.0 || model.mobMod < 1 || model.mobMod > 3) {
+        !(model.nj > 0.0) || !(model.ijth >= 0.0) || model.mobMod < 1 || model.mobMod > 3) {
       return false;
     }
     if (!MosfetSpicePhysics::isTemperature(instance.temp) ||
@@ -916,6 +921,14 @@ struct MosfetBsim3 {
     c.mjswg = model.mjswg.value_or(model.mjsw);
 
     d.atZeroBody = body(0.0, d);
+    // A device is given out only with every quantity a finite number. The
+    // temperature laws leave the range of a double far from where they were
+    // fitted (at 15 K the square of the intrinsic concentration is zero, and
+    // the built-in potential taken from it is not finite), and a card's value
+    // times a width, a length or an area can do the same.
+    if (!everyQuantityFinite(d)) {
+      return false;
+    }
     device = d;
     return true;
   }
@@ -2133,6 +2146,82 @@ struct MosfetBsim3 {
   }
 
 private:
+  /// Whether every quantity of a prepared device is a finite number: the
+  /// device's own, what it stores and its body terms at no body bias. Three
+  /// are voltages at which something sets in, and are infinite where it
+  /// never does: a junction's without IJTH and the substrate current's
+  /// without its terms. They are tested for being a number.
+  [[nodiscard]] static bool everyQuantityFinite(const MosfetBsim3Device& d) noexcept {
+    const MosfetBsim3ChargeDevice& c = d.cv;
+    const MosfetBsim3Body& b = d.atZeroBody;
+    return MosfetSpicePhysics::allFinite({d.sign,         d.m,
+                                          d.leff,         d.weff,
+                                          d.cox,          d.invCox,
+                                          d.coxOverL,     d.invTox,
+                                          d.factor1,      d.vtm,
+                                          d.twoVtm,       d.vbsc,
+                                          d.phi,          d.sqrtPhi,
+                                          d.phis3,        d.invPhis3,
+                                          d.xdepSlope,    d.invXdepSlope,
+                                          d.vbiLessPhi,   d.dvt0,
+                                          d.dvt2,         d.shortArg,
+                                          d.dvt0w,        d.dvt2w,
+                                          d.narrowArg,    d.vthBase,
+                                          d.k1ox,         d.k2ox,
+                                          d.k3,           d.k3b,
+                                          d.narrow,       d.k3bNarrow,
+                                          d.lateralShift, d.kt1Size,
+                                          d.kt2,          d.kt2Temp,
+                                          d.tempRatio,    d.eta0,
+                                          d.etab,         d.theta0vb0,
+                                          d.nfactorEps,   d.cdsc,
+                                          d.cdscb,        d.cdscd,
+                                          d.cit,          d.voff,
+                                          d.twoVoff,      d.weakScale,
+                                          d.weakInverse,  d.polyOnset,
+                                          d.polyScale,    d.invPolyScale,
+                                          d.dwg,          d.dwb,
+                                          d.minusTwoDwg,  d.minusTwoDwb,
+                                          d.prwg,         d.prwb,
+                                          d.rds0,         d.rds0Prwg,
+                                          d.rds0Prwb,     d.halfK1ox,
+                                          d.xj,           d.a0,
+                                          d.b0Width,      d.agsA0,
+                                          d.keta,         d.ua,
+                                          d.ub,           d.uc,
+                                          d.u0temp,       d.vsatCox,
+                                          d.esatLScale,   d.invEsatLScale,
+                                          d.a1,           d.a2,
+                                          d.invA2,        d.delta,
+                                          d.twoDelta,     d.fourDelta,
+                                          d.pclmLitl,     d.thetaRout,
+                                          d.invThetaRout, d.pdiblcb,
+                                          d.pvag,         d.pscbe2,
+                                          d.scbeLength,   d.scbeOnset,
+                                          d.invScbeFloor, d.pscbe2OverLeff,
+                                          d.impactRatio,  d.beta0,
+                                          d.impactOnset,  d.nvtm,
+                                          d.isSource,     d.isDrain,
+                                          d.isEvjsm,      d.isEvjdm}) &&
+           !std::isnan(d.pastOnset) && !std::isnan(d.vjsm) && !std::isnan(d.vjdm) &&
+           MosfetSpicePhysics::allFinite(
+               {c.coxWL, c.tox,          c.vfbzb,       c.noff,        c.voffcv, c.acde,
+                c.ldeb,  c.surfaceScale, c.surfaceRoot, c.abulkFactor, c.cgso,   c.cgdo,
+                c.cgbo,  c.cgsl,         c.cgdl,        c.ckappa,      c.pb,     c.pbsw,
+                c.pbswg, c.mj,           c.mjsw,        c.mjswg}) &&
+           MosfetSpicePhysics::allFinite(
+               {c.drain.bottom, c.drain.sidewall, c.drain.gateSidewall}) &&
+           MosfetSpicePhysics::allFinite(
+               {c.source.bottom, c.source.sidewall, c.source.gateSidewall}) &&
+           MosfetSpicePhysics::allFinite(
+               {b.vbseff,       b.dvbseffDvbs, b.theta0,        b.dtheta0Db,    b.vth,
+                b.dvthDb,       b.dibl,        b.ddiblDb,       b.depletionCap, b.ddepletionCapDb,
+                b.couplingCap,  b.cdscbTheta,  b.dnDd,          b.dwbRise,      b.dweffDb,
+                b.prwbRise,     b.drdsDb,      b.abulk0,        b.dabulk0Db,    b.dabulkDg,
+                b.dabulkDgDb,   b.ketaFactor,  b.dketaFactorDb, b.mobility,     b.routFactor,
+                b.droutFactorDb});
+  }
+
   /// The model's own physical constants.
   static constexpr double BOLTZMANN_OVER_CHARGE = 8.617087e-5; ///< k / q (V/K).
   static constexpr double EPS_OXIDE = 3.453133e-11;            ///< Of the gate oxide (F/m).

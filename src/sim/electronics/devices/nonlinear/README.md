@@ -804,6 +804,13 @@ device has no check: `MOBMOD` outside 1 to 3, `M`, `NJ` or `MULU0` not
 positive, `PSCBE1` negative with `PSCBE2` positive, a channel doping at
 or below the intrinsic concentration, a device temperature or `TNOM` that is
 not a finite number of kelvins above zero, and a `CAPMOD` other than 3.
+Refused last is a device with a quantity that is not a finite number. The
+temperature laws leave the range of a double far below where they were
+fitted: with `TNOM` and the device both at 15 K the square of the intrinsic
+concentration is zero and the built-in potential taken from it is not finite,
+so the card is refused, as it is at 4.2 K; at 77 K it is a device. A value of
+the card that is not finite, or a junction current density whose product
+with a diffusion's area is not, is refused the same way.
 
 ### BJT family
 
