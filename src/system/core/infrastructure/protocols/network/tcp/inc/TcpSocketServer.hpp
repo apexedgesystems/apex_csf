@@ -183,6 +183,17 @@ public:
   void closeConnection(int clientfd);
 
   /**
+   * @brief Closes every connected client as closeConnection() does, the closed callback told
+   *        once for each.
+   * A client the callback closes is not closed again, and one accepted while a callback runs
+   * is closed too. Called from a client's closed callback it leaves that client to the close
+   * under way. Called on the event-loop thread, as closeConnection() is.
+   * @note NOT RT-safe: client set under lock, a close system call for each client. No
+   *       allocation.
+   */
+  void closeAllConnections();
+
+  /**
    * @brief Enables or disables lightweight logging.
    * @note RT-safe: Sets a boolean flag.
    */
@@ -374,6 +385,9 @@ private:
   // The clients whose closed callback is running, innermost first.
   struct Closing;
   Closing* closing_{nullptr};
+
+  /// Whether the client's closed callback is running.
+  [[nodiscard]] bool closing(int clientfd) const noexcept;
 
   // Logging
   bool loggingEnabled_{false};

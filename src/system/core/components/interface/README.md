@@ -334,7 +334,9 @@ A stream is taken at a client's first bytes and freed when its connection
 closes, whichever side closed it, or when the interface shuts down. A
 client holds its stream for as long as it is connected, between commands
 too. There are `RX_STREAMS_MAX` (8) streams of `FRAME_BUFFER_MAX` (8,192)
-bytes, held in the interface itself, so nothing is allocated for a client.
+bytes, held in the interface itself, so a client's decoder state and frame
+storage are not allocated when it connects or sends. The TCP server's own
+set of connected clients does grow with each connection.
 A client that sends when every stream is taken is closed and counted by
 `rxClientsRefused()`: a deployment keeps at most eight clients that send
 commands connected, and disconnects the ones that are idle. A client that

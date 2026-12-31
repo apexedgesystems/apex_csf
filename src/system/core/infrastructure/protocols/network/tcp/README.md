@@ -196,6 +196,9 @@ ssize_t write(int clientfd, apex::compat::bytes_span bytes,
 std::size_t writeAll(apex::compat::bytes_span bytes, IncompleteWrite onIncomplete = {});
 // NOT RT-safe: modifies client set under lock. Event-loop thread only; no-op for a non-client.
 void closeConnection(int clientfd);
+// NOT RT-safe: closeConnection() for every client, the closed callback told once for each.
+// No allocation. Event-loop thread only.
+void closeAllConnections();
 
 // Event loop
 void processEvents(int timeoutMilliSecs);  // NOT RT-safe: blocks on epoll_wait
@@ -346,7 +349,7 @@ int main() {
 
 | Directory | Type | Tests | Runs with `make test` |
 | --------- | ---- | ----- | --------------------- |
-| `utst/`   | Unit | 29    | Yes                   |
+| `utst/`   | Unit | 34    | Yes                   |
 | `ptst/`   | Perf | 6     | No (manual)           |
 
 ### Test Requirements

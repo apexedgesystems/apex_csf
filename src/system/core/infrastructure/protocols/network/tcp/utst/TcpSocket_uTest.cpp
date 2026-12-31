@@ -1108,6 +1108,171 @@ TEST(TcpSocketServerTest, ClosingAClientFromItsClosedCallbackTellsAndClosesOnce)
   EXPECT_EQ(calls.closedFds, (std::vector<int>{net.fd, other}));
 }
 
+/// What the closed callback is told while every client is closed, and what it does the first
+/// time it is told. It keeps what it is told in an array: it allocates nothing.
+struct ClosesAll {
+  static void closed(void* ctx, int clientfd) noexcept {
+    auto* self = static_cast<ClosesAll*>(ctx);
+    const bool FIRST = self->count == 0;
+    if (self->count < self->told.size()) {
+      self->told[self->count] = clientfd;
+    }
+    ++self->count;
+    if (!FIRST) {
+      return;
+    }
+    if (self->closeAllWhenFirstTold) {
+      self->net->server.closeAllConnections();
+    }
+    if (self->alsoCloseWhenFirstTold >= 0) {
+      self->net->server.closeConnection(self->alsoCloseWhenFirstTold);
+    }
+    if (self->acceptWhenFirstTold) {
+      // The client being closed is in the set until this callback returns.
+      const std::size_t WITH_THE_NEW_ONE = self->net->server.connectionCount() + 1;
+      std::string err;
+      self->late = std::make_unique<TcpSocketClient>("127.0.0.1", self->net->port);
+      self->lateConnected = self->late->init(1000, err) == TCP_CLIENT_SUCCESS;
+      for (int i = 0; i < 100 && self->net->server.connectionCount() != WITH_THE_NEW_ONE; ++i) {
+        self->net->server.processEvents(10);
+      }
+      self->lateAccepted = self->net->server.connectionCount() == WITH_THE_NEW_ONE;
+    }
+  }
+
+  /// The server's clients, ascending.
+  [[nodiscard]] std::vector<int> connected() const {
+    std::lock_guard<std::mutex> lock(net->server.getMutex());
+    std::vector<int> fds(net->server.getClientFds().begin(), net->server.getClientFds().end());
+    std::sort(fds.begin(), fds.end());
+    return fds;
+  }
+
+  /// The clients told, ascending: a client told twice is in it twice.
+  [[nodiscard]] std::vector<int> toldAscending() const {
+    std::vector<int> fds(told.begin(), told.begin() + std::min(count, told.size()));
+    std::sort(fds.begin(), fds.end());
+    return fds;
+  }
+
+  Stepped* net{nullptr};
+  bool closeAllWhenFirstTold{false};
+  int alsoCloseWhenFirstTold{-1};
+  bool acceptWhenFirstTold{false};
+  std::array<int, 8> told{};
+  std::size_t count{0};
+  std::unique_ptr<TcpSocketClient> late{};
+  bool lateConnected{false};
+  bool lateAccepted{false};
+};
+
+/**
+ * @test TcpSocketServerTest.CloseAllConnectionsTellsEachClientOnceAndLeavesNone
+ * @brief Verifies closeAllConnections() tells the closed callback of each of three clients
+ *        once, closes each descriptor, leaves no client, and does nothing when called again.
+ */
+TEST(TcpSocketServerTest, CloseAllConnectionsTellsEachClientOnceAndLeavesNone) {
+  Stepped net("9121");
+  ClosesAll calls{&net};
+  net.server.setOnConnectionClosed({ClosesAll::closed, &calls});
+  ASSERT_TRUE(net.connect(3));
+  const std::vector<int> CLIENTS = calls.connected();
+  ASSERT_EQ(CLIENTS.size(), 3U);
+
+  net.server.closeAllConnections();
+  EXPECT_EQ(calls.toldAscending(), CLIENTS);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+  for (const int FD : CLIENTS) {
+    EXPECT_EQ(::fcntl(FD, F_GETFD), -1) << "client " << FD << " is still an open descriptor";
+  }
+
+  net.server.closeAllConnections();
+  EXPECT_EQ(calls.count, 3U);
+}
+
+/**
+ * @test TcpSocketServerTest.CloseAllConnectionsAllocatesNothing
+ * @brief Verifies closing three clients with closeAllConnections() makes no allocation.
+ */
+TEST(TcpSocketServerTest, CloseAllConnectionsAllocatesNothing) {
+  if (TCP_TEST_ALLOCATION_COUNT == 0) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  Stepped net("9122");
+  ClosesAll calls{&net};
+  net.server.setOnConnectionClosed({ClosesAll::closed, &calls});
+  ASSERT_TRUE(net.connect(3));
+
+  allocationsCounted = 0;
+  countingAllocations = true;
+  net.server.closeAllConnections();
+  countingAllocations = false;
+
+  EXPECT_EQ(allocationsCounted, 0U);
+  EXPECT_EQ(calls.count, 3U);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+}
+
+/**
+ * @test TcpSocketServerTest.CloseAllConnectionsFromAClosedCallbackLeavesThatClientToItsClose
+ * @brief Verifies closeAllConnections() called from a client's closed callback returns,
+ *        having closed the other two, and that the client whose close was under way is told
+ *        once and is gone when that close returns.
+ */
+TEST(TcpSocketServerTest, CloseAllConnectionsFromAClosedCallbackLeavesThatClientToItsClose) {
+  Stepped net("9123");
+  ClosesAll calls{&net};
+  net.server.setOnConnectionClosed({ClosesAll::closed, &calls});
+  ASSERT_TRUE(net.connect(3));
+  const std::vector<int> CLIENTS = calls.connected();
+
+  calls.closeAllWhenFirstTold = true;
+  net.server.closeConnection(net.fd);
+  EXPECT_EQ(calls.told[0], net.fd);
+  EXPECT_EQ(calls.toldAscending(), CLIENTS);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+}
+
+/**
+ * @test TcpSocketServerTest.AClientTheCallbackClosesDuringCloseAllIsToldOnce
+ * @brief Verifies a client that a closed callback closes while closeAllConnections() runs
+ *        is told once and not closed again.
+ */
+TEST(TcpSocketServerTest, AClientTheCallbackClosesDuringCloseAllIsToldOnce) {
+  Stepped net("9124");
+  ClosesAll calls{&net};
+  net.server.setOnConnectionClosed({ClosesAll::closed, &calls});
+  ASSERT_TRUE(net.connect(3));
+  const std::vector<int> CLIENTS = calls.connected();
+
+  // Whichever client is closed first, its callback closes one of the other two.
+  calls.alsoCloseWhenFirstTold = CLIENTS[1];
+  net.server.closeAllConnections();
+  EXPECT_EQ(calls.toldAscending(), CLIENTS);
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+}
+
+/**
+ * @test TcpSocketServerTest.AClientAcceptedDuringCloseAllIsClosedToo
+ * @brief Verifies a client that connects and is accepted inside a closed callback, by a
+ *        nested processEvents(), is closed and told by the closeAllConnections() running.
+ */
+TEST(TcpSocketServerTest, AClientAcceptedDuringCloseAllIsClosedToo) {
+  Stepped net("9125");
+  ClosesAll calls{&net};
+  net.server.setOnConnectionClosed({ClosesAll::closed, &calls});
+  ASSERT_TRUE(net.connect(3));
+
+  calls.acceptWhenFirstTold = true;
+  net.server.closeAllConnections();
+  ASSERT_TRUE(calls.lateConnected);
+  ASSERT_TRUE(calls.lateAccepted);
+  EXPECT_EQ(calls.count, 4U);
+  const std::vector<int> TOLD = calls.toldAscending();
+  EXPECT_EQ(std::adjacent_find(TOLD.begin(), TOLD.end()), TOLD.end()) << "a client told twice";
+  EXPECT_EQ(net.server.connectionCount(), 0U);
+}
+
 /**
  * @test TcpSocketServerTest.ClosingANumberThatIsNoClientLeavesItsDescriptorAlone
  * @brief Verifies closeConnection() closes a client once: a number that is no client of the

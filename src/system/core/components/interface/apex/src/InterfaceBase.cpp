@@ -13,7 +13,6 @@
 #include <cstring>
 
 #include <array>
-#include <mutex>
 #include <string>
 #include <utility>
 
@@ -228,14 +227,7 @@ Status InterfaceBase::shutdown() noexcept {
         // Each client still connected is closed as any other is, so the implementation is
         // told (clientClosed()) and keeps nothing of it into the next configuration. The
         // server's destructor would close the sockets and tell nobody.
-        std::vector<int> clients;
-        {
-          std::lock_guard<std::mutex> lock((*p)->getMutex());
-          clients.assign((*p)->getClientFds().begin(), (*p)->getClientFds().end());
-        }
-        for (const int CLIENT : clients) {
-          (*p)->closeConnection(CLIENT);
-        }
+        (*p)->closeAllConnections();
       }
     } else {
       auto* p = std::get_if<std::unique_ptr<apex::protocols::udp::UdpSocketServer>>(&s.handle);

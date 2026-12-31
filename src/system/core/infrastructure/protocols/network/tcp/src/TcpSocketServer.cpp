@@ -278,6 +278,15 @@ private:
 
 } // namespace
 
+bool TcpSocketServer::closing(int clientfd) const noexcept {
+  for (const Closing* under = closing_; under != nullptr; under = under->outer) {
+    if (under->fd == clientfd) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void TcpSocketServer::closeConnection(int clientfd) {
   // A number that is no client is not this server's to close: it may be a client closed
   // before, whose number is another descriptor by now.
@@ -289,10 +298,8 @@ void TcpSocketServer::closeConnection(int clientfd) {
   }
   // The client stays in the set while its callback runs, so a close asked from inside the
   // callback finds it there. That close is this one: it is neither told nor done twice.
-  for (const Closing* under = closing_; under != nullptr; under = under->outer) {
-    if (under->fd == clientfd) {
-      return;
-    }
+  if (closing(clientfd)) {
+    return;
   }
   // The callback runs before the cleanup, for final reads and inspection, and without the
   // mutex.
@@ -316,6 +323,29 @@ void TcpSocketServer::closeConnection(int clientfd) {
   }
   (void)apex::helpers::net::epollDel(epfd_.get(), clientfd);
   ::close(clientfd);
+}
+
+void TcpSocketServer::closeAllConnections() {
+  // One client is chosen under the lock and closed without it, and the next is chosen from
+  // the set as the close and its callback left it: no list of the clients is kept, so nothing
+  // is allocated, and no iterator is held across a callback. A client whose close is under
+  // way further up the stack is passed over; that close removes it.
+  for (;;) {
+    int next = -1;
+    {
+      std::lock_guard<std::mutex> lock(clientsMutex_);
+      for (const int CLIENT : clientsSockfds_) {
+        if (!closing(CLIENT)) {
+          next = CLIENT;
+          break;
+        }
+      }
+    }
+    if (next < 0) {
+      return;
+    }
+    closeConnection(next);
+  }
 }
 
 void TcpSocketServer::enableLogging(bool enable) { loggingEnabled_ = enable; }
