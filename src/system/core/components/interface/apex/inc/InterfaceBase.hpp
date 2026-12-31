@@ -116,7 +116,7 @@ public:
    * @brief Tear down servers and clear pipes/buffers. Idempotent. Every TCP client still
    *        connected is closed and told to the implementation (clientClosed()).
    * @return Status result.
-   * @note NOT RT-safe: Closes sockets, deallocates pipes, allocates the list of clients.
+   * @note NOT RT-safe: Closes sockets and deallocates pipes.
    */
   [[nodiscard]] virtual Status shutdown() noexcept;
 

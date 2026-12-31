@@ -186,10 +186,12 @@ public:
    * @brief Closes every connected client as closeConnection() does, the closed callback told
    *        once for each.
    * A client the callback closes is not closed again, and one accepted while a callback runs
-   * is closed too. Called from a client's closed callback it leaves that client to the close
-   * under way. Called on the event-loop thread, as closeConnection() is.
-   * @note NOT RT-safe: client set under lock, a close system call for each client. No
-   *       allocation.
+   * is closed too, so the call returns once the callbacks have stopped accepting. Called from
+   * a client's closed callback it leaves that client to the close under way. Called on the
+   * event-loop thread, as closeConnection() is.
+   * @note NOT RT-safe: client set under lock, a close system call for each client. The
+   *       server allocates nothing to go through the clients; what the closed callback does
+   *       is that callback's own work.
    */
   void closeAllConnections();
 

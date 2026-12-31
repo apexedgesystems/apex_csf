@@ -14,7 +14,7 @@ entry that begins with **Breaking:**.
 ### Added
 
 - `TcpSocketServer::closeAllConnections()` closes every connected client,
-  telling the closed callback once for each, and allocates nothing.
+  telling the closed callback once for each, and allocates no list of them.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `apex_add_gtest()` takes `TEST_SUFFIX`, which is appended to a target's test
   names so that one test source can be built into several targets, and

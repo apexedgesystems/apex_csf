@@ -121,11 +121,11 @@ timeout.
 
 ### Memory Footprint
 
-| Component         | Stack      | Heap           |
-| ----------------- | ---------- | -------------- |
-| `TcpSocketServer` | ~400 bytes | 0 (after init) |
-| `TcpSocketClient` | ~300 bytes | 0 (after init) |
-| `ConnectionStats` | 64 bytes   | 0              |
+| Component         | Stack      | Heap                                                              |
+| ----------------- | ---------- | ----------------------------------------------------------------- |
+| `TcpSocketServer` | ~400 bytes | Client set, grown at accept; a `writeAll()` list above 64 clients |
+| `TcpSocketClient` | ~300 bytes | 0 (after init)                                                    |
+| `ConnectionStats` | 64 bytes   | 0                                                                 |
 
 ---
 
@@ -197,7 +197,8 @@ std::size_t writeAll(apex::compat::bytes_span bytes, IncompleteWrite onIncomplet
 // NOT RT-safe: modifies client set under lock. Event-loop thread only; no-op for a non-client.
 void closeConnection(int clientfd);
 // NOT RT-safe: closeConnection() for every client, the closed callback told once for each.
-// No allocation. Event-loop thread only.
+// The server allocates nothing to go through them; the callback's work is its own.
+// Event-loop thread only.
 void closeAllConnections();
 
 // Event loop
