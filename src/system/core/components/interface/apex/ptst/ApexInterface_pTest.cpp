@@ -1365,7 +1365,9 @@ struct TxChain {
     }
     EXPECT_NE(offered, 0U);
     EXPECT_TRUE(clientCore.held());
-    EXPECT_EQ(wireEnds.load(), ENDS) << "a posted message did not reach the client whole";
+    EXPECT_EQ(wireEnds.load(), ENDS)
+        << "Incomplete frame delivery. Discard this timing. Frames dropped: " << iface.txDropCount()
+        << "; clients closed at a part-written frame: " << iface.txPartialFrameCloses();
     EXPECT_GE(wireBytes.load(), offered * (payloadLen + ENDS_PER_FRAME))
         << "the client received fewer bytes than the payloads posted";
   }
