@@ -65,7 +65,7 @@ High-performance, connection-oriented TCP socket implementation with epoll-based
 ## 3. Performance
 
 Figures from the module's benchmark on two aarch64 hosts, measured
-2026-12-30 with the GCC 13 release build. Each is the median of the
+2026-12-31 with the GCC 13 release build. Each is the median of the
 runs, with the lowest and the highest run beside it. The figures
 describe those hosts and that build. No figure here is a budget.
 
@@ -86,14 +86,14 @@ short or the server could not write one whole.
 
 | Echo                        | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
 | --------------------------- | ------- | ---------------------------- | ------- | ---------------------------- |
-| One client, 64 B            | 9.18 us | 7.97 to 13.4 us              | 52.2 us | 52.1 to 52.3 us              |
-| One client, 1 KB            | 10.2 us | 7.35 to 15.7 us              | 53.0 us | 53.0 to 53.3 us              |
-| One client, 16 KB           | 27.3 us | 21.7 to 34.6 us              | 98.3 us | 98.1 to 98.6 us              |
-| Four clients in turn, 256 B | 9.24 us | 7.94 to 10.5 us              | 52.7 us | 52.7 to 52.8 us              |
+| One client, 64 B            | 9.70 us | 7.43 to 10.5 us              | 51.6 us | 51.3 to 52.0 us              |
+| One client, 1 KB            | 7.75 us | 7.30 to 10.8 us              | 52.8 us | 52.8 to 52.9 us              |
+| One client, 16 KB           | 21.7 us | 21.7 to 34.7 us              | 97.9 us | 97.5 to 98.7 us              |
+| Four clients in turn, 256 B | 7.28 us | 7.26 to 10.8 us              | 52.5 us | 52.4 to 52.5 us              |
 
-On the Thor the repeats inside one run differ by 30 to 40 percent on the
-rows of 4 KB and less, so the runs' medians spread as the table shows;
-on the Pi they differ by 4 percent at the most.
+On the Thor the repeats inside one run spread by as much as 28 to 45
+percent of their mean on the rows of 4 KB and less, so the runs' medians
+spread as the table shows; on the Pi by 2 percent at the most.
 
 ### Payload Size
 
@@ -103,11 +103,11 @@ and several writes.
 
 | Payload | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
 | ------- | ------- | ---------------------------- | ------- | ---------------------------- |
-| 32 B    | 8.94 us | 7.40 to 15.6 us              | 52.0 us | 52.0 to 52.4 us              |
-| 256 B   | 8.06 us | 7.22 to 11.7 us              | 52.4 us | 52.3 to 52.6 us              |
-| 4 KB    | 8.86 us | 7.87 to 11.5 us              | 53.9 us | 53.0 to 55.1 us              |
-| 8 KB    | 15.7 us | 13.7 to 17.8 us              | 61.5 us | 60.4 to 61.9 us              |
-| 32 KB   | 51.5 us | 45.3 to 55.8 us              | 175 us  | 173 to 175 us                |
+| 32 B    | 7.23 us | 7.17 to 8.29 us              | 51.8 us | 51.5 to 51.9 us              |
+| 256 B   | 7.25 us | 7.24 to 9.99 us              | 52.0 us | 51.6 to 52.2 us              |
+| 4 KB    | 7.94 us | 7.89 to 10.5 us              | 53.1 us | 53.0 to 54.4 us              |
+| 8 KB    | 14.0 us | 13.6 to 20.8 us              | 60.3 us | 60.0 to 61.1 us              |
+| 32 KB   | 39.2 us | 39.1 to 54.6 us              | 173 us  | 173 to 175 us                |
 
 ### Write Without a Reply
 
@@ -117,7 +117,7 @@ timeout.
 
 | Write          | Thor   | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
 | -------------- | ------ | ---------------------------- | ------- | ---------------------------- |
-| 1 KB, no reply | 983 ns | 969 to 1000 ns               | 1.91 us | 1.91 to 1.94 us              |
+| 1 KB, no reply | 987 ns | 960 to 996 ns                | 1.92 us | 1.90 to 1.98 us              |
 
 ### Memory Footprint
 
