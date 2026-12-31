@@ -13,6 +13,9 @@ entry that begins with **Breaking:**.
 
 ### Added
 
+- `TcpSocketServer::closeAllConnections()` closes every connected client,
+  telling the closed callback once for each, and allocates nothing.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `apex_add_gtest()` takes `TEST_SUFFIX`, which is appended to a target's test
   names so that one test source can be built into several targets, and
   `CXX_STANDARD`, the C++ dialect that target is compiled as.
@@ -337,22 +340,16 @@ entry that begins with **Breaking:**.
   bytes came from and returns `bool`, where false closes that client. An
   override becomes `bool processBytesRx(serverId, client, rxData)`.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- **Breaking:** `ApexInterface` reads commands from at most eight TCP clients
-  (`RX_STREAMS_MAX`). A client holds a receive stream from the first byte it
-  sends until it disconnects; a ninth that sends is closed and counted by
-  `rxClientsRefused()`. Clients that only listen take none. Disconnect command
-  clients that are idle, or keep at most eight that send. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- **Breaking:** Rebuild everything that uses `TcpSocketServer`,
-  `TcpSocketClient`, `InterfaceBase` or `ApexInterface`, native TCP callers and
-  interface consumers alike: their layouts changed and `InterfaceBase` has a
-  new virtual. `ApexInterface` is about 66 KB larger on x86-64. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
-- `Concurrency_PTEST` case names changed; a `--gtest_filter` that names an old
-  one matches nothing. `Latch.CountdownLatency` is `Latch.Round`,
-  `SpinLock.VsMutex` is `SpinLock.StdMutexReference` beside `Contended`,
-  `ThreadPoolLockFree.BoundedQueueRejection` is `RefusedEnqueue`, and
-  `RingBuffer.VsSPSCQueue` is the two `SingleThreadThroughput` cases. Both
-  `EnqueueToLiveWorkers` cases and `Barrier.GenerationQuery` are removed with
-  no replacement. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `ApexInterface` permits at most eight TCP command senders
+  (`RX_STREAMS_MAX`), each holding its receive stream until it disconnects; a
+  ninth sender is closed and counted by `rxClientsRefused()`, and clients that
+  only listen take none. Disconnect idle command clients, or keep at most eight
+  senders connected.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `TcpSocketServer`, `TcpSocketClient`, `InterfaceBase` and
+  `ApexInterface` changed layouts, and `InterfaceBase` gained a virtual.
+  Rebuild native TCP callers and interface consumers.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
   out has one consumer, the interface's own drain. Post through the pointer and
   read its state; do not pop from it.
@@ -485,6 +482,15 @@ entry that begins with **Breaking:**.
   `c2-sdk` are `make ops-artifacts`, `ops-deck` and `ops-sdk`, and
   `c2_sdk_package.sh` is `ops_sdk_package.sh`. Update scripts that call the old
   names. ([#1](https://github.com/apexedgesystems/apex_csf/pull/1))
+- `Concurrency_PTEST` case names changed, so a `--gtest_filter` on an old one
+  matches nothing. Use `Latch.Round` for `Latch.CountdownLatency`,
+  `SpinLock.StdMutexReference` beside `Contended` for `SpinLock.VsMutex`, the
+  two `SingleThreadThroughput` cases for `RingBuffer.VsSPSCQueue`, and
+  `ThreadPoolLockFree.RefusedEnqueue`, which times a refused enqueue and
+  reports no rejection rate, for `BoundedQueueRejection`; both
+  `EnqueueToLiveWorkers` cases and `Barrier.GenerationQuery` are removed with
+  no replacement.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - Real-time labels are corrected in headers and READMEs:
   `Semaphore::release()`, `SpinLock::lock()` and `tryLock()`, the interface's
   component-queue posts, its three drains, `popRxMessage()` and
