@@ -15,7 +15,7 @@ include = [
     "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SECURITY.md", "SUPPORT.md",
     "LICENSE*", "Dockerfile*",
     ".cmake-format.yaml", ".clang-format", ".clang-tidy", ".hadolint.yaml",
-    ".markdownlint.yaml", ".flake8", ".gitignore", "toolkeeper.toml",
+    ".markdownlint.yaml", ".flake8", ".gitignore", "toolkeeper.toml", "toolkeeper.lock",
 ]
 exclude = ["**/.auto/**", "**/compile_commands.json"]
 
@@ -45,10 +45,13 @@ toolkeeper_rev = "94d474c87bfdd58784321016728ba48ab6364403"
 version = "21"
 tiers   = ["commit", "format"]
 
-# The Rust tools' workspace; the version is the toolchain's.
+# The Rust tools' workspace; the version is the toolchain's. It reads the
+# whole workspace in one run, so `files` says when: at a commit, only when a
+# Rust source is staged.
 [tool.cargo-fmt]
 version = "1.98.0"
 args    = ["--manifest-path", "tools/Cargo.toml"]
+files   = ["*.rs"]
 tiers   = ["commit", "format"]
 
 [tool.cmake-format]
@@ -206,12 +209,17 @@ run     = ["gitleaks", "detect", "--source", ".", "--no-banner", "--redact"]
 
 # --- The project's own commands, in the same tiers -----------------------
 
+# Each reads one set of files and takes no file argument: `files` says when
+# it runs, which at a commit is when one of them is staged.
 [tool.pinned-deps]
+files = ["ExternalDependencies.cmake"]
 run   = "bash scripts/check-pinned-deps.sh"
 tiers = ["commit", "format"]
 
-# The image files are written from this manifest: stale ones fail here.
+# The image files are written from this manifest: stale or missing ones fail
+# here.
 [tool.tools-image]
+files = ["toolkeeper.toml", "toolkeeper.lock", "docker/toolkeeper.Dockerfile", "docker/docker-compose.toolkeeper.yml"]
 run   = "toolkeeper image --check"
 tiers = ["commit", "format"]
 
