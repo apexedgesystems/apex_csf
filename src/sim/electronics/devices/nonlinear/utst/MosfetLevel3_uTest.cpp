@@ -19,6 +19,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 
@@ -535,6 +536,148 @@ TEST(MosfetLevel3Test, PrepareRefusesADeviceThatCannotExistAtItsTemperature) {
   ASSERT_TRUE(MosfetLevel3::prepare(card, instance, device));
   EXPECT_NEAR(device.phi, 0.3993, 5e-5);
   EXPECT_TRUE(std::isfinite(MosfetLevel3::evaluate(1.0, 2.0, 0.0, 0.0, device).channel.id));
+}
+
+/**
+ * @test A device is given out only when every quantity of it is a finite number: a card whose
+ *       values pass each test by themselves and whose products do not is refused and the
+ *       device left alone. Beside each refused card, one that differs in the one value is
+ *       taken, and its currents and derivatives are finite.
+ */
+TEST(MosfetLevel3Test, PrepareRefusesADeviceWithAQuantityThatIsNotFinite) {
+  const auto REFUSED = [](const MosfetLevel3Model& card, const MosfetLevel3Instance& instance) {
+    MosfetLevel3Device device;
+    device.beta = -1.0;
+    const bool TAKEN = MosfetLevel3::prepare(card, instance, device);
+    return !TAKEN && device.beta == -1.0;
+  };
+  const auto FINITE = [](const MosfetLevel3Model& card, const MosfetLevel3Instance& instance) {
+    MosfetLevel3Device device;
+    if (!MosfetLevel3::prepare(card, instance, device)) {
+      return false;
+    }
+    const auto AT = MosfetLevel3::evaluate(1.0, 1.0, 0.0, 0.0, device);
+    bool finite = true;
+    for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs,
+                               AT.ibd, AT.ibs, AT.gbd, AT.gbs}) {
+      finite = finite && std::isfinite(VALUE);
+    }
+    return finite;
+  };
+  const double LARGEST = std::numeric_limits<double>::max();
+
+  // IS at the top of a double's range, warmer than TNOM: the factor that moves it to the
+  // device temperature is finite and above one, and their product is not.
+  MosfetLevel3Model card = electricalCard();
+  MosfetLevel3Instance instance = WIDE;
+  instance.temp = 350.0;
+  card.is = LARGEST;
+  EXPECT_TRUE(REFUSED(card, instance)) << "IS at 350 K not finite";
+  card.is = 1e-14;
+  EXPECT_TRUE(FINITE(card, instance)) << "IS = 1e-14 A at 350 K";
+
+  // The junction's current is its density times its area, and M times that.
+  card = electricalCard();
+  card.js = 1e300;
+  instance = WIDE;
+  instance.ad = 1e10;
+  instance.as = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "JS times the area not finite";
+  instance.as = 20e-12;
+  EXPECT_TRUE(REFUSED(card, instance)) << "JS times the drain's area not finite";
+  instance.ad = 20e-12;
+  instance.as = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "JS times the source's area not finite";
+  card.js = 1e-4;
+  instance.ad = 20e-12;
+  instance.as = 20e-12;
+  EXPECT_TRUE(FINITE(card, instance)) << "JS = 1e-4 A/m^2 on 20 um^2";
+  card = electricalCard();
+  card.is = 1e300;
+  instance = WIDE;
+  instance.m = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "IS times M not finite";
+  card.is = 1e-14;
+  instance.m = 4.0;
+  EXPECT_TRUE(FINITE(card, instance)) << "IS = 1e-14 A, four in parallel";
+
+  // A PHI that is positive on the card and nothing beside the temperature term it is
+  // moved by: the surface potential at the device temperature is zero.
+  card = electricalCard();
+  card.phi = 1e-30;
+  EXPECT_TRUE(REFUSED(card, WIDE)) << "PHI = 1e-30 V is zero at temperature";
+
+  // A value of the card that is not a number.
+  card = electricalCard();
+  card.vmax = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(REFUSED(card, WIDE)) << "VMAX not a number";
+
+  // The charge part's capacitances are the card's times a width, a length or an area.
+  card = electricalCard();
+  card.charge.cgso = LARGEST;
+  instance = WIDE;
+  instance.m = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CGSO times the overlap's width not finite";
+  card.charge.cgso = 3e-10;
+  instance.m = 4.0;
+  EXPECT_TRUE(FINITE(card, instance)) << "CGSO = 0.3 nF/m, four in parallel";
+
+  // At 4.2 K the intrinsic concentration is zero in a double, and the surface potential
+  // derived from NSUB over it is not finite. The same card at 27 degrees Celsius is a device.
+  card = processCard();
+  card.phi.reset();
+  card.tnom = 4.2;
+  instance = WIDE;
+  instance.temp = 4.2;
+  EXPECT_TRUE(REFUSED(card, instance)) << "PHI from NSUB at 4.2 K not finite";
+  card.tnom = 300.15;
+  EXPECT_TRUE(FINITE(card, WIDE)) << "the NSUB card at 300.15 K";
+}
+
+/**
+ * @test At any temperature a card is refused or gives a device whose currents and
+ *       derivatives are finite: TNOM and the device together from 4.2 K, where the
+ *       temperature laws are far outside what they were fitted to, to 1e8 K, and one of
+ *       the two at room temperature with the other at either end.
+ */
+TEST(MosfetLevel3Test, DeviceAtAnyTemperatureIsRefusedOrFinite) {
+  struct Kelvins {
+    double nominal;
+    double device;
+  };
+  std::vector<Kelvins> temperatures;
+  for (const double KELVIN : {4.2, 15.0, 77.0, 218.15, 300.15, 450.0, 1000.0, 1.0e8}) {
+    temperatures.push_back({KELVIN, KELVIN});
+  }
+  for (const double KELVIN : {4.2, 15.0, 1000.0, 1.0e8}) {
+    temperatures.push_back({300.15, KELVIN});
+    temperatures.push_back({KELVIN, 300.15});
+  }
+  for (const Kelvins& AT_T : temperatures) {
+    int card = 0;
+    for (MosfetLevel3Model model :
+         {MosfetLevel3Model{}, electricalCard(), processCard(), shortNarrowWeakCard()}) {
+      model.tnom = AT_T.nominal;
+      MosfetLevel3Instance instance = WIDE;
+      instance.temp = AT_T.device;
+      MosfetLevel3Device device;
+      device.beta = -1.0;
+      if (!MosfetLevel3::prepare(model, instance, device)) {
+        EXPECT_EQ(device.beta, -1.0)
+            << AT_T.nominal << " K, " << AT_T.device << " K, card " << card;
+      } else {
+        for (const double GATE : {0.0, 1.0, 3.0}) {
+          const auto AT = MosfetLevel3::evaluate(1.0, GATE, 0.0, 0.0, device);
+          for (const double VALUE : {AT.channel.id, AT.channel.gm, AT.channel.gds, AT.channel.gmbs,
+                                     AT.ibd, AT.ibs, AT.gbd, AT.gbs}) {
+            EXPECT_TRUE(std::isfinite(VALUE)) << AT_T.nominal << " K, " << AT_T.device
+                                              << " K, card " << card << ", gate " << GATE;
+          }
+        }
+      }
+      ++card;
+    }
+  }
 }
 
 /* ----------------------------- Channel ----------------------------- */

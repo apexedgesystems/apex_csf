@@ -152,8 +152,10 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
    *         concentration (1.45e10 per cm^3), TOX, W, M or the channel length
    *         L - 2 LD not positive, the device temperature or TNOM not a finite
    *         number of kelvins above zero, PHI or PB not positive at the device
-   *         temperature, KP or the junctions' saturation current not finite
-   *         there. `device` is then not written.
+   *         temperature, or any quantity of the prepared device not a finite
+   *         number (KP or a junction's saturation current at the device
+   *         temperature, with its area and M, among them). `device` is then
+   *         not written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -227,8 +229,7 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
     const double JS_T = model.js * SATURATION_FACTOR;
     const double PB_T = FACT * ((model.pb - PB_TERM_NOM) / FACT_NOM) + PB_TERM;
     // The model takes the root of both potentials; they fall as the device heats.
-    if (!(PHI_T > 0.0) || !(PB_T > 0.0) || !std::isfinite(KP_T) ||
-        !std::isfinite(SATURATION_FACTOR)) {
+    if (!(PHI_T > 0.0) || !(PB_T > 0.0)) {
       return false;
     }
 
@@ -283,6 +284,20 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
     d.xdvOverL = d.xdv / LEFF;
     d.weak = model.nfs != 0.0;
     d.doped = DOPED;
+    // A device is given out only with every quantity a finite number: a
+    // saturation current times its area or M, or a potential from a card
+    // value at the edge of a double's range, can pass every test above and
+    // not be one.
+    if (!allFinite({d.beta,        d.leff,         d.vbi,         d.phi,
+                    d.rootPhi,     d.rootPhi3,     d.gamma,       d.xd,
+                    d.xj,          d.narrow,       d.eta,         d.vt,
+                    d.slope0,      d.mobilityKnee, d.uexp,        d.mobility,
+                    d.vmax,        d.xdv,          d.lambda,      d.punchWidth,
+                    d.punchLength, d.isDrain,      d.isSource,    d.invEta,
+                    d.halfOverPhi, d.invRootPhi3,  d.widthOverXj, d.halfXjOverL,
+                    d.halfOverL,   d.xdOverL,      d.xdvOverL,    d.fourOverGamma2})) {
+      return false;
+    }
     if (!prepareMosfetCharge(model.charge, instance,
                              {.oxide = OXIDE_CAP,
                               .overlapWidth = instance.m * instance.w,
