@@ -72,17 +72,19 @@ services:
     privileged: true
     command: bash
 
-  # toolkeeper's share (build-only): the stage `build` of the Dockerfile
-  # toolkeeper writes, which is /opt/toolkeeper and nothing else -- toolkeeper,
-  # its CMake package and the tools the build calls. The base file's toolchain
-  # stage copies it, so every image that builds has them.
+  # toolkeeper's share, built and never run: the stage `build` of the
+  # Dockerfile toolkeeper writes, which is /opt/toolkeeper and nothing else --
+  # toolkeeper, its CMake package and the tools the build calls. The base
+  # file's toolchain stage copies it, so every image that builds has them.
+  # It is in no profile: a service that names another as a build context must
+  # find it among the services Compose has enabled, and build-base is enabled
+  # by default.
   build-tools:
     image: apex.build-tools
     build:
       context: docker
       dockerfile: toolkeeper.Dockerfile
       target: build
-    profiles: ["build-only"]
 
   # Lint image: toolkeeper and the tools toolkeeper.toml names, with make and
   # no C++ or CUDA compiler stack. toolkeeper writes its Dockerfile from that
