@@ -75,9 +75,9 @@ TEST(C2000Aes256Gcm_Kat, EncryptMatchesNistVectors) {
 
     uint16_t ct[64];
     uint16_t tag[16];
-    const int RC =
-        aes256gcm_encrypt(KEY.data(), NONCE.data(), KAT.ptLen > 0 ? PT.data() : 0, KAT.ptLen,
-                          KAT.aadLen > 0 ? AAD.data() : 0, KAT.aadLen, KAT.ptLen > 0 ? ct : 0, tag);
+    const int RC = aes256gcm_encrypt(KEY.data(), NONCE.data(), KAT.ptLen > 0 ? PT.data() : nullptr,
+                                     KAT.ptLen, KAT.aadLen > 0 ? AAD.data() : nullptr, KAT.aadLen,
+                                     KAT.ptLen > 0 ? ct : nullptr, tag);
 
     EXPECT_EQ(AES_GCM_OK, RC);
     if (KAT.ptLen > 0) {
@@ -100,9 +100,9 @@ TEST(C2000Aes256Gcm_Kat, DecryptMatchesNistVectors) {
     const std::vector<uint16_t> TAG = widen(KAT.tag, 16);
 
     uint16_t pt[64];
-    const int RC = aes256gcm_decrypt(KEY.data(), NONCE.data(), KAT.ptLen > 0 ? CT.data() : 0,
-                                     KAT.ptLen, KAT.aadLen > 0 ? AAD.data() : 0, KAT.aadLen,
-                                     TAG.data(), KAT.ptLen > 0 ? pt : 0);
+    const int RC = aes256gcm_decrypt(KEY.data(), NONCE.data(), KAT.ptLen > 0 ? CT.data() : nullptr,
+                                     KAT.ptLen, KAT.aadLen > 0 ? AAD.data() : nullptr, KAT.aadLen,
+                                     TAG.data(), KAT.ptLen > 0 ? pt : nullptr);
 
     EXPECT_EQ(AES_GCM_OK, RC);
     if (KAT.ptLen > 0) {
@@ -123,7 +123,7 @@ TEST(C2000Aes256Gcm_AuthFailure, ModifiedTag) {
 
   uint16_t pt[16];
   const int RC =
-      aes256gcm_decrypt(KEY.data(), NONCE.data(), CT.data(), KAT.ptLen, 0, 0, tag.data(), pt);
+      aes256gcm_decrypt(KEY.data(), NONCE.data(), CT.data(), KAT.ptLen, nullptr, 0, tag.data(), pt);
 
   EXPECT_EQ(AES_GCM_ERR_AUTH, RC);
   for (uint32_t i = 0; i < KAT.ptLen; ++i) {
@@ -143,7 +143,7 @@ TEST(C2000Aes256Gcm_AuthFailure, ModifiedCiphertext) {
 
   uint16_t pt[16];
   const int RC =
-      aes256gcm_decrypt(KEY.data(), NONCE.data(), ct.data(), KAT.ptLen, 0, 0, TAG.data(), pt);
+      aes256gcm_decrypt(KEY.data(), NONCE.data(), ct.data(), KAT.ptLen, nullptr, 0, TAG.data(), pt);
 
   EXPECT_EQ(AES_GCM_ERR_AUTH, RC);
 }
@@ -202,9 +202,9 @@ TEST(C2000Aes256Gcm_CrossImpl, MatchesEncryptionMcuAcrossLengths) {
       uint16_t ctC[MAX_LEN];
       uint16_t tagC[16];
       const int RC =
-          aes256gcm_encrypt(KEY_W.data(), NONCE_W.data(), PT_LEN > 0 ? PT_W.data() : 0,
-                            static_cast<uint32_t>(PT_LEN), AAD_LEN > 0 ? AAD_W.data() : 0,
-                            static_cast<uint32_t>(AAD_LEN), PT_LEN > 0 ? ctC : 0, tagC);
+          aes256gcm_encrypt(KEY_W.data(), NONCE_W.data(), PT_LEN > 0 ? PT_W.data() : nullptr,
+                            static_cast<uint32_t>(PT_LEN), AAD_LEN > 0 ? AAD_W.data() : nullptr,
+                            static_cast<uint32_t>(AAD_LEN), PT_LEN > 0 ? ctC : nullptr, tagC);
       ASSERT_EQ(AES_GCM_OK, RC);
 
       // Identical ciphertext and tag
@@ -229,9 +229,9 @@ TEST(C2000Aes256Gcm_CrossImpl, MatchesEncryptionMcuAcrossLengths) {
       const std::vector<uint16_t> TAG_CPP_W = widen(tagCpp, 16);
       uint16_t ptOutC[MAX_LEN];
       const int RC_DEC = aes256gcm_decrypt(
-          KEY_W.data(), NONCE_W.data(), PT_LEN > 0 ? CT_CPP_W.data() : 0,
-          static_cast<uint32_t>(PT_LEN), AAD_LEN > 0 ? AAD_W.data() : 0,
-          static_cast<uint32_t>(AAD_LEN), TAG_CPP_W.data(), PT_LEN > 0 ? ptOutC : 0);
+          KEY_W.data(), NONCE_W.data(), PT_LEN > 0 ? CT_CPP_W.data() : nullptr,
+          static_cast<uint32_t>(PT_LEN), AAD_LEN > 0 ? AAD_W.data() : nullptr,
+          static_cast<uint32_t>(AAD_LEN), TAG_CPP_W.data(), PT_LEN > 0 ? ptOutC : nullptr);
       ASSERT_EQ(AES_GCM_OK, RC_DEC);
       if (PT_LEN > 0) {
         EXPECT_EQ(0, std::memcmp(narrow(ptOutC, PT_LEN).data(), ptBytes, PT_LEN));

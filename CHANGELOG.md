@@ -564,6 +564,13 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- A build with `-DENABLE_CLANG_TIDY=ON` checks this project's sources and
+  completes, where it stopped in a fetched dependency that read the same
+  option. ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- `APEX_USE_CCACHE=OFF` turns the compiler cache off, where the fetched
+  dependencies kept it on for every target. A build directory configured
+  before this keeps their `CMAKE_<LANG>_COMPILER_LAUNCHER` entries: remove it
+  once. ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - `make lint-iwyu` runs include-what-you-use on the static preset's compile
   database and prints its advice.
   ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
