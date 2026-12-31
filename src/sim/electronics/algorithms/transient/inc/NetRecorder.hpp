@@ -14,8 +14,8 @@
  * Usage:
  * @code
  * NetRecorder recorder;
- * recorder.watch("in", inNet);
- * recorder.watch("out", outNet);
+ * const auto IN = recorder.watch("in", inNet);    // Column 0 of each sample.
+ * const auto OUT = recorder.watch("out", outNet); // Column 1.
  * solver.setObserver(&recorder);
  * recorder.mark("edge");
  * for (int k = 0; k < 100; ++k) {
@@ -31,9 +31,13 @@
 #include "src/sim/electronics/algorithms/mna/inc/Types.hpp"
 #include "src/sim/electronics/algorithms/transient/inc/TransientObserver.hpp"
 
+#include <array>
+#include <charconv>
 #include <cstddef>
+#include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,11 +60,19 @@ public:
 
   /**
    * @brief Watch a net.
+   *
+   * Every sample has one value for each watched net, so the nets are
+   * chosen before the first sample: while the recorder holds samples a
+   * further net is refused. After clear() the list is open again.
    * @param label Name the net is reported under.
    * @param net Its ID. A net outside the circuit reads 0 V.
-   * @return Column of the net in each sample's values.
+   * @return Column of the net in each sample's values; nothing, with the
+   *         watched nets as they were, while samples are held.
    */
-  std::size_t watch(std::string label, mna::NetID net) {
+  [[nodiscard]] std::optional<std::size_t> watch(std::string label, mna::NetID net) {
+    if (!samples_.empty()) {
+      return std::nullopt;
+    }
     labels_.push_back(std::move(label));
     nets_.push_back(net);
     return nets_.size() - 1;
@@ -145,26 +157,53 @@ public:
    * Columns: time, outcome, newton_iterations, mark, then one per watched
    * net under its label. Labels and marks are written as given: one that
    * holds a comma, a quote or a line break is the caller's to avoid.
+   *
+   * Numbers are written the same whatever the stream is set to: a point
+   * for the decimal mark, no digit grouping, 17 significant digits for a
+   * time or a voltage, which reads back as the value recorded. The
+   * stream's locale, flags, precision and width are neither used nor
+   * changed.
    */
   void writeCsv(std::ostream& out) const {
-    out << "time,outcome,newton_iterations,mark";
+    static constexpr std::string_view HEADER = "time,outcome,newton_iterations,mark";
+    out.write(HEADER.data(), static_cast<std::streamsize>(HEADER.size()));
     for (const std::string& label : labels_) {
-      out << ',' << label;
+      out.put(',');
+      out.write(label.data(), static_cast<std::streamsize>(label.size()));
     }
-    out << '\n';
-    const auto PRECISION = out.precision(17);
+    out.put('\n');
     for (const Sample& sample : samples_) {
-      out << sample.time << ',' << toString(sample.outcome) << ',' << sample.newtonIterations << ','
-          << sample.mark;
+      writeNumber(out, sample.time);
+      out.put(',');
+      const char* const OUTCOME = toString(sample.outcome);
+      out.write(OUTCOME, static_cast<std::streamsize>(std::char_traits<char>::length(OUTCOME)));
+      out.put(',');
+      writeNumber(out, sample.newtonIterations);
+      out.put(',');
+      out.write(sample.mark.data(), static_cast<std::streamsize>(sample.mark.size()));
       for (const double VALUE : sample.values) {
-        out << ',' << VALUE;
+        out.put(',');
+        writeNumber(out, VALUE);
       }
-      out << '\n';
+      out.put('\n');
     }
-    out.precision(PRECISION);
   }
 
 private:
+  /// A voltage or a time in 17 significant digits, or a count, as text that does not depend on
+  /// the stream: at most 24 characters.
+  template <typename Number> static void writeNumber(std::ostream& out, Number value) {
+    std::array<char, 32> text;
+    const char* const END = format(text.data(), text.data() + text.size(), value);
+    out.write(text.data(), END - text.data());
+  }
+  static const char* format(char* first, char* last, double value) {
+    return std::to_chars(first, last, value, std::chars_format::general, 17).ptr;
+  }
+  static const char* format(char* first, char* last, std::size_t value) {
+    return std::to_chars(first, last, value).ptr;
+  }
+
   std::vector<std::string> labels_;
   std::vector<mna::NetID> nets_;
   std::vector<Sample> samples_;

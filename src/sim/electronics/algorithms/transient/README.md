@@ -180,12 +180,24 @@ steps leaves over. What the span leaves within the tolerance of a whole
 count is not a step: 1e-9 of a step, or the count's own rounding where
 that is larger. A count that is a whole number is taken as it stands.
 
+`step()` takes a finite length that moves time forward. Zero, a negative
+length, one that is not a number or not finite, and one so short that
+`time() + dt` rounds to `time()` return `ERROR_INVALID_CONFIG` with nothing
+stamped or solved. The call is counted as a step that failed and reported
+to the observer as one.
+
 Without step cutting, a Newton step that reaches its iteration limit
-without converging is accepted and counted by `unconvergedStepCount()`.
-With `setRequireConvergence(true)` it is refused: `ERROR_CONVERGENCE`, with
-time, companions, node voltages and branch currents as before the step,
-and `run()` ends there. With step cutting it is cut into shorter attempts
-(see "Nonlinear Step" below).
+without converging is counted by `unconvergedStepCount()` and accepted.
+With `setRequireConvergence(true)` it is counted and refused:
+`ERROR_CONVERGENCE`, with time and companions as before the step, the node
+voltages the solver holds and the branch currents the state came with, and
+`run()` ends there. With step cutting it is cut into shorter attempts
+(see "Nonlinear Step" below), and refused when the shortest does not
+converge whether convergence is required or not. The iteration limit is
+for one attempt, and a restart (`restartIterations()`) starts its count
+again. The Newton path holds one voltage for each net: a state or
+`prevVoltages()` of another length is brought to the circuit's net count
+by the step.
 `setNewtonTolerances()` returns true and sets both tolerances, or returns
 false and changes neither when one of them is negative or not finite.
 
@@ -197,7 +209,11 @@ callback writes to the set while the step is being solved does not enter
 that step. A changed value or net is in the equations from the next step; a
 changed history is replaced by the step's own; an element that is added
 starts with the next step, as it was added. The pre-batch callback runs
-before the stamp, and what it changes is in the step it precedes. The
+before the stamp, and what it changes is in the step it precedes. An
+attempt that is discarded leaves every element's history as it was before
+that attempt's pre-batch callback, whatever a callback wrote to it since
+(`CompanionSet::keepHistory()`, `restoreHistory()`); values, nets and
+elements added during the attempt stay. The
 attempt-accepted callback (`setAttemptAcceptedCallback`) runs once for each
 attempt that is accepted, with its length, and not for one that is
 discarded: a caller that keeps a history beside the solver's advances it
@@ -271,13 +287,21 @@ enum class TransientStatus : std::uint8_t {
 `ERROR_CONVERGENCE` is what a Newton step that does not converge returns
 when convergence is required or step cutting is on, and what
 `computeOperatingPoint()` returns when its stages cannot be made to
-converge. Neither leaves factors for a later step: the next one
-factorizes anew. No step that fails leaves an iterate in the state. One
-that ends with `ERROR_STEP_FAILED` gives the state back as it stood after
-the last attempt it accepted, and as it was passed where it accepted none.
-One that ends with `ERROR_CONVERGENCE` shows the node voltages the solver
-holds, whatever its caller had written into the state, beside the source
-currents the state came with.
+converge. `ERROR_STEP_FAILED` is a step whose equations could not be
+factored or solved, or whose solution was not finite, with no shorter
+attempt left to it. `ERROR_DC_FAILED` is `computeDC()` failing, and an
+operating point whose last stage could not be solved or was not finite.
+None of them leaves factors for a later step: the next one factorizes
+anew. No step that fails leaves an iterate in the state or in the reactive
+elements' history. One that ends with `ERROR_STEP_FAILED` gives the state
+back as it stood after the last attempt it accepted, and as it was passed
+where it accepted none. One that ends with `ERROR_CONVERGENCE` shows the
+node voltages the solver holds, which are those of the last attempt it
+accepted, whatever its caller had written into the state, beside the
+source currents the state held when the failed attempt began.
+`unsettledNet()` and `unsettledVolts()` are of the last step or operating
+point that returned `ERROR_CONVERGENCE`: no other status changes them, and
+`reset()` clears them.
 
 ### TransientObserver / NetRecorder
 
@@ -303,7 +327,8 @@ public:
     std::string mark; std::vector<double> values;   // one per watched net
   };
 
-  std::size_t watch(std::string label, mna::NetID net);   // column of the net
+  [[nodiscard]] std::optional<std::size_t>
+  watch(std::string label, mna::NetID net);               // column of the net
   void sampleEvery(std::size_t n) noexcept;               // 1; 0: marked steps only
   void reserve(std::size_t samples);
   void mark(std::string name);                            // names the next sample
@@ -322,20 +347,31 @@ public:
 ```
 
 A solver with an observer (`setObserver`) calls `onStep` once at the end
-of every `step()`, whatever the path and the status, and
-`onAttemptRejected` for every attempt step cutting discards, whether it
-did not converge or moved a net further than the bound. Both have empty
+of every `step()`, whatever the path and the status, a refused length
+included, and `onAttemptRejected` for every attempt step cutting discards
+and retries shorter, whether it did not converge, could not be solved or
+moved a net further than the bound. The attempt a step fails on is not
+one of those: `onStep` reports the step as `FAILED`. Both have empty
 defaults. The solver does not own the observer; without one a step makes
 no call. `stepDual()` reports nothing.
 
 `NetRecorder` keeps the voltage of each watched net after every step, or
 after every n-th, with the step's outcome and iteration count, and counts
 the outcomes of all steps whether sampled or not. A marked step is
-sampled whatever the interval. `writeCsv` writes
-`time,outcome,newton_iterations,mark` and one column per watched net,
-with 17 significant digits; a label or a mark that holds a comma, a quote
-or a line break is the caller's to avoid. A net outside the circuit reads
-0 V.
+sampled whatever the interval. A net outside the circuit reads 0 V.
+
+Every sample has one value for each watched net, so the nets are chosen
+before the first sample. `watch()` returns the net's column; while the
+recorder holds samples it adds nothing and returns no column, and after
+`clear()` the list is open again.
+
+`writeCsv` writes `time,outcome,newton_iterations,mark` and one column per
+watched net. A time or a voltage is written in up to 17 significant
+digits, enough to read the same `double` back, with `.` for the decimal
+point; a count is written in decimal digits. The text does not depend on
+the stream: its locale, flags, precision and width are neither used nor
+changed. A label or a mark that holds a comma, a quote or a line break is
+the caller's to avoid.
 
 ### IntegrationMethod
 
@@ -448,7 +484,8 @@ A circuit whose parts depend on the voltages being solved for is stepped
 with the sparse path and a stamp that linearizes every part at the
 Newton iterate it is given. A step is then a loop: stamp, solve, compare
 with the last iterate, repeat until no net moves by more than the
-tolerance (at most ten iterations).
+tolerance (at most ten iterations for an attempt;
+`setNewtonIterationLimit()`).
 
 ```cpp
 TransientSolver solver(netCount);
@@ -466,20 +503,39 @@ if (solver.step(dt, state) == TransientStatus::ERROR_CONVERGENCE) {
 }
 ```
 
-| With step cutting | A step whose Newton loop does not converge                                                                 |
-| ----------------- | ---------------------------------------------------------------------------------------------------------- |
-| Off (default)     | is accepted as it stands, returns `SUCCESS`, and is counted by `unconvergedStepCount()`                    |
-| On                | is discarded and covered in shorter attempts: an eighth of the one that failed, doubling after an easy one |
+| With step cutting | A step whose Newton loop does not converge                                                                                                        |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Off (default)     | is counted by `unconvergedStepCount()` and accepted as it stands with `SUCCESS`, or refused with `ERROR_CONVERGENCE` when convergence is required |
+| On                | is discarded and covered in shorter attempts: an eighth of the one that failed, doubling after an easy one                                        |
+
+An iteration has settled when the solve itself left every net within the
+tolerance of the iterate it was linearized at. What shapes the next
+iterate does not count as settling: an update that damping scaled down
+has not settled, however short the scaled move is, and where a limiting
+callback is set the nets are judged again where it leaves them. A solve
+with a voltage or a source current that is not finite is not a solution:
+its attempt is one that could not be solved.
 
 A shorter attempt makes each net's capacitor dominate its row of the
 matrix, which brings a state far from the solution back within Newton's
 reach. The shortest attempt is the step's first attempt (the step, or the
-cap of `setFirstAttempt()`) divided by 262,144. An attempt of that length
-that still does not converge ends the step with
-`ERROR_CONVERGENCE`: nothing unconverged is ever accepted with step
-cutting on. That happens where shortening changes nothing, a net with no
-capacitance or a source that jumps, and the caller is told which net
-(`unsettledNet()`, `unsettledVolts()`).
+cap of `setFirstAttempt()`) divided by 262,144, and no shorter than twice
+the spacing of `double` at the step's end time, below which time does not
+resolve an attempt. Every cut stops at that floor: the retry is an eighth
+of the attempt that failed or the floor, whichever is longer. What is
+left of a step can be shorter than the floor, and is attempted once at
+its own length. An attempt at the floor that still does not converge ends
+the step with `ERROR_CONVERGENCE`, and one that cannot be solved there
+ends it with `ERROR_STEP_FAILED`: nothing unconverged is ever accepted
+with step cutting on. That happens where shortening changes nothing, a
+net with no capacitance or a source that jumps, and the caller is told
+which net (`unsettledNet()`, `unsettledVolts()`).
+
+The attempts cover the step exactly. A stamp callback is given the time
+its attempt ends at, measured from the step's start, and the last attempt
+ends on `time() + dt` as it was before the step, not on a sum of attempt
+lengths. What an attempt would leave of the step, when under a part in
+10^12 of it, is taken with that attempt.
 
 Attempt lengths follow Newton's iteration alone: an eighth after an
 attempt that does not settle, twice after one that settles in fewer than
@@ -496,9 +552,12 @@ circuit switches and lengthen while it rests. Nets marked in `ignore` are
 left out, for a net a source steps. An attempt at the shortest length is
 accepted whatever it moved. `setFirstAttempt(seconds)` makes the first
 attempt of the next step no longer than that, for the step that follows a
-source's edge. Both act with step cutting on: without it a step is one
-attempt of its length whatever a net moves in it, and a cap set then is
-left for the first step taken with step cutting.
+source's edge. A cap shorter than the step and shorter than time resolves
+at the step's end is not an attempt: that step returns
+`ERROR_INVALID_CONFIG` with nothing solved, and the cap is spent. Both act
+with step cutting on: without it a step is one attempt of its length
+whatever a net moves in it, and a cap set then is left for the first step
+taken with step cutting.
 
 Three things let a stamp and its caller say more than "no net moved". A
 stamp that limited a junction voltage calls `deferConvergence()`: the
@@ -506,8 +565,11 @@ system it stamped is not the circuit's at the iterate, and the iteration
 goes on. `setAcceptCallback()` is asked when every net has settled and
 says whether the parts agree with the solved voltages; where it does not,
 the iteration goes on from that solution. A callback that changed what is
-solved calls `restartIterations()`: the attempt's count of iterations
-starts again and the reactive elements are stamped again.
+solved calls `restartIterations()` and declines the solution: the
+attempt's count of iterations starts again and the reactive elements are
+counted, stamped and held again, so a capacitor added there is in the
+solve that follows. A restart asked for beside a solution that is
+accepted is dropped.
 `setNewtonDampingVolts()` is the largest move of a net in one iteration
 of a step (an update that would move a net further is scaled down as a
 whole).
@@ -517,10 +579,15 @@ inductors shorted, by Newton iteration under a conductance to ground that
 is stepped down to nothing. Where that does not converge it starts again
 from 0 V with the sources at nothing and raises them in stages; the stamp
 takes part by multiplying each of its sources by `sourceScale()`. It names
-the net the same way when both fail, and leaves the state and the solver's
-voltages as they were. `setOperatingPointMoveLimit(volts)` keeps a net from
-moving further than that in one of its iterations, for a net that almost
-nothing sets.
+the net the same way when both fail to converge, and leaves the state and
+the solver's voltages as they were. Where the last stage tried could not
+be solved, or solved to a voltage or a source current that is not finite,
+the status is `ERROR_DC_FAILED` and no net is named. The floor is above
+zero and small enough that ten decades above it is finite; any other is
+`ERROR_INVALID_CONFIG`. `setOperatingPointMoveLimit(volts)` keeps a net
+from moving further than that in one of its iterations, for a net that
+almost nothing sets; a net the limit held back has not settled, so a
+stage ends on an iteration the limit left alone.
 
 ### GPU Step, or the CPU Solver
 

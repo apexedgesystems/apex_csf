@@ -39,8 +39,26 @@ TEST(CapacitorCompanionDefaultTest, DefaultIsZero) {
   EXPECT_EQ(CAP.negNet, 0u);
   EXPECT_DOUBLE_EQ(CAP.capacitance, 0.0);
   EXPECT_DOUBLE_EQ(CAP.prevVoltage, 0.0);
+  EXPECT_DOUBLE_EQ(CAP.prev2Voltage, 0.0);
   EXPECT_DOUBLE_EQ(CAP.lastCharge, 0.0);
   EXPECT_DOUBLE_EQ(CAP.current, 0.0);
+}
+
+/**
+ * @test The capacitor's fields come in an order a positional initializer can rely on: the
+ *       nets, the capacitance, the voltage at the end of the last step and of the one
+ *       before it, the current and the step's length, and after those the charge.
+ */
+TEST(CapacitorCompanionDefaultTest, FieldsKeepTheirOrder) {
+  const CapacitorCompanion CAP{1, 2, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+  EXPECT_EQ(CAP.posNet, 1u);
+  EXPECT_EQ(CAP.negNet, 2u);
+  EXPECT_DOUBLE_EQ(CAP.capacitance, 3.0);
+  EXPECT_DOUBLE_EQ(CAP.prevVoltage, 4.0);
+  EXPECT_DOUBLE_EQ(CAP.prev2Voltage, 5.0);
+  EXPECT_DOUBLE_EQ(CAP.current, 6.0);
+  EXPECT_DOUBLE_EQ(CAP.prevStep, 7.0);
+  EXPECT_DOUBLE_EQ(CAP.lastCharge, 8.0);
 }
 
 /** @test Default-constructed InductorCompanion is a zero-state placeholder */
@@ -164,6 +182,36 @@ TEST(CapacitorCompanionIeqTest, Gear2KeepsTheChargeAChangedCapacitanceMoved) {
   EXPECT_DOUBLE_EQ(cap.lastCharge, 0.0);
 }
 
+/**
+ * @test GEAR2 reads the charge the last step moved, and the voltage before it is kept for
+ *       its reader: two capacitors that differ in that voltage alone stamp the same, and a
+ *       history set by hand, with the charge as the capacitance times the two voltages'
+ *       difference, is the history the step itself leaves.
+ */
+TEST(CapacitorCompanionIeqTest, Gear2ReadsTheChargeAndKeepsTheVoltageBefore) {
+  const double DT = 1e-4;
+  CapacitorCompanion stepped{};
+  stepped.capacitance = 1e-6;
+  stepped.prevVoltage = 0.3;
+  stepped.update(0.5, DT, IntegrationMethod::GEAR2);
+  EXPECT_DOUBLE_EQ(stepped.prev2Voltage, 0.3);
+
+  CapacitorCompanion byHand{};
+  byHand.capacitance = 1e-6;
+  byHand.prevVoltage = 0.5;
+  byHand.prev2Voltage = 0.3;
+  byHand.lastCharge = byHand.capacitance * (byHand.prevVoltage - byHand.prev2Voltage);
+  byHand.prevStep = DT;
+  EXPECT_DOUBLE_EQ(byHand.ieq(DT, IntegrationMethod::GEAR2),
+                   stepped.ieq(DT, IntegrationMethod::GEAR2));
+  EXPECT_NEAR(byHand.ieq(DT, IntegrationMethod::GEAR2), (1e-6 / DT) * (2.0 * 0.5 - 0.5 * 0.3), TOL);
+
+  CapacitorCompanion otherVoltageBefore = byHand;
+  otherVoltageBefore.prev2Voltage = -7.0;
+  EXPECT_DOUBLE_EQ(otherVoltageBefore.ieq(DT, IntegrationMethod::GEAR2),
+                   byHand.ieq(DT, IntegrationMethod::GEAR2));
+}
+
 /** @test Capacitor Ieq is zero when no charge is stored */
 TEST(CapacitorCompanionIeqTest, ZeroWhenUncharged) {
   CapacitorCompanion cap{};
@@ -195,6 +243,7 @@ TEST(CapacitorCompanionUpdateTest, CurrentIsTheMethodsOwnAndHistoryShifts) {
     CapacitorCompanion cap{};
     cap.capacitance = 1e-6;
     cap.lastCharge = cap.capacitance * (0.2 - 0.1);
+    cap.prev2Voltage = 0.1;
     cap.prevVoltage = 0.2;
     cap.current = 1e-4;
     cap.prevStep = 1e-3;
@@ -203,6 +252,7 @@ TEST(CapacitorCompanionUpdateTest, CurrentIsTheMethodsOwnAndHistoryShifts) {
 
     EXPECT_NEAR(cap.current, CASE.amperes, 1e-15) << "method " << static_cast<int>(CASE.method);
     EXPECT_DOUBLE_EQ(cap.prevVoltage, 0.5);
+    EXPECT_DOUBLE_EQ(cap.prev2Voltage, 0.2);
     EXPECT_DOUBLE_EQ(cap.lastCharge, cap.capacitance * (0.5 - 0.2));
     EXPECT_DOUBLE_EQ(cap.prevStep, 1e-3);
   }
@@ -237,6 +287,7 @@ TEST(CapacitorCompanionUpdateTest, InitialVoltageIsAStateOfRest) {
 
   cap.setInitialVoltage(5.0);
   EXPECT_DOUBLE_EQ(cap.prevVoltage, 5.0);
+  EXPECT_DOUBLE_EQ(cap.prev2Voltage, 5.0);
   EXPECT_DOUBLE_EQ(cap.lastCharge, 0.0);
   EXPECT_DOUBLE_EQ(cap.current, 0.0);
   EXPECT_DOUBLE_EQ(cap.prevStep, 0.0);

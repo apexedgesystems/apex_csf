@@ -733,6 +733,7 @@ CompanionSet setWithHistory(IntegrationMethod method) {
 /** @brief The history of @p actual 's first capacitor and inductor is that of @p expected 's. */
 void expectSameHistory(const CompanionSet& actual, const CompanionSet& expected) {
   EXPECT_DOUBLE_EQ(actual.capacitor(0).prevVoltage, expected.capacitor(0).prevVoltage);
+  EXPECT_DOUBLE_EQ(actual.capacitor(0).prev2Voltage, expected.capacitor(0).prev2Voltage);
   EXPECT_DOUBLE_EQ(actual.capacitor(0).lastCharge, expected.capacitor(0).lastCharge);
   EXPECT_DOUBLE_EQ(actual.capacitor(0).current, expected.capacitor(0).current);
   EXPECT_DOUBLE_EQ(actual.capacitor(0).prevStep, expected.capacitor(0).prevStep);
@@ -1086,4 +1087,61 @@ TEST(CompanionSetTest, HeldRecordDoesNotOutliveAMoveOntoItself) {
   set.stampAllHeld(mna, DT, METHOD);
   set.updateAllHeld(SOLVED);
   expectSameHistory(set, stepped);
+}
+
+/* ----------------------------- Kept History ----------------------------- */
+
+/**
+ * @test restoreHistory gives every element the history keepHistory kept, and that alone: a
+ *       value or a net written since stays, and so does a companion added since, as it
+ *       was added. A set with nothing kept is left as it is.
+ */
+TEST(CompanionSetTest, RestoreGivesBackTheHistoryThatWasKeptAndNothingElse) {
+  const IntegrationMethod METHOD = IntegrationMethod::GEAR2;
+  const CompanionSet KEPT = setWithHistory(METHOD);
+  CompanionSet set = setWithHistory(METHOD);
+
+  CompanionSet untouched = setWithHistory(METHOD);
+  untouched.capacitor(0).prevVoltage = 9.0;
+  untouched.restoreHistory();
+  EXPECT_DOUBLE_EQ(untouched.capacitor(0).prevVoltage, 9.0);
+
+  set.keepHistory();
+  set.capacitor(0).prevVoltage = 9.0;
+  set.capacitor(0).prev2Voltage = 8.0;
+  set.capacitor(0).current = 7.0;
+  set.capacitor(0).prevStep = 6.0;
+  set.capacitor(0).lastCharge = 5.0;
+  set.inductor(0).prevCurrent = 9.0;
+  set.inductor(0).prev2Current = 8.0;
+  set.inductor(0).voltage = 7.0;
+  set.inductor(0).prevStep = 6.0;
+  set.capacitor(0).capacitance = 4e-9;
+  set.capacitor(0).negNet = 1;
+  set.inductor(0).inductance = 3e-3;
+  set.inductor(0).posNet = 2;
+  set.addCapacitor(1, 0, 1e-9);
+  set.capacitor(1).prevVoltage = 0.75;
+  set.addInductor(1, 0, 1e-6);
+  set.inductor(1).prevCurrent = 0.5;
+
+  set.restoreHistory();
+  expectSameHistory(set, KEPT);
+  EXPECT_DOUBLE_EQ(set.capacitor(0).capacitance, 4e-9);
+  EXPECT_EQ(set.capacitor(0).negNet, 1U);
+  EXPECT_DOUBLE_EQ(set.inductor(0).inductance, 3e-3);
+  EXPECT_EQ(set.inductor(0).posNet, 2U);
+  ASSERT_EQ(set.capacitorCount(), 2U);
+  EXPECT_DOUBLE_EQ(set.capacitor(1).prevVoltage, 0.75);
+  ASSERT_EQ(set.inductorCount(), 2U);
+  EXPECT_DOUBLE_EQ(set.inductor(1).prevCurrent, 0.5);
+
+  // A later keep is the one a restore gives back.
+  set.capacitor(0).prevVoltage = 1.5;
+  set.keepHistory();
+  set.capacitor(0).prevVoltage = 2.5;
+  set.capacitor(1).prevVoltage = 3.5;
+  set.restoreHistory();
+  EXPECT_DOUBLE_EQ(set.capacitor(0).prevVoltage, 1.5);
+  EXPECT_DOUBLE_EQ(set.capacitor(1).prevVoltage, 0.75);
 }

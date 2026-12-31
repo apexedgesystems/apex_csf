@@ -44,6 +44,7 @@
 #include "src/sim/electronics/algorithms/transient/inc/TransientConfig.hpp"
 #include "src/utilities/compatibility/inc/compat_cuda_attrs.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 
@@ -123,10 +124,13 @@ struct CapacitorCompanion {
   NetID negNet = 0;         ///< Negative terminal net.
   double capacitance = 0.0; ///< Capacitance in Farads.
 
-  double prevVoltage = 0.0; ///< Voltage at the end of the last step.
-  double lastCharge = 0.0;  ///< Charge the last step moved onto it (GEAR2).
-  double current = 0.0;     ///< Current at the end of the last step (TRAPEZOIDAL, output).
-  double prevStep = 0.0;    ///< Length of the last step; 0 before any (GEAR2).
+  double prevVoltage = 0.0;  ///< Voltage at the end of the last step.
+  double prev2Voltage = 0.0; ///< Voltage at the end of the step before it (output).
+  double current = 0.0;      ///< Current at the end of the last step (TRAPEZOIDAL, output).
+  double prevStep = 0.0;     ///< Length of the last step; 0 before any (GEAR2).
+  /// Charge the last step moved onto it, in coulombs (GEAR2): that step's capacitance times
+  /// prevVoltage - prev2Voltage. A history set by hand sets it with the two voltages.
+  double lastCharge = 0.0;
 
   /**
    * @brief Calculate equivalent conductance for given time step and method.
@@ -267,6 +271,7 @@ struct CapacitorCompanion {
                         double farads) noexcept {
     current = stamped.geq * newVoltage - stamped.ieq;
     lastCharge = farads * (newVoltage - prevVoltage);
+    prev2Voltage = prevVoltage;
     prevVoltage = newVoltage;
     prevStep = dt;
   }
@@ -278,6 +283,7 @@ struct CapacitorCompanion {
    */
   SIM_HD_FI void setInitialVoltage(double volts) noexcept {
     prevVoltage = volts;
+    prev2Voltage = volts;
     lastCharge = 0.0;
     current = 0.0;
     prevStep = 0.0;
@@ -725,6 +731,58 @@ public:
   }
 
   /**
+   * @brief Keep every element's history for restoreHistory().
+   *
+   * The history is what a step leaves behind and the next one reads: a
+   * capacitor's two voltages, its current, the charge it moved and the
+   * step's length; an inductor's two currents, its voltage and the step's
+   * length. It is for a caller that runs code it does not own before it
+   * knows whether a step stands, as a Newton attempt runs callbacks and
+   * may be discarded.
+   * @note RT-safe once it has kept a set of this size: the first call, and
+   *       the first after companions are added, allocate.
+   */
+  void keepHistory() {
+    // Elements are only ever added: a set with none of a kind has kept none
+    // of it either, and there is nothing to copy.
+    if (!capacitors_.empty()) {
+      keptCapacitors_ = capacitors_;
+    }
+    if (!inductors_.empty()) {
+      keptInductors_ = inductors_;
+    }
+  }
+
+  /**
+   * @brief Give every element the history keepHistory() kept.
+   *
+   * Values and nets stay as they are, and so does a companion added since
+   * the keep.
+   * @note RT-safe.
+   */
+  void restoreHistory() noexcept {
+    const std::size_t CAPACITORS = std::min(keptCapacitors_.size(), capacitors_.size());
+    for (std::size_t i = 0; i < CAPACITORS; ++i) {
+      const CapacitorCompanion& KEPT = keptCapacitors_[i];
+      CapacitorCompanion& cap = capacitors_[i];
+      cap.prevVoltage = KEPT.prevVoltage;
+      cap.prev2Voltage = KEPT.prev2Voltage;
+      cap.current = KEPT.current;
+      cap.prevStep = KEPT.prevStep;
+      cap.lastCharge = KEPT.lastCharge;
+    }
+    const std::size_t INDUCTORS = std::min(keptInductors_.size(), inductors_.size());
+    for (std::size_t i = 0; i < INDUCTORS; ++i) {
+      const InductorCompanion& KEPT = keptInductors_[i];
+      InductorCompanion& ind = inductors_[i];
+      ind.prevCurrent = KEPT.prevCurrent;
+      ind.prev2Current = KEPT.prev2Current;
+      ind.voltage = KEPT.voltage;
+      ind.prevStep = KEPT.prevStep;
+    }
+  }
+
+  /**
    * @brief The factor a method puts on C/dt for a step of dt taken now (and
    *        divides dt/L by): 1 for backward Euler, 2 for the trapezoidal
    *        rule, and for GEAR2 1 on a first step, 3/2 after a step of the
@@ -1018,6 +1076,9 @@ private:
   std::vector<HeldStamp> held_;
   PendingRecord pending_;
   double heldStep_ = 0.0;
+  /// The elements as keepHistory() found them; restoreHistory() reads their histories.
+  std::vector<CapacitorCompanion> keptCapacitors_;
+  std::vector<InductorCompanion> keptInductors_;
 };
 
 } // namespace sim::electronics::algorithms::companions

@@ -530,13 +530,17 @@ TEST(TransientSteppingTest, RequiredConvergenceRefusesTheStep) {
  * is at 2.5 V. A Newton step of another length, whose source turns its sign
  * at every iterate, fails, and has factorized matrices of its own on the
  * way: refused because convergence is required, cut down to the shortest
- * attempt, or ended by an iterate that leaves the last net's row empty. The
+ * attempt, ended by an iterate that leaves the last net's row empty, or
+ * ended by one whose matrix factorizes and whose solution is past the range
+ * of a double. The
  * linear step of 1 us that follows is solved from its own matrix: 1 mS of
  * C/dt beside the 1 mS resistor takes the net halfway from 2.5 V to 5 V.
  */
 TEST(TransientSteppingTest, FailedNewtonStepKeepsNoFactorsForALaterStep) {
-  enum class Failure { REFUSED, CUT_TO_THE_SHORTEST, UNSOLVABLE };
-  for (const Failure WAY : {Failure::REFUSED, Failure::CUT_TO_THE_SHORTEST, Failure::UNSOLVABLE}) {
+  enum class Failure { REFUSED, CUT_TO_THE_SHORTEST, UNSOLVABLE, NOT_FINITE };
+  for (const Failure WAY :
+       {Failure::REFUSED, Failure::CUT_TO_THE_SHORTEST, Failure::UNSOLVABLE, Failure::NOT_FINITE}) {
+    const bool FAILS_AS_STEP = WAY == Failure::UNSOLVABLE || WAY == Failure::NOT_FINITE;
     SCOPED_TRACE(static_cast<int>(WAY));
     TransientSolver solver(4);
     solver.setSparse(true);
@@ -555,6 +559,9 @@ TEST(TransientSteppingTest, FailedNewtonStepKeepsNoFactorsForALaterStep) {
           if (!(WAY == Failure::UNSOLVABLE && unsettled && unsettledStamps == 2)) {
             mna.addConductance(2, 3, 1e-3);
           }
+          if (WAY == Failure::NOT_FINITE && unsettled) {
+            mna.addCurrent(3, 0, 1.0e306);
+          }
         });
     TransientState state;
     state.resize(4, 1);
@@ -566,9 +573,8 @@ TEST(TransientSteppingTest, FailedNewtonStepKeepsNoFactorsForALaterStep) {
     solver.setRequireConvergence(WAY == Failure::REFUSED);
     solver.setStepCutting(WAY == Failure::CUT_TO_THE_SHORTEST);
     unsettled = true;
-    ASSERT_EQ(solver.step(3e-6, state), WAY == Failure::UNSOLVABLE
-                                            ? TransientStatus::ERROR_STEP_FAILED
-                                            : TransientStatus::ERROR_CONVERGENCE);
+    ASSERT_EQ(solver.step(3e-6, state), FAILS_AS_STEP ? TransientStatus::ERROR_STEP_FAILED
+                                                      : TransientStatus::ERROR_CONVERGENCE);
     EXPECT_NEAR(state.voltage(2), 2.5, 1e-12);
 
     solver.setAlwaysReanalyze(false);

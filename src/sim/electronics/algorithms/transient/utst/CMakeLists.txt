@@ -16,6 +16,7 @@ apex_add_gtest(
   ${UNIT_TEST_SOURCES}
   LINK
   sim_electronics_algorithms_transient
+  sim_electronics_devices_nonlinear
   utilities_math_integration
   LABELS
   sim

@@ -309,6 +309,16 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** `GEAR2` reads the charge a capacitor's last step moved,
+  `CapacitorCompanion::lastCharge`, a field after `prevStep`. A history
+  written by hand sets `lastCharge = C * (prevVoltage - prev2Voltage)` beside
+  the two voltages.
+  ([#237](https://github.com/apexedgesystems/apex_csf/pull/237))
+- **Breaking:** `TransientSolver::step` returns `ERROR_INVALID_CONFIG`, with
+  nothing solved, for a length that is not finite or does not move `time()`
+  forward, and a sparse Newton step brings a state of another length to the
+  circuit's net count. Pass a length above zero that time resolves.
+  ([#237](https://github.com/apexedgesystems/apex_csf/pull/237))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
   effect from the next step, and the layout and exported symbols of

@@ -114,11 +114,19 @@ struct CapacitorCompanion {
   NetID negNet;          ///< Negative terminal net
   double capacitance;    ///< Farads
   double prevVoltage;    ///< Voltage at the end of the last step
-  double lastCharge;     ///< Charge the last step moved onto it (GEAR2)
+  double prev2Voltage;   ///< Voltage at the end of the step before it (output)
   double current;        ///< Current at the end of the last step (TRAPEZOIDAL, output)
   double prevStep;       ///< Length of the last step; 0 before any (GEAR2)
+  double lastCharge;     ///< Charge the last step moved onto it (GEAR2)
 };
 ```
+
+GEAR2 reads the charge the last step moved, not the two voltages: with a
+capacitance that changes between steps, the charge is that step's
+capacitance times the change of voltage. `update` and `setInitialVoltage`
+keep all three. A history set by hand sets `lastCharge` with the voltages:
+`lastCharge = C * (prevVoltage - prev2Voltage)`, with the capacitance of
+the step that history stands for.
 
 #### API
 
@@ -228,6 +236,8 @@ void stampAllDeclaredHeld(MnaSystemSparse& mna, double dt, IntegrationMethod met
 
 void updateAll(const std::vector<double>& nodeVoltages, double dt, IntegrationMethod method);
 void updateAllHeld(const std::vector<double>& nodeVoltages) noexcept;
+void keepHistory();
+void restoreHistory() noexcept;
 void reset() noexcept;
 void initializeFromDC(const std::vector<double>& nodeVoltages, double inductorSiemens = 0.0);
 
@@ -270,6 +280,17 @@ entries as `stampAllDeclared` does: `updateAllHeld` is its update too. It is
 the held stamp for a system assembled many times from one stamp, as over the
 Newton iterations of a step. It allocates when the set has grown since its
 last call, and otherwise as `stampAllDeclared` does.
+
+`keepHistory` and `restoreHistory` are for a caller that runs code it does
+not own before it knows whether a step stands, as a Newton attempt runs
+callbacks and may be discarded. `keepHistory` keeps what a step leaves
+behind and the next one reads: a capacitor's two voltages, its current,
+the charge it moved and the step's length; an inductor's two currents,
+its voltage and the step's length. `restoreHistory` gives each element
+that history back and nothing else: a value or a net written since
+stays, and so does an element added since, as it was added. With nothing
+kept it changes nothing. `keepHistory` allocates on its first call and on
+the first after elements are added; `restoreHistory` does not allocate.
 
 `conductanceFactor` is the factor the method puts on C/dt for a step taken
 now: 1, 2, and for GEAR2 3/2 unless the step before had another length.
@@ -396,7 +417,8 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `CapacitorCompanion::geq`, `ieq`, `update`
 - `InductorCompanion::geq`, `ieq`, `update`
 - `CompanionSet::stampAll`, `stampConductanceAll`, `stampCurrentAll`,
-  `updateAll`, `updateAllHeld`, `reset`, `initializeFromDC`. Into a sparse
+  `updateAll`, `updateAllHeld`, `restoreHistory`, `reset`,
+  `initializeFromDC`. Into a sparse
   system `stampAll` appends to that system's triplet list and allocates
   nothing only within the room the list was given outside the loop
 - `CompanionSet::stampAllDeclared` on a call that declares nothing: after
@@ -406,6 +428,8 @@ companions.capacitor(0).setInitialVoltage(5.0);
   added, under `stampAll`'s condition for a sparse system
 - `CompanionSet::stampAllDeclaredHeld` after its first call and until
   elements are added, under `stampAllDeclared`'s condition
+- `CompanionSet::keepHistory` after its first call and until elements are
+  added
 
 ### NOT RT-Safe Functions
 
@@ -418,6 +442,8 @@ companions.capacitor(0).setInitialVoltage(5.0);
 - `CompanionSet::stampAllDeclaredHeld` on its first call and on the first
   after elements were added (its record grows), and on a call that declares
   entries
+- `CompanionSet::keepHistory` on its first call and on the first after
+  elements were added (its copy grows)
 - `cuda::evaluateCapacitorsCuda`, `evaluateInductorsCuda` (device alloc + copy)
 
 ### Recommended Configuration

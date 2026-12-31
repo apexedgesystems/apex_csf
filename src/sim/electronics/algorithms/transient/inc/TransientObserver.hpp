@@ -11,7 +11,7 @@
  * Usage:
  * @code
  * NetRecorder recorder;                       // see NetRecorder.hpp
- * recorder.watch("out", outNet);
+ * const auto OUT = recorder.watch("out", outNet);
  * solver.setObserver(&recorder);
  * solver.step(dt, state);
  * @endcode

@@ -16,6 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -106,8 +109,8 @@ struct ChainRig {
 TEST(NetRecorderTest, ReportsEachConvergedStepWithItsIterationsAndVoltages) {
   ChainRig rig(true);
   NetRecorder recorder;
-  const std::size_t FIRST = recorder.watch("first", 3);
-  const std::size_t LAST = recorder.watch("last", static_cast<NetID>(2 + STAGES));
+  const std::size_t FIRST = recorder.watch("first", 3).value();
+  const std::size_t LAST = recorder.watch("last", static_cast<NetID>(2 + STAGES)).value();
   rig.solver.setObserver(&recorder);
 
   for (int k = 0; k < 5; ++k) {
@@ -222,7 +225,7 @@ TEST(NetRecorderTest, DetachedObserverIsNotCalled) {
 TEST(NetRecorderTest, SamplesEveryNthAndMarkedSteps) {
   ChainRig rig(true);
   NetRecorder recorder;
-  recorder.watch("first", 3);
+  ASSERT_TRUE(recorder.watch("first", 3).has_value());
   recorder.sampleEvery(4);
   rig.solver.setObserver(&recorder);
 
@@ -248,7 +251,7 @@ TEST(NetRecorderTest, SamplesEveryNthAndMarkedSteps) {
 TEST(NetRecorderTest, SampleEveryZeroKeepsMarkedStepsOnly) {
   ChainRig rig(true);
   NetRecorder recorder;
-  recorder.watch("first", 3);
+  ASSERT_TRUE(recorder.watch("first", 3).has_value());
   recorder.sampleEvery(0);
   rig.solver.setObserver(&recorder);
   ASSERT_EQ(rig.solver.step(DT, rig.state), TransientStatus::SUCCESS);
@@ -264,7 +267,7 @@ TEST(NetRecorderTest, SampleEveryZeroKeepsMarkedStepsOnly) {
 TEST(NetRecorderTest, ClearKeepsWatchedNets) {
   ChainRig rig(true);
   NetRecorder recorder;
-  recorder.watch("first", 3);
+  ASSERT_TRUE(recorder.watch("first", 3).has_value());
   rig.solver.setObserver(&recorder);
   ASSERT_EQ(rig.solver.step(DT, rig.state), TransientStatus::SUCCESS);
   recorder.clear();
@@ -281,7 +284,7 @@ TEST(NetRecorderTest, ClearKeepsWatchedNets) {
 /** @test clear() forgets every count and a mark no step has taken */
 TEST(NetRecorderTest, ClearForgetsEveryCountAndAPendingMark) {
   NetRecorder recorder;
-  recorder.watch("out", 1);
+  ASSERT_TRUE(recorder.watch("out", 1).has_value());
   recorder.onStep(1.0, 1.0, StepOutcome::CONVERGED, 2, {0.0, 1.0});
   recorder.onStep(2.0, 1.0, StepOutcome::UNCONVERGED, 10, {0.0, 1.0});
   recorder.onStep(3.0, 1.0, StepOutcome::FAILED, 4, {0.0, 1.0});
@@ -313,8 +316,8 @@ TEST(NetRecorderTest, ClearForgetsEveryCountAndAPendingMark) {
  */
 TEST(NetRecorderTest, WritesCsv) {
   NetRecorder recorder;
-  recorder.watch("out", 1);
-  recorder.watch("nowhere", 99);
+  ASSERT_TRUE(recorder.watch("out", 1).has_value());
+  ASSERT_TRUE(recorder.watch("nowhere", 99).has_value());
   recorder.mark("start");
   recorder.onStep(0.25, 0.25, StepOutcome::CONVERGED, 3, {0.0, 1.25});
   recorder.onStep(0.5, 0.25, StepOutcome::UNCONVERGED, 10, {0.0, 0.5});
@@ -328,4 +331,126 @@ TEST(NetRecorderTest, WritesCsv) {
                        "0.5,unconverged,10,,0.5,0\n"
                        "0.75,failed,0,,0.30000000000000004,0\n");
   EXPECT_EQ(out.precision(), PRECISION);
+}
+
+namespace {
+
+/** @brief A locale's numbers with a comma for the decimal mark and digits grouped in threes. */
+struct CommaAndGroups final : std::numpunct<char> {
+  char do_decimal_point() const override { return ','; }
+  char do_thousands_sep() const override { return '.'; }
+  std::string do_grouping() const override { return "\3"; }
+};
+
+/** @brief The fields of each line of a CSV text. */
+std::vector<std::vector<std::string>> rowsOf(const std::string& csv) {
+  std::vector<std::vector<std::string>> rows;
+  std::istringstream lines(csv);
+  for (std::string line; std::getline(lines, line);) {
+    std::vector<std::string> fields;
+    std::istringstream cells(line);
+    for (std::string cell; std::getline(cells, cell, ',');) {
+      fields.push_back(cell);
+    }
+    if (!line.empty() && line.back() == ',') {
+      fields.emplace_back();
+    }
+    rows.push_back(fields);
+  }
+  return rows;
+}
+
+} // namespace
+
+/**
+ * @test The CSV's numbers do not depend on what the stream is set to, and the stream is
+ * left as it was.
+ *
+ * A time, a count above a thousand and voltages down to 1e-20 V are written to a stream
+ * as it comes, to one set to fixed notation with two digits, to one whose locale writes a
+ * decimal comma and groups digits, and to one with a field width and a fill: the text is
+ * the same each time, every row has the header's number of fields, and every number reads
+ * back as the value recorded. Flags, precision and locale are the stream's own afterwards.
+ */
+TEST(NetRecorderTest, CsvNumbersDoNotDependOnTheStream) {
+  NetRecorder recorder;
+  ASSERT_TRUE(recorder.watch("small", 1).has_value());
+  ASSERT_TRUE(recorder.watch("third", 2).has_value());
+  const std::vector<double> VOLTS = {0.0, 1.0e-20, 1.0 / 3.0};
+  recorder.onStep(0.1, 0.1, StepOutcome::CONVERGED, 1234567, VOLTS);
+  recorder.onStep(1.5e-9, 0.1, StepOutcome::CONVERGED, 3, {0.0, -2.5e300, 5.0});
+
+  std::ostringstream plain;
+  recorder.writeCsv(plain);
+  const std::string TEXT = plain.str();
+  EXPECT_EQ(TEXT, "time,outcome,newton_iterations,mark,small,third\n"
+                  "0.10000000000000001,converged,1234567,,9.9999999999999995e-21,"
+                  "0.33333333333333331\n"
+                  "1.5e-09,converged,3,,-2.5000000000000001e+300,5\n");
+
+  std::ostringstream fixed;
+  fixed << std::fixed << std::setprecision(2);
+  recorder.writeCsv(fixed);
+  EXPECT_EQ(fixed.str(), TEXT);
+  EXPECT_EQ(fixed.flags() & std::ios_base::floatfield, std::ios_base::fixed);
+  EXPECT_EQ(fixed.precision(), 2);
+
+  std::ostringstream comma;
+  const std::locale COMMA(std::locale::classic(), new CommaAndGroups);
+  comma.imbue(COMMA);
+  recorder.writeCsv(comma);
+  EXPECT_EQ(comma.str(), TEXT);
+  EXPECT_EQ(comma.getloc(), COMMA);
+
+  std::ostringstream padded;
+  padded << std::setw(12) << std::setfill('*');
+  recorder.writeCsv(padded);
+  EXPECT_EQ(padded.str(), TEXT);
+
+  const auto ROWS = rowsOf(TEXT);
+  ASSERT_EQ(ROWS.size(), 3U);
+  for (const auto& ROW : ROWS) {
+    EXPECT_EQ(ROW.size(), 6U);
+  }
+  EXPECT_EQ(std::strtod(ROWS[1][0].c_str(), nullptr), 0.1);
+  EXPECT_EQ(std::strtod(ROWS[1][4].c_str(), nullptr), 1.0e-20);
+  EXPECT_EQ(std::strtod(ROWS[1][5].c_str(), nullptr), 1.0 / 3.0);
+  EXPECT_EQ(std::strtod(ROWS[2][0].c_str(), nullptr), 1.5e-9);
+  EXPECT_EQ(std::strtod(ROWS[2][4].c_str(), nullptr), -2.5e300);
+}
+
+/**
+ * @test The watched nets are chosen before the first sample: while the recorder holds
+ * samples a further net is refused and nothing changes, so every row has the header's
+ * fields. After clear() a net can be added, and the samples from then on have it. Steps
+ * that left no sample do not close the list.
+ */
+TEST(NetRecorderTest, NetIsNotAddedWhileSamplesAreHeld) {
+  NetRecorder recorder;
+  ASSERT_EQ(recorder.watch("a", 1), std::optional<std::size_t>{0});
+  recorder.onStep(0.25, 0.25, StepOutcome::CONVERGED, 3, {0.0, 1.25});
+
+  EXPECT_FALSE(recorder.watch("b", 0).has_value());
+  EXPECT_EQ(recorder.labels(), std::vector<std::string>{"a"});
+  recorder.onStep(0.5, 0.25, StepOutcome::CONVERGED, 3, {0.0, 1.5});
+  std::ostringstream out;
+  recorder.writeCsv(out);
+  for (const auto& ROW : rowsOf(out.str())) {
+    EXPECT_EQ(ROW.size(), 5U);
+  }
+
+  recorder.clear();
+  EXPECT_EQ(recorder.watch("b", 0), std::optional<std::size_t>{1});
+  recorder.onStep(0.75, 0.25, StepOutcome::CONVERGED, 3, {0.0, 1.75});
+  ASSERT_EQ(recorder.samples().size(), 1U);
+  EXPECT_EQ(recorder.samples()[0].values, (std::vector<double>{1.75, 0.0}));
+  std::ostringstream again;
+  recorder.writeCsv(again);
+  EXPECT_EQ(again.str(), "time,outcome,newton_iterations,mark,a,b\n0.75,converged,3,,1.75,0\n");
+
+  NetRecorder marksOnly;
+  marksOnly.sampleEvery(0);
+  marksOnly.onStep(0.25, 0.25, StepOutcome::CONVERGED, 3, {0.0, 1.25});
+  ASSERT_EQ(marksOnly.stepCount(), 1U);
+  EXPECT_EQ(marksOnly.watch("a", 1), std::optional<std::size_t>{0});
 }

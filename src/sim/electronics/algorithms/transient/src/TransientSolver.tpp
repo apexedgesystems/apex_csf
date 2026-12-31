@@ -125,12 +125,6 @@ inline TransientStatus TransientSolver::solveOperatingPointStage(double gmin,
                                                                  std::vector<double>& branch) {
   const std::size_t N = netCount_;
   std::vector<double> solved(N, 0.0);
-  // A stage whose equations cannot be solved at all leaves no net to name.
-  const auto UNSOLVABLE = [this] {
-    unsettledNet_ = 0;
-    unsettledVolts_ = 0.0;
-    return TransientStatus::ERROR_DC_FAILED;
-  };
   for (std::size_t iter = 0; iter < OPERATING_POINT_ITERATIONS; ++iter) {
     ++newtonIterationCount_;
     sparseMna_->clear();
@@ -146,33 +140,42 @@ inline TransientStatus TransientSolver::solveOperatingPointStage(double gmin,
       }
     }
     if (!sparseMna_->factorize()) {
-      return UNSOLVABLE();
+      return TransientStatus::ERROR_DC_FAILED;
     }
     branch.resize(sparseMna_->voltageSourceCount());
-    if (!sparseMna_->solveInto(solved.data(), branch.data())) {
-      return UNSOLVABLE();
+    if (!sparseMna_->solveInto(solved.data(), branch.data()) ||
+        !allFinite(branch.data(), branch.size())) {
+      return TransientStatus::ERROR_DC_FAILED;
     }
 
+    // Settling is judged by the solve as it came out. The move limit only
+    // shapes the iterate that follows: a net the limit holds back has not
+    // settled, however small the limit makes its move and however near the
+    // solve was, so what is returned is a solve and not a limited move.
     bool converged = !convergenceDeferred_;
-    unsettledVolts_ = 0.0;
+    stageUnsettledNet_ = 0;
+    stageUnsettledVolts_ = 0.0;
     for (std::size_t i = 0; i < N; ++i) {
-      if (!std::isfinite(solved[i])) {
-        return UNSOLVABLE();
+      const double SOLVED = solved[i];
+      if (!std::isfinite(SOLVED)) {
+        return TransientStatus::ERROR_DC_FAILED;
+      }
+      const double TOL = nrRelativeTolerance_ * std::max(std::fabs(SOLVED), std::fabs(iterate[i])) +
+                         nrVoltageTolerance_;
+      if (std::fabs(SOLVED - iterate[i]) > TOL) {
+        converged = false;
       }
       if (operatingPointMoveLimit_ > 0.0) {
-        solved[i] = std::clamp(solved[i], iterate[i] - operatingPointMoveLimit_,
+        solved[i] = std::clamp(SOLVED, iterate[i] - operatingPointMoveLimit_,
                                iterate[i] + operatingPointMoveLimit_);
-      }
-      const double TOL =
-          nrRelativeTolerance_ * std::max(std::fabs(solved[i]), std::fabs(iterate[i])) +
-          nrVoltageTolerance_;
-      const double DELTA = std::fabs(solved[i] - iterate[i]);
-      if (DELTA > TOL) {
-        converged = false;
-        if (DELTA > unsettledVolts_) {
-          unsettledVolts_ = DELTA;
-          unsettledNet_ = i;
+        if (solved[i] != SOLVED) {
+          converged = false;
         }
+      }
+      const double MOVE = std::fabs(solved[i] - iterate[i]);
+      if (MOVE > stageUnsettledVolts_) {
+        stageUnsettledVolts_ = MOVE;
+        stageUnsettledNet_ = i;
       }
     }
     if (converged && acceptCallback_ && !acceptCallback_(solved)) {
@@ -190,7 +193,7 @@ inline TransientStatus TransientSolver::operatingPointByGmin(double gminFloor,
                                                              std::vector<double>& solution,
                                                              std::vector<double>& branch) {
   // The first stage: ten decades above the floor.
-  double gmin = gminFloor * 1e10;
+  double gmin = gminFloor * FIRST_GMIN_FACTOR;
   TransientStatus status = solveOperatingPointStage(gmin, solution, branch);
   if (status != TransientStatus::SUCCESS) {
     return status;
@@ -255,7 +258,8 @@ inline TransientStatus TransientSolver::operatingPointBySources(double gminFloor
 
 inline TransientStatus TransientSolver::computeOperatingPoint(TransientState& state,
                                                               double gminFloor) {
-  if (!statefulStampCallbackSparse_ || gminFloor <= 0.0) {
+  if (!statefulStampCallbackSparse_ || !(gminFloor > 0.0) ||
+      !std::isfinite(gminFloor * FIRST_GMIN_FACTOR)) {
     return TransientStatus::ERROR_INVALID_CONFIG;
   }
   if (!sparseMna_) {
@@ -273,13 +277,16 @@ inline TransientStatus TransientSolver::computeOperatingPoint(TransientState& st
   if (status != TransientStatus::SUCCESS) {
     status = operatingPointBySources(gminFloor, solution, branch);
   }
-  if (status != TransientStatus::SUCCESS) {
-    return status;
+  if (status == TransientStatus::SUCCESS) {
+    // The conductance removed.
+    status = solveOperatingPointStage(0.0, solution, branch);
   }
-
-  // The conductance removed.
-  status = solveOperatingPointStage(0.0, solution, branch);
   if (status != TransientStatus::SUCCESS) {
+    // The net is the one the last stage tried left furthest from settling.
+    if (status == TransientStatus::ERROR_CONVERGENCE) {
+      unsettledNet_ = stageUnsettledNet_;
+      unsettledVolts_ = stageUnsettledVolts_;
+    }
     return status;
   }
 
@@ -299,23 +306,28 @@ inline TransientStatus TransientSolver::step(double dt, TransientState& state) {
   const std::size_t ITERATIONS_BEFORE = newtonIterationCount_;
   const std::size_t UNCONVERGED_BEFORE = unconvergedStepCount_;
 
-  // Factors are of a matrix that holds the companions' conductances: C/dt
-  // and dt/L, scaled by a factor of the method that GEAR2 changes with the
-  // step before. They serve a step of the same length and the same factor.
-  const double FACTOR = companions_.conductanceFactor(dt, method_);
+  // A step has a finite length that moves time forward. Zero, a negative
+  // length, one that is not a number or not finite, and one lost in the
+  // rounding of time() + dt are refused with nothing stamped or solved.
+  TransientStatus status = TransientStatus::ERROR_INVALID_CONFIG;
+  if (std::isfinite(dt) && time_ + dt > time_) {
+    // Factors are of a matrix that holds the companions' conductances: C/dt
+    // and dt/L, scaled by a factor of the method that GEAR2 changes with the
+    // step before. They serve a step of the same length and the same factor.
+    const double FACTOR = companions_.conductanceFactor(dt, method_);
 
-  TransientStatus status;
-  if (useSparse_ && sparseCacheValid_ && std::fabs(dt - sparseCachedDt_) < 1e-15 * dt &&
-      FACTOR == sparseCachedFactor_) {
-    // Sparse cached LU path
-    status = solveCachedStepSparse(dt, state);
-  } else if (useCachedLU_ && factorizedWs_.isFactorized() &&
-             std::fabs(dt - cachedDt_) < 1e-15 * dt && FACTOR == cachedFactor_) {
-    // Dense cached LU path
-    status = solveCachedStep(dt, state);
-  } else {
-    // Full solve path (also factorizes for next step if cached LU enabled)
-    status = solveStep(dt, state);
+    if (useSparse_ && sparseCacheValid_ && std::fabs(dt - sparseCachedDt_) < 1e-15 * dt &&
+        FACTOR == sparseCachedFactor_) {
+      // Sparse cached LU path
+      status = solveCachedStepSparse(dt, state);
+    } else if (useCachedLU_ && factorizedWs_.isFactorized() &&
+               std::fabs(dt - cachedDt_) < 1e-15 * dt && FACTOR == cachedFactor_) {
+      // Dense cached LU path
+      status = solveCachedStep(dt, state);
+    } else {
+      // Full solve path (also factorizes for next step if cached LU enabled)
+      status = solveStep(dt, state);
+    }
   }
 
   ++stepCount_;
@@ -351,35 +363,69 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
     // Newton-Raphson iteration for nonlinear devices (alwaysReanalyze_ path).
     // Linearize around current voltages, solve, check convergence, repeat.
     if (alwaysReanalyze_) {
-      // Use prevVoltages_ as initial NR guess
+      // Everything below holds one voltage for each net: a state or a set of
+      // previous voltages of another length is brought to the circuit's.
+      if (state.nodeVoltages.size() != n) {
+        state.nodeVoltages.resize(n);
+      }
+      if (prevVoltages_.size() != n) {
+        prevVoltages_.resize(n);
+      }
       if (nrPrevIterV_.size() < n) {
         nrPrevIterV_.resize(n);
       }
-      // The interval is covered in one attempt of length dt. With step
-      // cutting on, an attempt whose Newton loop does not converge is
-      // discarded and retried at an eighth of its length: a shorter step
-      // makes each net's capacitor dominate its row, which brings a state
-      // far from the solution back within Newton's reach. An attempt that
-      // converges in fewer than EASY_ITERATIONS doubles the next one. This
-      // is the iteration-count timestep control of SPICE2.
-      double remaining = dt;
+      // The interval is covered by attempts whose lengths add up to dt: one
+      // of length dt unless something shortens it. With step cutting on, an
+      // attempt whose Newton loop does not converge is discarded and retried
+      // at an eighth of its length: a shorter step makes each net's
+      // capacitor dominate its row, which brings a state far from the
+      // solution back within Newton's reach. An attempt that converges in
+      // fewer than EASY_ITERATIONS doubles the next one. This is the
+      // iteration-count timestep control of SPICE2.
+      const double START = time_;
+      const double END = START + dt;
+      // No attempt but one of the whole step is shorter than twice the
+      // spacing of time at the step's end. From that length up, rounding
+      // cannot make an attempt leave time() or what is left of the step
+      // where it was.
+      const double RESOLUTION = 2.0 * END * std::numeric_limits<double>::epsilon();
       double h = dt;
       if (firstAttempt_ > 0.0 && stepCutting_) {
         h = std::min(dt, firstAttempt_);
         firstAttempt_ = 0.0;
+        if (h < dt && h < RESOLUTION) {
+          return TransientStatus::ERROR_INVALID_CONFIG;
+        }
       }
       // The floor is a fraction of the step's first attempt, so that a step
-      // that starts short has as many cuts below it as one that starts whole.
-      const double H_MIN = h * MIN_STEP_FRACTION;
-      while (remaining > 0.0) {
-        h = std::min(h, remaining);
+      // that starts short has as many cuts below it as one that starts whole,
+      // and is no shorter than time resolves or a length can be.
+      const double H_MIN =
+          std::max({h * MIN_STEP_FRACTION, RESOLUTION, std::numeric_limits<double>::denorm_min()});
+      // What would be left after an attempt, when shorter than this, is taken
+      // with the attempt: it is rounding's leftover, not a length to solve.
+      const double SLIVER = std::max(dt * SLIVER_FRACTION, RESOLUTION);
+      double done = 0.0; // Of dt, covered by the attempts accepted.
+      while (done < dt) {
+        const double LEFT = dt - done;
+        h = std::min(h, LEFT);
+        const bool LAST = LEFT - h < SLIVER;
+        if (LAST) {
+          h = LEFT;
+        }
+        // Where the attempt ends, in the step and on the clock. The last one
+        // ends on the step's end itself, not on a sum of lengths.
+        const double COVERED = LAST ? dt : done + h;
+        const double NEXT = START + COVERED;
         std::copy(prevVoltages_.begin(), prevVoltages_.end(), nrPrevIterV_.begin());
 
         // What an attempt that is discarded gives back: the state as the
         // attempt found it, which is the last accepted attempt's or, before
-        // any, what the caller passed. The solver's own voltages are the
-        // accepted ones unless a pre-batch callback writes to
-        // prevVoltages(), so they are kept apart only where there is one.
+        // any, what the caller passed, and the reactive elements' history
+        // as the attempt found it, whatever a callback wrote to it since.
+        // The solver's own voltages are the accepted ones unless a pre-batch
+        // callback writes to prevVoltages(), so they are kept apart only
+        // where there is one.
         const bool KEEP_ACCEPTED = static_cast<bool>(nrPreBatchCallback_);
         if (foundNodeVoltages_.size() != state.nodeVoltages.size()) {
           foundNodeVoltages_.resize(state.nodeVoltages.size());
@@ -393,19 +439,15 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         if (KEEP_ACCEPTED) {
           nrAcceptedV_.assign(prevVoltages_.begin(), prevVoltages_.end());
         }
+        companions_.keepHistory();
         const auto DISCARD_ATTEMPT = [this, &state, KEEP_ACCEPTED] {
           if (KEEP_ACCEPTED) {
             prevVoltages_ = nrAcceptedV_;
           }
+          companions_.restoreHistory();
           std::copy(foundNodeVoltages_.begin(), foundNodeVoltages_.end(),
                     state.nodeVoltages.begin());
           state.branchCurrents.assign(foundBranchCurrents_.begin(), foundBranchCurrents_.end());
-        };
-        // A step refused for want of convergence shows the voltages the
-        // solver holds, whatever its caller had written into the state.
-        const auto SHOW_ACCEPTED = [this, &state, n] {
-          std::copy(prevVoltages_.begin(), prevVoltages_.begin() + static_cast<std::ptrdiff_t>(n),
-                    state.nodeVoltages.begin());
         };
 
         // The callback is told the attempt's length before its first iteration.
@@ -414,10 +456,10 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         }
 
         bool converged = false;
-        // An iterate whose equations cannot be factored or solved ends the
-        // attempt like one that did not converge: a shorter attempt starts
-        // nearer the last solved state. Only at the shortest is it the step's
-        // failure.
+        // An iterate whose equations cannot be factored or solved, or whose
+        // solution is not finite, ends the attempt like one that did not
+        // converge: a shorter attempt starts nearer the last solved state.
+        // Only at the shortest is it the step's failure.
         bool unsolvable = false;
         std::size_t attemptIterations = 0;
         std::size_t furthestNet = 0;
@@ -429,16 +471,17 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         // holds what it stamped, and the attempt is accepted from that: a
         // callback that writes to an element while the attempt is being
         // solved changes neither its equations nor the history it leaves.
-        // An accept callback that changes an element asks for a restart,
-        // and they are stamped and held again for the solve that follows.
-        // The iteration that follows the stamp finds them in place; a later
-        // one clears to them. A circuit without reactive elements holds
-        // nothing and clears to nothing.
-        const bool REACTIVE = companions_.capacitorCount() + companions_.inductorCount() != 0;
+        // An accept callback that changes or adds an element asks for a
+        // restart, and they are counted, stamped and held again for the
+        // solve that follows. The iteration that follows the stamp finds
+        // them in place; a later one clears to them. A circuit without
+        // reactive elements holds nothing and clears to nothing.
+        bool reactive = false;
         bool stampsInPlace = false;
-        const auto HOLD_REACTIVE_STAMPS = [this, h, REACTIVE, &stampsInPlace] {
+        const auto HOLD_REACTIVE_STAMPS = [this, h, &reactive, &stampsInPlace] {
           sparseMna_->clear();
-          if (REACTIVE) {
+          reactive = companions_.capacitorCount() + companions_.inductorCount() != 0;
+          if (reactive) {
             companions_.stampAllDeclaredHeld(*sparseMna_, h, method_);
             sparseMna_->holdStampsAsStart();
           }
@@ -452,7 +495,7 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
           ++newtonIterationCount_;
           ++attemptIterations;
           if (!stampsInPlace) {
-            if (REACTIVE) {
+            if (reactive) {
               sparseMna_->clearToStart();
             } else {
               sparseMna_->clear();
@@ -462,7 +505,7 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
           convergenceDeferred_ = false;
 
           if (statefulStampCallbackSparse_) {
-            statefulStampCallbackSparse_(*sparseMna_, time_ + h, nrPrevIterV_);
+            statefulStampCallbackSparse_(*sparseMna_, NEXT, nrPrevIterV_);
           }
 
           // Only the iterate that settles is a solution, so the growth of a
@@ -481,62 +524,74 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
             state.branchCurrents.resize(m);
           }
 
-          if (!sparseMna_->solveInto(state.nodeVoltages.data(), state.branchCurrents.data())) {
+          if (!sparseMna_->solveInto(state.nodeVoltages.data(), state.branchCurrents.data()) ||
+              !allFinite(state.branchCurrents.data(), m)) {
             unsolvable = true;
             break;
           }
 
-          // A net that came out NaN or infinite keeps its last value, and the
-          // whole update is scaled down so that no net moves by more than the
-          // damping voltage in one iteration: a pass transistor's two ends
-          // otherwise overshoot each other. Device limiting in the stamps does
-          // most of this; here is the bound for the circuit as a whole.
-          {
-            double maxChange = 0;
-            for (std::size_t i = 0; i < n; ++i) {
-              if (std::isnan(state.nodeVoltages[i]) || std::isinf(state.nodeVoltages[i])) {
-                state.nodeVoltages[i] = nrPrevIterV_[i];
-                continue;
-              }
-              double c = std::fabs(state.nodeVoltages[i] - nrPrevIterV_[i]);
-              if (c > maxChange)
-                maxChange = c;
+          // Settling is judged by the solve as it came out: every net within
+          // the tolerance of the iterate it was linearized at. What follows
+          // only shapes the next iterate, and an iterate it had to shape has
+          // not settled, however short it made the move.
+          bool moved = false;
+          double maxChange = 0.0;
+          for (std::size_t i = 0; i < n; ++i) {
+            const double SOLVED = state.nodeVoltages[i];
+            if (!std::isfinite(SOLVED)) {
+              unsolvable = true;
+              break;
             }
-            if (maxChange > newtonDampingVolts_) {
-              double damp = newtonDampingVolts_ / maxChange;
-              for (std::size_t i = 0; i < n; ++i) {
-                state.nodeVoltages[i] =
-                    nrPrevIterV_[i] + damp * (state.nodeVoltages[i] - nrPrevIterV_[i]);
-              }
+            const double CHANGE = std::fabs(SOLVED - nrPrevIterV_[i]);
+            if (CHANGE > maxChange) {
+              maxChange = CHANGE;
+            }
+            const double TOL =
+                nrRelativeTolerance_ * std::max(std::fabs(SOLVED), std::fabs(nrPrevIterV_[i])) +
+                nrVoltageTolerance_;
+            moved = moved || CHANGE > TOL;
+          }
+          if (unsolvable) {
+            break;
+          }
+
+          // The whole update is scaled down so that no net moves by more than
+          // the damping voltage in one iteration: a pass transistor's two
+          // ends otherwise overshoot each other. Device limiting in the
+          // stamps does most of this; here is the bound for the circuit as a
+          // whole.
+          const bool DAMPED = maxChange > newtonDampingVolts_;
+          if (DAMPED) {
+            const double DAMP = newtonDampingVolts_ / maxChange;
+            for (std::size_t i = 0; i < n; ++i) {
+              state.nodeVoltages[i] =
+                  nrPrevIterV_[i] + DAMP * (state.nodeVoltages[i] - nrPrevIterV_[i]);
             }
           }
 
+          // A limiting callback may put a net anywhere: where it leaves the
+          // nets is judged like the solve.
           if (nrLimitCallback_) {
             nrLimitCallback_(state.nodeVoltages, nrPrevIterV_);
-          }
-
-          // Convergence check
-          double maxDelta = 0.0;
-          for (std::size_t i = 0; i < n; ++i) {
-            double tol = nrRelativeTolerance_ * std::max(std::fabs(state.nodeVoltages[i]),
-                                                         std::fabs(nrPrevIterV_[i])) +
-                         nrVoltageTolerance_;
-            double delta = std::fabs(state.nodeVoltages[i] - nrPrevIterV_[i]);
-            if (delta > tol && delta > maxDelta) {
-              maxDelta = delta;
+            for (std::size_t i = 0; i < n; ++i) {
+              const double TOL = nrRelativeTolerance_ * std::max(std::fabs(state.nodeVoltages[i]),
+                                                                 std::fabs(nrPrevIterV_[i])) +
+                                 nrVoltageTolerance_;
+              moved = moved || std::fabs(state.nodeVoltages[i] - nrPrevIterV_[i]) > TOL;
             }
           }
+
           // An iterate that stopped moving on factors whose growth fails the
           // measure has not settled: the factors are given up and the next
           // iteration pivots anew.
-          const bool SETTLED = maxDelta == 0.0 && !convergenceDeferred_ &&
+          const bool SETTLED = !moved && !DAMPED && !convergenceDeferred_ &&
                                sparseMna_->confirmFactors() &&
                                (!acceptCallback_ || acceptCallback_(state.nodeVoltages));
           const bool RESTART = restartIterations_;
           restartIterations_ = false;
           if (!SETTLED && iter + 1 == nrMaxIterations_) {
             // Out of iterations. Which net moved furthest is asked for only
-            // here, so that the test above stays one comparison per net.
+            // here, so that the test above stays one pass over the nets.
             furthestDelta = 0.0;
             for (std::size_t i = 0; i < n; ++i) {
               const double DELTA = std::fabs(state.nodeVoltages[i] - nrPrevIterV_[i]);
@@ -561,39 +616,38 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
           }
           ++iter;
         }
-        if (unsolvable && !(stepCutting_ && h > H_MIN)) {
-          DISCARD_ATTEMPT();
-          state.time = time_;
-          sparseCacheValid_ = false;
-          return TransientStatus::ERROR_STEP_FAILED;
-        }
+        // An attempt that did not converge, or could not be solved, is
+        // discarded and retried shorter while a shorter one is left: an
+        // eighth of its length, and no shorter than the floor. What is left
+        // of a step can be shorter than the floor, and is then attempted
+        // once at its own length.
         if (!converged && stepCutting_ && h > H_MIN) {
           ++rejectedAttemptCount_;
           if (observer_ != nullptr) {
             observer_->onAttemptRejected(time_, h);
           }
-          h /= STEP_CUT_FACTOR;
+          h = std::max(H_MIN, h / STEP_CUT_FACTOR);
           DISCARD_ATTEMPT();
           continue;
         }
-        if (!converged && stepCutting_) {
-          // No shorter attempt is left. The state goes back to the last
-          // attempt that converged and the step ends there.
+        if (unsolvable) {
           DISCARD_ATTEMPT();
-          SHOW_ACCEPTED();
           state.time = time_;
-          unsettledNet_ = furthestNet;
-          unsettledVolts_ = furthestDelta;
           sparseCacheValid_ = false;
-          return TransientStatus::ERROR_CONVERGENCE;
+          return TransientStatus::ERROR_STEP_FAILED;
         }
         if (!converged) {
-          ++unconvergedStepCount_;
-          if (requireConvergence_) {
-            // Without step cutting there is no shorter attempt to make: the
-            // step is not taken, and the state is as it was before it.
+          if (!stepCutting_) {
+            ++unconvergedStepCount_;
+          }
+          if (stepCutting_ || requireConvergence_) {
+            // No shorter attempt is left, or none is made: the step ends at
+            // the last attempt that converged, which is where it began
+            // unless step cutting took part of it. The state shows the
+            // voltages the solver holds, whatever its caller had written
+            // into it.
             DISCARD_ATTEMPT();
-            SHOW_ACCEPTED();
+            std::copy(prevVoltages_.begin(), prevVoltages_.end(), state.nodeVoltages.begin());
             state.time = time_;
             unsettledNet_ = furthestNet;
             unsettledVolts_ = furthestDelta;
@@ -603,7 +657,8 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         }
 
         // The furthest any net moved in this attempt. Over the bound, the
-        // attempt is retried shorter in proportion to the overshoot.
+        // attempt is retried shorter in proportion to the overshoot, and no
+        // shorter than the floor; at the floor it is accepted over the bound.
         double largestMove = 0.0;
         if (maxVoltageStep_ > 0.0 && stepCutting_) {
           for (std::size_t i = 0; i < n; ++i) {
@@ -627,17 +682,14 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
         // Accept the attempt (converged, or out of ways to retry) and advance time
         prevVoltages_ = state.nodeVoltages;
-        if (REACTIVE) {
+        if (reactive) {
           companions_.updateAllHeld(state.nodeVoltages);
         }
         if (attemptAcceptedCallback_) {
           attemptAcceptedCallback_(h);
         }
-        time_ += h;
-        remaining -= h;
-        if (remaining < dt * 1e-12) {
-          remaining = 0.0;
-        }
+        time_ = NEXT;
+        done = COVERED;
         if (attemptIterations < EASY_ITERATIONS &&
             (maxVoltageStep_ <= 0.0 || largestMove < 0.5 * maxVoltageStep_)) {
           h *= 2.0;
