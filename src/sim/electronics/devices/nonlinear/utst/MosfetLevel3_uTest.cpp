@@ -622,6 +622,44 @@ TEST(MosfetLevel3Test, PrepareRefusesADeviceWithAQuantityThatIsNotFinite) {
   instance.m = 4.0;
   EXPECT_TRUE(FINITE(card, instance)) << "CGSO = 0.3 nF/m, four in parallel";
 
+  // A junction's capacitance is the card's for an area times the junction's area, and the
+  // card's for a length times its perimeter.
+  card = electricalCard();
+  card.charge.cj = LARGEST;
+  instance = WIDE;
+  instance.ad = 1e10;
+  instance.as = 20e-12;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CJ times the drain's area not finite";
+  instance.ad = 20e-12;
+  instance.as = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CJ times the source's area not finite";
+  card.charge.cj = 0.0;
+  card.charge.cjsw = LARGEST;
+  instance.as = 20e-12;
+  instance.pd = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CJSW times the drain's perimeter not finite";
+  instance.pd = 18e-6;
+  instance.ps = 1e10;
+  EXPECT_TRUE(REFUSED(card, instance)) << "CJSW times the source's perimeter not finite";
+  card.charge.cj = 3e-4;
+  card.charge.cjsw = 2.5e-10;
+  instance.ps = 18e-6;
+  EXPECT_TRUE(FINITE(card, instance)) << "CJ = 0.3 mF/m^2 and CJSW = 0.25 nF/m";
+
+  // The saturation current a junction does not take is not examined: JS where the areas
+  // are zero, and IS where JS and both areas are given.
+  card = electricalCard();
+  card.js = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(FINITE(card, WIDE)) << "JS not a number, no areas";
+  instance = WIDE;
+  instance.ad = 20e-12;
+  instance.as = 20e-12;
+  EXPECT_TRUE(REFUSED(card, instance)) << "JS not a number on two areas";
+  card.js = 1e-4;
+  card.is = LARGEST;
+  instance.temp = 350.0;
+  EXPECT_TRUE(FINITE(card, instance)) << "IS past a double at 350 K, JS on two areas";
+
   // At 4.2 K the intrinsic concentration is zero in a double, and the surface potential
   // derived from NSUB over it is not finite. The same card at 27 degrees Celsius is a device.
   card = processCard();

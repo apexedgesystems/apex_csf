@@ -152,10 +152,12 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
    *         concentration (1.45e10 per cm^3), TOX, W, M or the channel length
    *         L - 2 LD not positive, the device temperature or TNOM not a finite
    *         number of kelvins above zero, PHI or PB not positive at the device
-   *         temperature, or any quantity of the prepared device not a finite
-   *         number (KP or a junction's saturation current at the device
-   *         temperature, with its area and M, among them). `device` is then
-   *         not written.
+   *         temperature, or any quantity the prepared device keeps not a
+   *         finite number: KP at the device temperature and each junction's
+   *         saturation current as the device takes it (IS, or JS times the
+   *         junction's area where JS and both areas are given), at the device
+   *         temperature and times M, among them. A card value the device does
+   *         not take is not examined. `device` is then not written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -284,10 +286,10 @@ struct MosfetLevel2 : private MosfetSpicePhysics {
     d.xdvOverL = d.xdv / LEFF;
     d.weak = model.nfs != 0.0;
     d.doped = DOPED;
-    // A device is given out only with every quantity a finite number: a
-    // saturation current times its area or M, or a potential from a card
-    // value at the edge of a double's range, can pass every test above and
-    // not be one.
+    // A device is given out only with every quantity it keeps a finite
+    // number: the saturation current taken above times its area or M, or a
+    // potential from a card value at the edge of a double's range, can pass
+    // every test above and not be one.
     if (!allFinite({d.beta,        d.leff,         d.vbi,         d.phi,
                     d.rootPhi,     d.rootPhi3,     d.gamma,       d.xd,
                     d.xj,          d.narrow,       d.eta,         d.vt,
