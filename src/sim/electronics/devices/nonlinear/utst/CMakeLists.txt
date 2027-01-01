@@ -4,8 +4,10 @@
 
 set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/BjtEbersMoll_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/DiodeSeriesResistance_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/DiodeShockley_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/DiodeSpice_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/DiodeSpiceCard_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/JfetLevel2_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/JfetShichman_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Junction_uTest.cpp"

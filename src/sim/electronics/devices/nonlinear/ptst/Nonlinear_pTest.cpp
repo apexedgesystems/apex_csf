@@ -15,6 +15,7 @@
 #include "src/bench/inc/Perf.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/BjtEbersMoll.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeShockley.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/DiodeSpice.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3Charge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetCharge.hpp"
@@ -40,6 +41,11 @@ using sim::electronics::devices::nonlinear::declareMosfetEntries;
 using sim::electronics::devices::nonlinear::declareMosfetGateEntries;
 using sim::electronics::devices::nonlinear::DiodeShockley;
 using sim::electronics::devices::nonlinear::DiodeShockleyParams;
+using sim::electronics::devices::nonlinear::DiodeSpice;
+using sim::electronics::devices::nonlinear::DiodeSpiceCharge;
+using sim::electronics::devices::nonlinear::DiodeSpiceDevice;
+using sim::electronics::devices::nonlinear::DiodeSpiceModel;
+using sim::electronics::devices::nonlinear::DiodeSpicePoint;
 using sim::electronics::devices::nonlinear::MosfetBsim3;
 using sim::electronics::devices::nonlinear::MosfetBsim3ChargeStep;
 using sim::electronics::devices::nonlinear::MosfetBsim3Device;
@@ -846,6 +852,110 @@ PERF_TEST(NonlinearPerf, DiodeShockleyEval_1000) {
         sink = sum;
       },
       "diode_1000");
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu diodes: %8.0f batches/s  (%.2f ns/diode)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+}
+
+/* ----------------------------- DiodeSpice ----------------------------- */
+
+namespace {
+
+/// A rectifier's card with a breakdown voltage, both knees and both charges.
+DiodeSpiceDevice spiceRectifier() {
+  DiodeSpiceModel card;
+  card.is = 2.5e-9;
+  card.n = 1.8;
+  card.rs = 0.6;
+  card.bv = 75.0;
+  card.ikf = 2.0e-3;
+  card.ikr = 4.0e-6;
+  card.cjo = 4.0e-12;
+  card.vj = 0.6;
+  card.m = 0.33;
+  card.tt = 6.0e-9;
+  DiodeSpiceDevice device;
+  if (!DiodeSpice::prepare(card, {}, device)) {
+    std::printf("  the benchmark's diode card is refused\n");
+  }
+  return device;
+}
+
+/// Junction voltages spread as the Shockley benchmark's are.
+std::vector<double> diodeVolts(std::size_t count) {
+  std::mt19937 gen(42);
+  std::uniform_real_distribution<double> vDist(-1.0, 0.8);
+  std::vector<double> voltages(count);
+  for (auto& v : voltages) {
+    v = vDist(gen);
+  }
+  return voltages;
+}
+
+} // namespace
+
+/**
+ * @brief SPICE diode: the junction's current and conductance at a voltage.
+ */
+PERF_TEST(NonlinearPerf, DiodeSpiceEval_1000) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 1000;
+  const DiodeSpiceDevice DEVICE = spiceRectifier();
+  const std::vector<double> VOLTAGES = diodeVolts(COUNT);
+  volatile double sink = 0.0;
+
+  std::printf("\n=== DiodeSpice::evaluate() (%zu evaluations) ===\n", COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (const double V : VOLTAGES) {
+      const DiodeSpicePoint AT = DiodeSpice::evaluate(V, DEVICE);
+      sum += AT.current + AT.conductance;
+    }
+    sink = sum;
+  };
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+  auto result = perf.throughputLoop(BATCH, "diode_spice_eval_1000");
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu diodes: %8.0f batches/s  (%.2f ns/diode)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+}
+
+/**
+ * @brief SPICE diode: what a step in time evaluates, the current and the charge.
+ */
+PERF_TEST(NonlinearPerf, DiodeSpiceEvalAndCharge_1000) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 1000;
+  const DiodeSpiceDevice DEVICE = spiceRectifier();
+  const std::vector<double> VOLTAGES = diodeVolts(COUNT);
+  volatile double sink = 0.0;
+
+  std::printf("\n=== DiodeSpice::evaluate() and charge() (%zu evaluations) ===\n", COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (const double V : VOLTAGES) {
+      const DiodeSpicePoint AT = DiodeSpice::evaluate(V, DEVICE);
+      const DiodeSpiceCharge STORED = DiodeSpice::charge(V, AT, DEVICE);
+      sum += AT.current + AT.conductance + STORED.coulombs + STORED.farads;
+    }
+    sink = sum;
+  };
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+  auto result = perf.throughputLoop(BATCH, "diode_spice_eval_and_charge_1000");
 
   const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
   std::printf("  %zu diodes: %8.0f batches/s  (%.2f ns/diode)\n", COUNT, result.callsPerSecond,

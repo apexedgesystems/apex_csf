@@ -323,3 +323,154 @@ TEST(JunctionTest, SeriesSolveStoppedAtItsLimitIsNotConverged) {
   EXPECT_TRUE(std::isnan(POINT.current));
   EXPECT_TRUE(std::isnan(POINT.conductance));
 }
+
+/* ----------------------------- SPICE's Junction ----------------------------- */
+
+/** @test exponential() is limitedExp() and limitedExpSlope() of the same argument. */
+TEST(JunctionTest, ExponentialIsTheLimitedExponentialAndItsSlope) {
+  for (const double X : {-700.0, -5.0, 0.0, 30.0, 79.999, 80.0, 80.001, 81.5, 400.0}) {
+    const Junction::Exponential E = Junction::exponential(X);
+    EXPECT_DOUBLE_EQ(E.value, Junction::limitedExp(X)) << X;
+    EXPECT_DOUBLE_EQ(E.slope, Junction::limitedExpSlope(X)) << X;
+  }
+}
+
+/** @test A step SPICE does not limit is the proposal bit for bit, and the flag is left alone. */
+TEST(JunctionTest, StepThatIsNotLimitedIsTheProposal) {
+  constexpr double VT = 0.025;
+  constexpr double V_CRIT = 0.7;
+  for (const bool BEFORE : {false, true}) {
+    bool limited = BEFORE;
+    // Ends at or below the critical voltage.
+    EXPECT_EQ(Junction::limitStep(0.7, 0.1, VT, V_CRIT, limited), 0.7);
+    // Above it and shorter than two thermal voltages.
+    EXPECT_EQ(Junction::limitStep(0.79, 0.75, VT, V_CRIT, limited), 0.79);
+    EXPECT_EQ(Junction::limitStep(0.75, 0.79, VT, V_CRIT, limited), 0.75);
+    // Into reverse as far as its floor: twice the previous voltage less a volt, or a volt
+    // below the previous voltage's negative from a forward one.
+    EXPECT_EQ(Junction::limitStep(-5.0, -2.0, VT, V_CRIT, limited), -5.0);
+    EXPECT_EQ(Junction::limitStep(-1.6, 0.6, VT, V_CRIT, limited), -1.6);
+    EXPECT_EQ(Junction::limitStep(-1.0, 0.0, VT, V_CRIT, limited), -1.0);
+    EXPECT_EQ(limited, BEFORE);
+  }
+}
+
+/**
+ * @test A long step that ends above the critical voltage is taken in current: from a
+ *       forward voltage up by vt (2 + ln(step / vt - 2)) or down by vt (2 + ln(2 - step / vt)),
+ *       from a voltage that is not forward to vt ln(vNew / vt).
+ */
+TEST(JunctionTest, LongStepAboveTheCriticalVoltageIsTakenInCurrent) {
+  constexpr double VT = 0.025;
+  constexpr double V_CRIT = 0.7;
+  bool limited = false;
+  EXPECT_DOUBLE_EQ(Junction::limitStep(5.0, 0.6, VT, V_CRIT, limited),
+                   0.6 + VT * (2.0 + std::log(4.4 / VT - 2.0)));
+  EXPECT_TRUE(limited);
+
+  limited = false;
+  EXPECT_DOUBLE_EQ(Junction::limitStep(0.9, 5.0, VT, V_CRIT, limited),
+                   5.0 - VT * (2.0 + std::log(2.0 + 4.1 / VT)));
+  EXPECT_TRUE(limited);
+
+  for (const double OLD : {0.0, -3.0}) {
+    limited = false;
+    EXPECT_DOUBLE_EQ(Junction::limitStep(5.0, OLD, VT, V_CRIT, limited), VT * std::log(5.0 / VT));
+    EXPECT_TRUE(limited);
+  }
+
+  // A step of just over two thermal voltages is limited, one of just under is not.
+  limited = false;
+  EXPECT_NE(Junction::limitStep(0.8 + 2.0 * VT + 1e-9, 0.8, VT, V_CRIT, limited),
+            0.8 + 2.0 * VT + 1e-9);
+  EXPECT_TRUE(limited);
+  limited = false;
+  EXPECT_EQ(Junction::limitStep(0.8 + 2.0 * VT - 1e-9, 0.8, VT, V_CRIT, limited),
+            0.8 + 2.0 * VT - 1e-9);
+  EXPECT_FALSE(limited);
+  // The critical voltage itself is not above it.
+  EXPECT_EQ(Junction::limitStep(V_CRIT, 0.0, VT, V_CRIT, limited), V_CRIT);
+  EXPECT_FALSE(limited);
+  EXPECT_NE(Junction::limitStep(V_CRIT + 1e-9, 0.0, VT, V_CRIT, limited), V_CRIT + 1e-9);
+  EXPECT_TRUE(limited);
+}
+
+/** @test A step into reverse goes no further than its floor. */
+TEST(JunctionTest, StepIntoReverseStopsAtItsFloor) {
+  constexpr double VT = 0.025;
+  constexpr double V_CRIT = 0.7;
+  bool limited = false;
+  EXPECT_EQ(Junction::limitStep(-50.0, -2.0, VT, V_CRIT, limited), -5.0);
+  EXPECT_TRUE(limited);
+  limited = false;
+  EXPECT_EQ(Junction::limitStep(-50.0, 0.6, VT, V_CRIT, limited), -1.6);
+  EXPECT_TRUE(limited);
+  limited = false;
+  EXPECT_EQ(Junction::limitStep(-50.0, 0.0, VT, V_CRIT, limited), -1.0);
+  EXPECT_TRUE(limited);
+  limited = false;
+  EXPECT_EQ(Junction::limitStep(-5.0000001, -2.0, VT, V_CRIT, limited), -5.0);
+  EXPECT_TRUE(limited);
+}
+
+namespace {
+
+/// A depletion shape from a potential, a grading coefficient and FC.
+sim::electronics::devices::nonlinear::JunctionDepletion depletionShape(double potential,
+                                                                       double grading, double fc) {
+  return {potential,
+          grading,
+          fc * potential,
+          potential * (1.0 - std::pow(1.0 - fc, 1.0 - grading)) / (1.0 - grading),
+          std::pow(1.0 - fc, 1.0 + grading),
+          1.0 - fc * (1.0 + grading)};
+}
+
+} // namespace
+
+/**
+ * @test Below FC times the potential the depletion charge per farad is
+ *       potential (1 - (1 - v / potential)^(1 - m)) / (1 - m) and the capacitance ratio
+ *       (1 - v / potential)^-m: nothing and one at zero volts.
+ */
+TEST(JunctionTest, DepletionChargeOfAGradedJunction) {
+  const auto SHAPE = depletionShape(0.8, 0.4, 0.5);
+  const auto AT_REST = Junction::depletion(0.0, SHAPE);
+  EXPECT_EQ(AT_REST.volts, 0.0);
+  EXPECT_EQ(AT_REST.ratio, 1.0);
+  for (const double V : {-20.0, -3.0, -0.2, 0.1, 0.39}) {
+    const auto STORED = Junction::depletion(V, SHAPE);
+    EXPECT_NEAR(STORED.volts, 0.8 * (1.0 - std::pow(1.0 - V / 0.8, 0.6)) / 0.6,
+                1e-14 * std::abs(STORED.volts));
+    EXPECT_NEAR(STORED.ratio, std::pow(1.0 - V / 0.8, -0.4), 1e-14 * STORED.ratio);
+  }
+  // Reverse bias stores negative charge at a capacitance below the zero-bias one.
+  EXPECT_LT(Junction::depletion(-3.0, SHAPE).volts, 0.0);
+  EXPECT_LT(Junction::depletion(-3.0, SHAPE).ratio, 1.0);
+}
+
+/**
+ * @test Above FC times the potential the capacitance continues along the straight line
+ *       through its value and slope there, and the charge is that line's: both meet
+ *       the graded junction's where they turn, and stay finite past the potential.
+ */
+TEST(JunctionTest, DepletionCapacitanceContinuesStraight) {
+  const auto SHAPE = depletionShape(0.8, 0.4, 0.5);
+  constexpr double TURN = 0.4;
+  const auto BELOW = Junction::depletion(TURN - 1e-12, SHAPE);
+  const auto AT_TURN = Junction::depletion(TURN, SHAPE);
+  EXPECT_NEAR(AT_TURN.volts, BELOW.volts, 1e-11);
+  EXPECT_NEAR(AT_TURN.ratio, BELOW.ratio, 1e-11);
+  EXPECT_NEAR(AT_TURN.ratio, std::pow(0.5, -0.4), 1e-14);
+
+  // The slope of the ratio where it turns is the graded junction's: m / potential times
+  // (1 - FC)^-(1 + m).
+  const double SLOPE = 0.4 / 0.8 * std::pow(0.5, -1.4);
+  for (const double V : {0.5, 0.8, 1.7}) {
+    const auto STORED = Junction::depletion(V, SHAPE);
+    EXPECT_NEAR(STORED.ratio, AT_TURN.ratio + SLOPE * (V - TURN), 1e-13 * STORED.ratio);
+    EXPECT_NEAR(STORED.volts,
+                AT_TURN.volts + AT_TURN.ratio * (V - TURN) + 0.5 * SLOPE * (V - TURN) * (V - TURN),
+                1e-13 * STORED.volts);
+  }
+}

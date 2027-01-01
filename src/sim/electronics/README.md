@@ -108,12 +108,13 @@ device library.
 
 #### Diode ladder
 
-| Header              | Fidelity                             | Use when                           |
-| ------------------- | ------------------------------------ | ---------------------------------- |
-| `DiodeShockley.hpp` | Exponential I-V                      | Rectifiers, clamps, basic analog   |
-| `DiodeSpice.hpp`    | SPICE diode (series R, junction cap) | Power diodes, accurate transient   |
-| `SchottkyDiode.hpp` | Schottky barrier diode               | Fast rectifiers, low-voltage power |
-| `ZenerDiode.hpp`    | Forward + breakdown regions          | Voltage regulators / references    |
+| Header                      | Fidelity                                              | Use when                                                 |
+| --------------------------- | ----------------------------------------------------- | -------------------------------------------------------- |
+| `DiodeShockley.hpp`         | Exponential I-V                                       | Rectifiers, clamps, basic analog                         |
+| `DiodeSeriesResistance.hpp` | Ideal junction, series R, junction cap (reduced)      | A junction with resistance, no card                      |
+| `DiodeSpice.hpp`            | SPICE's diode from a `.model D` card, held to ngspice | Power diodes, breakdown, temperature, accurate transient |
+| `SchottkyDiode.hpp`         | Schottky barrier diode                                | Fast rectifiers, low-voltage power                       |
+| `ZenerDiode.hpp`            | Forward + breakdown regions                           | Voltage regulators / references                          |
 
 #### JFET / BJT
 

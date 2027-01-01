@@ -16,7 +16,7 @@ suitable for Newton-Raphson stamping.
 2. [Quick Reference](#2-quick-reference)
 3. [Design Principles](#3-design-principles)
 4. [Module Reference](#4-module-reference)
-   - [Diode family](#diode-family) - Shockley, SPICE, Schottky, Zener
+   - [Diode family](#diode-family) - Shockley, series resistance, SPICE, Schottky, Zener
    - [JFET family](#jfet-family) - Shichman, Level 2
    - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 2, Level 3, BSIM3
    - [BJT family](#bjt-family) - Ebers-Moll
@@ -30,21 +30,22 @@ suitable for Newton-Raphson stamping.
 
 ## 1. Overview
 
-| Question                                                     | Model                                                         |
-| ------------------------------------------------------------ | ------------------------------------------------------------- |
-| How do I model a generic forward-biased diode?               | `DiodeShockley`                                               |
-| How do I model a SPICE diode with series R and junction cap? | `DiodeSpice`                                                  |
-| How do I model a Schottky diode?                             | `SchottkyDiode`                                               |
-| How do I model a Zener regulator?                            | `ZenerDiode`                                                  |
-| How do I model a JFET?                                       | `JfetShichman` (3-region) or `JfetLevel2` (adds gate leakage) |
-| How do I model a digital MOSFET switch?                      | `MosfetBinarySwitch`                                          |
-| How do I model an analog MOSFET?                             | `MosfetLevel1` (Shichman-Hodges)                              |
-| How do I run a SPICE `LEVEL=2` model card?                   | `MosfetLevel2`                                                |
-| How do I run a SPICE `LEVEL=3` model card?                   | `MosfetLevel3`                                                |
-| How do I run a BSIM3v3 (`LEVEL=8`) model card?               | `MosfetBsim3`                                                 |
-| How do I capture short-channel effects?                      | `MosfetLevel2`, `MosfetLevel3` or `MosfetBsim3`               |
-| How do I model weak and moderate inversion?                  | `MosfetBsim3`                                                 |
-| How do I model a bipolar transistor?                         | `BjtEbersMoll`                                                |
+| Question                                                  | Model                                                         |
+| --------------------------------------------------------- | ------------------------------------------------------------- |
+| How do I model a generic forward-biased diode?            | `DiodeShockley`                                               |
+| How do I run a SPICE diode `.model D` card?               | `DiodeSpice`                                                  |
+| How do I model a junction with series R and junction cap? | `DiodeSeriesResistance`                                       |
+| How do I model a Schottky diode?                          | `SchottkyDiode`                                               |
+| How do I model a Zener regulator?                         | `ZenerDiode`                                                  |
+| How do I model a JFET?                                    | `JfetShichman` (3-region) or `JfetLevel2` (adds gate leakage) |
+| How do I model a digital MOSFET switch?                   | `MosfetBinarySwitch`                                          |
+| How do I model an analog MOSFET?                          | `MosfetLevel1` (Shichman-Hodges)                              |
+| How do I run a SPICE `LEVEL=2` model card?                | `MosfetLevel2`                                                |
+| How do I run a SPICE `LEVEL=3` model card?                | `MosfetLevel3`                                                |
+| How do I run a BSIM3v3 (`LEVEL=8`) model card?            | `MosfetBsim3`                                                 |
+| How do I capture short-channel effects?                   | `MosfetLevel2`, `MosfetLevel3` or `MosfetBsim3`               |
+| How do I model weak and moderate inversion?               | `MosfetBsim3`                                                 |
+| How do I model a bipolar transistor?                      | `BjtEbersMoll`                                                |
 
 ### Selection by Circuit Type
 
@@ -91,7 +92,8 @@ DiodeShockley::stamp(mna, anodeNet, cathodeNet, /*vDiode=*/0.7, params);
   passes through (checked to 100 V either way). That is not a guarantee
   for every input: a parameter that is not positive or a value that is not
   finite is not guarded against, except in the series-resistance solve of
-  `DiodeSpice` and `SchottkyDiode`, which refuses both and returns NaN.
+  `DiodeSeriesResistance` and `SchottkyDiode`, which refuses both and
+  returns NaN, and in `DiodeSpice::prepare()`, which returns false.
   A NaN stamped into an MNA system is not reported by the system's solve,
   which can succeed with a node voltage that is NaN: a caller that may pass
   such values has to check its results.
@@ -108,17 +110,19 @@ DiodeShockley::stamp(mna, anodeNet, cathodeNet, /*vDiode=*/0.7, params);
 
 ### Diode family
 
-**Headers:** `DiodeShockley.hpp`, `DiodeSpice.hpp`, `SchottkyDiode.hpp`,
-`ZenerDiode.hpp`
+**Headers:** `DiodeShockley.hpp`, `DiodeSeriesResistance.hpp`,
+`DiodeSpice.hpp`, `DiodeSpiceModel.hpp`, `DiodeSpiceCard.hpp`,
+`SchottkyDiode.hpp`, `ZenerDiode.hpp`
 
-| Model           | Captures                                  | Notes                          |
-| --------------- | ----------------------------------------- | ------------------------------ |
-| `DiodeShockley` | Forward exponential, reverse saturation   | Basic Is / n / Vt model        |
-| `DiodeSpice`    | Adds series R, junction capacitance       | Closer to SPICE behavior       |
-| `SchottkyDiode` | Lower turn-on, fast reverse recovery      | Suitable for low-voltage power |
-| `ZenerDiode`    | Forward conduction plus reverse breakdown | Vz, Ibv, Vbv parameters        |
+| Model                   | Captures                                  | Notes                            |
+| ----------------------- | ----------------------------------------- | -------------------------------- |
+| `DiodeShockley`         | Forward exponential, reverse saturation   | Basic Is / n / Vt model          |
+| `DiodeSeriesResistance` | Adds series R, junction capacitance       | A reduced model, not SPICE's     |
+| `DiodeSpice`            | SPICE's diode from a `.model D` card      | Held to ngspice's device (below) |
+| `SchottkyDiode`         | Lower turn-on, fast reverse recovery      | Suitable for low-voltage power   |
+| `ZenerDiode`            | Forward conduction plus reverse breakdown | Vz, Ibv, Vbv parameters          |
 
-Each model provides:
+Each model but `DiodeSpice` provides:
 
 ```cpp
 [[nodiscard]] static double current(double v, const Params& p) noexcept;
@@ -127,6 +131,139 @@ Each model provides:
 static void stamp(MnaSystem& mna, NetID anode, NetID cathode,
                   double vDiode, const Params& p);
 ```
+
+`DiodeSeriesResistance` is an ideal junction in series with a resistance,
+with a junction capacitance. It has no breakdown, no reverse-region term,
+no temperature laws and no knee currents, and its capacitance stays at
+`Cj0` under forward bias.
+
+#### DiodeSpice
+
+SPICE's diode: the junction of a `.model D` card at an area and a
+temperature. `DiodeSpiceModel` carries the card with SPICE's parameter
+names, units and defaults.
+
+| Parameter | Field  | Default  | Meaning                                                    |
+| --------- | ------ | -------- | ---------------------------------------------------------- |
+| `IS`      | `is`   | 1e-14 A  | Saturation current; below 1e-28 A it is taken as 1e-28 A   |
+| `N`       | `n`    | 1        | Emission coefficient                                       |
+| `RS`      | `rs`   | 0 ohm    | Series resistance; 0 = none                                |
+| `BV`      | `bv`   | none     | Reverse breakdown voltage, a magnitude                     |
+| `IBV`     | `ibv`  | 1e-3 A   | Reverse current at the breakdown voltage                   |
+| `NBV`     | `nbv`  | `N`      | Breakdown emission coefficient                             |
+| `IKF`     | `ikf`  | none     | Forward knee current; below 1e-28 A it is none             |
+| `IKR`     | `ikr`  | none     | Reverse knee current; below 1e-28 A it is none             |
+| `CJO`     | `cjo`  | 0 F      | Zero-bias junction capacitance                             |
+| `VJ`      | `vj`   | 1 V      | Junction potential; above 1 / `FC` it is taken as 1 / `FC` |
+| `M`       | `m`    | 0.5      | Grading coefficient; above 0.9 it is taken as 0.9          |
+| `FC`      | `fc`   | 0.5      | Fraction of `VJ` above which the capacitance is straight   |
+| `TT`      | `tt`   | 0 s      | Transit time                                               |
+| `EG`      | `eg`   | 1.11 eV  | Activation energy                                          |
+| `XTI`     | `xti`  | 3        | Temperature exponent of the saturation current             |
+| `TNOM`    | `tnom` | 300.15 K | Temperature the parameters were measured at                |
+
+`DiodeSpiceInstance` gives the area (`AREA`, default 1) and the device
+temperature (K, default 300.15). `IS`, 1 / `RS`, `CJO` and the knee
+currents scale with the area; `IBV` does not.
+
+| Call                                                | Gives                                                      |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| `prepare(card, instance, device)`                   | The device at its temperature; false when refused          |
+| `evaluate(vd, device, gmin)`                        | Junction current and conductance, `gmin`'s share included  |
+| `charge(vd, at, device)`                            | Depletion and diffusion charge, and their capacitance      |
+| `limit(vNew, vOld, device)`                         | The junction voltage to evaluate at between two iterations |
+| `stamp(mna, anode, inner, cathode, vd, at, device)` | The linearized diode in a dense system                     |
+
+```cpp
+#include "src/sim/electronics/devices/nonlinear/inc/DiodeSpice.hpp"
+
+using namespace sim::electronics::devices::nonlinear;
+
+DiodeSpiceModel card;
+card.is = 2.5e-9;
+card.n = 1.8;
+card.rs = 0.6;
+card.bv = 75.0;
+card.cjo = 4e-12;
+
+DiodeSpiceDevice device;
+if (!DiodeSpice::prepare(card, {.area = 1.0, .temp = 300.15}, device)) {
+  // the card or the instance is refused
+}
+
+// At a Newton iterate: the junction's voltage, inner net to cathode.
+const double VD = DiodeSpice::limit(proposed, previous, device);
+const DiodeSpicePoint AT = DiodeSpice::evaluate(VD, device);
+DiodeSpice::stamp(mna, anodeNet, innerNet, cathodeNet, VD, AT, device);
+```
+
+**The current.** Forward, and down to -3 `N` vt: `IS (exp(v / (N vt)) - 1)`.
+Below that: `-IS (1 + (3 N vt / (e v))^3)`, which tends to `-IS`. Beyond the
+breakdown voltage, when the card gives one: `-IS exp(-(BV' + v) / (NBV vt))`,
+where `prepare()` finds `BV'` by SPICE's matching:
+`IS (exp((BV - BV') / (NBV vt)) - 1 + BV' / vt)` is `IBV` to a thousandth.
+An `IBV` below `IS BV / vt` leaves `BV'` at `BV`. The knee
+currents bend the current toward its square root at high injection.
+`evaluate()` adds `gmin` across the junction, 1e-12 S unless the caller
+gives another.
+
+**The charge.** The depletion charge of a graded junction, continued along
+a straight capacitance above `FC VJ`, and the diffusion charge `TT` times
+the current. `charge()` returns the charge and its capacitance: integrating
+it over a time step is the caller's.
+
+**The series resistance is a net.** With `RS` above zero the junction is
+between a net of the device's own and the cathode, and `stamp()` puts
+`AREA / RS` between the anode and that net: the caller allots the net and
+reads the junction voltage across it. Without `RS`, pass the anode's net as
+the inner one.
+
+**Temperature.** `IS`, `VJ` and `CJO` move from `TNOM` to the device
+temperature as SPICE moves them, and vt with it.
+
+**The card as text.** `spiceCardText(card)` (`DiodeSpiceCard.hpp`) is the
+card as the parameter list of a `.model D` line, naming every parameter
+that is off its default, for running the same card in an external
+simulator. It builds a string and is not for a real-time path.
+
+**Not modelled.** The card has no sidewall junction (`JSW`, `CJSW` and their
+kin), no tunnel or recombination current (`JTUN`, `ISR`), no temperature
+coefficients of `BV`, `RS`, `M` and `TT`, no second set of temperature laws
+(`TLEV`, `TLEVC`), no self-heating and none of the metal and polysilicon
+capacitors of `LEVEL=3`. Noise is not modelled.
+
+**Checked against ngspice 42.** `DiodeSpiceVerification_dTest.cpp` (in
+`algorithms/spice/ngspice/dtst`) runs eleven cards, one of them at three
+temperatures, over 229 source voltages from beyond breakdown to well forward:
+the default card, a rectifier with and without `RS`, knee currents with an
+`NBV` of its own, an `IBV` below what the reverse branch carries and one
+just above it that takes two matching passes, an area of four, -40, 85 and 125 C with `EG` and `XTI` of the card's own, a `TNOM` of
+50 C, an `IS` below the floor, and `M` and `VJ` above their limits. At each
+voltage the current and conductance from an operating point, and the charge
+and capacitance from the end of a run in time, are compared at the junction
+voltage ngspice holds the device at. All agree to 1e-9 of the value, with
+1e-22 (A, S, C or F) besides. The largest differences measured, relative to
+the value: current 7.0e-15, conductance 7.4e-15, charge 6.9e-15, capacitance
+6.8e-15, all four on the card with knee currents.
+
+Not compared: `limit()`, which ngspice does not report and the unit tests
+hold to its formulas, and any voltage that takes an exponent above 80.
+
+**Where it differs from ngspice's device.**
+
+- Above an exponent of 80 (2.07 V across a junction of `N` = 1 at 27 C) an
+  exponential is continued along its tangent, where ngspice evaluates the
+  exponential itself.
+- `prepare()` refuses a card or an instance that ngspice's device takes: a
+  temperature not above zero; `IS`, `N`, `IBV`, `NBV`, `VJ` or the area not
+  above zero; a `BV` given and not above zero; `RS`, `CJO` or `TT` below
+  zero; `FC` outside [0, 1); a value that is not a number. What ngspice
+  computes from those was not compared.
+- ngspice warns when it raises `IBV` to what the reverse branch carries, or
+  cannot match the breakdown branch in 25 passes. `prepare()` makes the same
+  choices and reports nothing.
+- ngspice's PSPICE and LTSPICE compatibility modes put 100 micro-ohm in a
+  card without `RS`. The model does not.
 
 ### JFET family
 
@@ -865,12 +1002,26 @@ around the current (vbe, vbc) operating point for Newton-Raphson.
 [[nodiscard]] static double criticalVoltage(double is, double nVt) noexcept;
 [[nodiscard]] static double limitVoltage(double vNew, double vOld,
                                          double nVt, double vCrit) noexcept;
+
+// SPICE's junction, as DiodeSpice uses it.
+[[nodiscard]] static Exponential exponential(double x) noexcept;
+[[nodiscard]] static double limitStep(double vNew, double vOld, double vt,
+                                      double vCritical, bool& limited) noexcept;
+[[nodiscard]] static JunctionStored depletion(double v, const JunctionDepletion& shape) noexcept;
 ```
 
 A Newton-Raphson loop over a circuit with a junction passes each junction
 voltage through `limitVoltage` between iterations. Without it the first
 step puts most of the supply across the junction and the iteration comes
 back down one thermal voltage at a time.
+
+`exponential()` is an exponential and its slope from one call of `exp`,
+continued along its tangent above an exponent of 80. `limitStep()` is
+SPICE's limiting of a junction's step, which also holds a step into reverse
+to twice the previous voltage less a volt; it sets its flag where the
+result is not the proposal. `depletion()` is a graded junction's depletion
+charge and capacitance per farad of zero-bias capacitance, straight above
+`FC` times the potential.
 
 ---
 
@@ -918,6 +1069,10 @@ ZenerDiode::stamp(mna, anode, cathode, /*vDiode=*/-5.5, params);
 - Every `current`, `conductance`, `transconductance`, `outputConductance`,
   and `stamp` entry point. All take POD parameter structs and do no
   allocation.
+- `prepare()`, `evaluate()`, `charge()`, `limit()` and `stamp()` of
+  `DiodeSpice`. `prepare()` runs at most 25 passes of a fixed-point loop for
+  a card with a breakdown voltage.
+- `Junction::exponential()`, `limitStep()` and `depletion()`. None loops.
 - `prepare()`, `channel()`, `evaluate()` and `stamp()` of `MosfetLevel2`,
   `MosfetLevel3` and `MosfetBsim3`, and `MosfetBsim3::body()`,
   `channelCharge()` and `stored()`.
@@ -948,7 +1103,11 @@ are for one performance core of an Intel Core Ultra 7 165H, x86-64 release
 build, biases spread at random from cutoff to saturation. Each is the median
 of five runs of `Nonlinear_PTEST`. In every row four of the five lie within
 2.6 % of the median; the fifth, taken with other work on the machine, reads
-up to 20 % above it.
+up to 20 % above it. The two `DiodeSpice` rows are a card with a breakdown
+voltage and both knee currents, at junction voltages from -1 to 0.8 V.
+They are the median of ten runs of their own: seven lie within 4 % of the
+median, and the three taken with other work on the machine read up to 86 %
+above it.
 
 | Model           | Card or call                     | Time per evaluation | Evaluations per second |
 | --------------- | -------------------------------- | ------------------- | ---------------------- |
@@ -964,6 +1123,8 @@ up to 20 % above it.
 | `MosfetBsim3`   | `stored()`, default card         | 199 ns              | 5.0 M                  |
 | `MosfetBsim3`   | `stored()`, every effect         | 190 ns              | 5.3 M                  |
 | `DiodeShockley` | `current()`                      | 3.75 ns             | 266 M                  |
+| `DiodeSpice`    | `evaluate()`                     | 8.28 ns             | 121 M                  |
+| `DiodeSpice`    | `evaluate()` and `charge()`      | 16.2 ns             | 61.9 M                 |
 | `BjtEbersMoll`  | `collectorCurrent()`             | 8.02 ns             | 125 M                  |
 
 The cost of `channel()` follows the effects a card turns on. `MosfetBsim3`
