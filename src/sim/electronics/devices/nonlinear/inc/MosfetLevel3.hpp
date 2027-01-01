@@ -141,11 +141,14 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
    *         concentration at TNOM, TOX, M, the channel length L - 2 LD + XL or
    *         the channel width W - 2 WD + XW not positive, the device
    *         temperature or TNOM not a finite number of kelvins above zero, PHI
-   *         not positive at the device temperature, or any quantity of the
-   *         prepared device not a finite number (KP or a junction's
-   *         saturation current at the device temperature, with its area and
-   *         M, and a surface potential derived from NSUB among them).
-   *         `device` is then not written.
+   *         not positive at the device temperature, or any quantity the
+   *         prepared device keeps not a finite number: KP at the device
+   *         temperature, each junction's saturation current as the device
+   *         takes it (IS, or JS times the junction's area where JS and both
+   *         areas are given), at the device temperature and times M, and a
+   *         surface potential derived from NSUB among them. A card value the
+   *         device does not take is not examined. `device` is then not
+   *         written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -270,10 +273,10 @@ struct MosfetLevel3 : private MosfetSpicePhysics {
       d.velocityScale = LEFF * model.vmax / MOBILITY;
       d.invVelocityScale = 1.0 / d.velocityScale;
     }
-    // A device is given out only with every quantity a finite number: a
-    // saturation current times its area or M, or a surface potential from an
-    // intrinsic concentration that is zero in a double, can pass every test
-    // above and not be one.
+    // A device is given out only with every quantity it keeps a finite
+    // number: the saturation current taken above times its area or M, or a
+    // surface potential from an intrinsic concentration that is zero in a
+    // double, can pass every test above and not be one.
     if (!allFinite({d.beta,
                     d.leff,
                     d.weff,

@@ -408,6 +408,27 @@ TEST(MosfetChargeTest, RefusesWhatAreNoCapacitances) {
     instance.*FIELD = -1e-12;
     EXPECT_TRUE(REFUSED(MosfetChargeModel{}, instance));
   }
+
+  // Values that each pass and whose product is past a double: a junction's capacitance
+  // for an area times its area, and for a length times its perimeter. The same values on
+  // the instance's own areas and perimeters are a device.
+  for (double MosfetChargeModel::* const FIELD :
+       {&MosfetChargeModel::cj, &MosfetChargeModel::cjsw}) {
+    const bool BY_AREA = FIELD == &MosfetChargeModel::cj;
+    for (const bool DRAIN : {true, false}) {
+      MosfetSpiceInstance vast = INSTANCE;
+      (BY_AREA ? (DRAIN ? vast.ad : vast.as) : (DRAIN ? vast.pd : vast.ps)) = 1e10;
+      card = MosfetChargeModel{};
+      card.*FIELD = 1e300;
+      EXPECT_TRUE(REFUSED(card, vast)) << BY_AREA << " " << DRAIN;
+    }
+    card = MosfetChargeModel{};
+    card.*FIELD = 1e300;
+    MosfetChargeDevice taken;
+    EXPECT_TRUE(prepareMosfetCharge(card, INSTANCE, GEOMETRY, taken)) << BY_AREA;
+    EXPECT_TRUE(std::isfinite(taken.drain.forwardCharge)) << BY_AREA;
+    EXPECT_TRUE(std::isfinite(taken.source.forwardCharge)) << BY_AREA;
+  }
 }
 
 /**

@@ -209,10 +209,14 @@ and leaves the device untouched:
 - `PHI` or `PB` not positive at the device temperature (the model takes the
   root of both, and both fall as the device heats: a `PHI` of 0.65 V is
   0.32 V at 450 K and below zero at 600 K);
-- any quantity of the prepared device not a finite number: `KP` or a
-  junction's saturation current at the device temperature, with its area and
-  `M`, a value of the card that is not a number, or a product of card values
-  past the range of a `double`.
+- any quantity the prepared device keeps not a finite number: `KP` at the
+  device temperature, each junction's saturation current as the device
+  takes it (`IS`, or `JS` times the junction's area where `JS` and both areas
+  are given) at the device temperature and times `M`, a card value the
+  device keeps as it is, such as `VMAX`, or a product of card values past
+  the range of a `double`. A card value the device does not take is not
+  examined: `JS` where an area is zero, `IS` where `JS` and both areas are
+  given.
 
 The temperature laws are SPICE's, fitted to silicon around room temperature;
 a device far from it is taken as long as those quantities exist. `evaluate()`
@@ -356,9 +360,10 @@ channel width `W - 2 WD + XW` not positive, `PHI` not positive, `NSUB` given
 at or below the intrinsic concentration at `TNOM`) and a temperature that is
 not one, as level 2 does: the device temperature or `TNOM` not a finite
 number of kelvins above zero, `PHI` not positive at the device temperature,
-or any quantity of the prepared device not a finite number (at 4.2 K the
-intrinsic concentration is zero in a `double`, and a surface potential
-derived from `NSUB` is not finite). Both levels evaluate to the same
+or any quantity the prepared device keeps not a finite number, the
+saturation currents being the ones the device takes, as in level 2 (at
+4.2 K the intrinsic concentration is zero in a `double`, and a surface
+potential derived from `NSUB` is not finite). Both levels evaluate to the same
 `MosfetOperatingPoint` and stamp through the same function
 (`MosfetOperatingPoint.hpp`).
 
