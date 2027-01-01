@@ -121,11 +121,11 @@ timeout.
 
 ### Memory Footprint
 
-| Component         | Object                              | Heap                                                              |
-| ----------------- | ----------------------------------- | ----------------------------------------------------------------- |
-| `TcpSocketServer` | 504 bytes on x86-64, 512 on aarch64 | Client set, grown at accept; a `writeAll()` list above 64 clients |
-| `TcpSocketClient` | 296 bytes                           | 0 after init, unless a failed call fills `error`                  |
-| `ConnectionStats` | 56 bytes                            | 0                                                                 |
+| Component         | Object                              | Heap                                                                                                                                   |
+| ----------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `TcpSocketServer` | 504 bytes on x86-64, 512 on aarch64 | Client set, grown at accept; a `writeAll()` list above 64 clients                                                                      |
+| `TcpSocketClient` | 296 bytes                           | 0 after init, except the optional `error` text that a timeout or a failed call writes; a trace or readiness callback's work is its own |
+| `ConnectionStats` | 56 bytes                            | 0                                                                                                                                      |
 
 Object sizes are `sizeof` with libstdc++ (clang 21 on x86-64, GCC 13 on aarch64).
 
