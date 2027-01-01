@@ -110,3 +110,94 @@ TEST(CompanionSetAllocationTest, HeldStampAndUpdateAllocateNothingOnceTheRecordH
     EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
   }
 }
+
+/**
+ * @test stampAllDeclaredHeld allocates on its first call, for its record
+ *       and its entries, and on none after it while no companion is moved;
+ *       updateAllHeld allocates nothing.
+ */
+TEST(CompanionSetAllocationTest, DeclaredHeldStampAllocatesOnlyOnItsFirstCall) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  CompanionSet set = chain();
+  MnaSystemSparse mna(NETS);
+  const std::vector<double> SOLVED(NETS, 1.0);
+  {
+    AllocationCount count;
+    set.stampAllDeclaredHeld(mna, DT);
+    EXPECT_GT(AllocationCount::stop(), 0U);
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    AllocationCount count;
+    set.updateAllHeld(SOLVED);
+    mna.clear();
+    set.stampAllDeclaredHeld(mna, DT);
+    EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
+  }
+}
+
+/**
+ * @test A held stamp after a companion is added allocates, for the record's and the
+ *       entries' growth, and the ones after it do not.
+ */
+TEST(CompanionSetAllocationTest, HeldStampsAllocateAgainOnlyForACompanionAdded) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  CompanionSet set = chain();
+  MnaSystemSparse mna(NETS);
+  const std::vector<double> SOLVED(NETS, 1.0);
+  set.stampAllDeclaredHeld(mna, DT);
+  set.updateAllHeld(SOLVED);
+
+  set.addCapacitor(1, NETS - 1, 1e-9);
+  mna.clear();
+  {
+    AllocationCount count;
+    set.stampAllDeclaredHeld(mna, DT);
+    EXPECT_GT(AllocationCount::stop(), 0U);
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    AllocationCount count;
+    set.updateAllHeld(SOLVED);
+    mna.clear();
+    set.stampAllDeclaredHeld(mna, DT);
+    EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
+  }
+}
+
+/**
+ * @test keepHistory allocates on its first call and on the first after a companion is
+ *       added, and on none between; restoreHistory allocates nothing.
+ */
+TEST(CompanionSetAllocationTest, KeptHistoryAllocatesOnlyWhenTheSetHasGrown) {
+  if (!allocationCountAvailable()) {
+    GTEST_SKIP() << "operator new belongs to the sanitizer runtime in this build";
+  }
+  CompanionSet set = chain();
+  {
+    AllocationCount count;
+    set.keepHistory();
+    EXPECT_GT(AllocationCount::stop(), 0U);
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    AllocationCount count;
+    set.restoreHistory();
+    set.keepHistory();
+    EXPECT_EQ(AllocationCount::stop(), 0U) << "pass " << pass;
+  }
+  // Room for the companion is made before the count starts: only the keep is measured.
+  for (unsigned extra = 0; extra < 64; ++extra) {
+    set.addCapacitor(1, 2, 1e-9);
+  }
+  {
+    AllocationCount count;
+    set.keepHistory();
+    EXPECT_GT(AllocationCount::stop(), 0U);
+  }
+  AllocationCount count;
+  set.restoreHistory();
+  set.keepHistory();
+  EXPECT_EQ(AllocationCount::stop(), 0U);
+}

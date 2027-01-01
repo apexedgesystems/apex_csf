@@ -4,7 +4,10 @@
 
 include(apex/All)
 
-set(UNIT_TEST_SOURCES Transient_uTest.cpp IntegrationOrder_uTest.cpp TransientStepping_uTest.cpp)
+set(UNIT_TEST_SOURCES
+    Transient_uTest.cpp IntegrationOrder_uTest.cpp TransientStepping_uTest.cpp
+    NonlinearStepConvergence_uTest.cpp NetRecorder_uTest.cpp MaxVoltageStep_uTest.cpp
+)
 
 apex_add_gtest(
   TARGET
@@ -13,6 +16,7 @@ apex_add_gtest(
   ${UNIT_TEST_SOURCES}
   LINK
   sim_electronics_algorithms_transient
+  sim_electronics_devices_nonlinear
   utilities_math_integration
   LABELS
   sim

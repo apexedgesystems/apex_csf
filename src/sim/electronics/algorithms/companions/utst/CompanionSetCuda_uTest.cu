@@ -47,7 +47,7 @@ protected:
   }
 };
 
-/** @brief Capacitors that differ in value, in both voltages, in current and in the step before. */
+/** @brief Capacitors that differ in value, voltage, last charge, current and the step before. */
 std::vector<CapacitorCompanion> buildCaps(std::size_t n) {
   std::vector<CapacitorCompanion> caps(n);
   for (std::size_t i = 0; i < n; ++i) {
@@ -55,7 +55,7 @@ std::vector<CapacitorCompanion> buildCaps(std::size_t n) {
     caps[i].negNet = 0;
     caps[i].capacitance = 1e-9 * (1.0 + 0.01 * static_cast<double>(i));
     caps[i].prevVoltage = 0.1 * static_cast<double>(i % 10);
-    caps[i].prev2Voltage = 0.05 * static_cast<double>(i % 7);
+    caps[i].lastCharge = 0.05e-9 * static_cast<double>(i % 7);
     caps[i].current = 1e-6 * static_cast<double>(i % 5);
     caps[i].prevStep = 1e-6 * static_cast<double>(i % 4); // 0: none recorded
   }

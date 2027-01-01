@@ -624,7 +624,7 @@ TEST(CapacitorCompanionTest, Gear2EquivalentValues) {
   cap.negNet = 0;
   cap.capacitance = 1e-6;
   cap.prevVoltage = 2.5;
-  cap.prev2Voltage = 2.0;
+  cap.lastCharge = cap.capacitance * (2.5 - 2.0); // The step before came from 2.0 V.
 
   double dt = 1e-9;
   cap.prevStep = dt; // The step before was of the same length.
@@ -1275,6 +1275,54 @@ TEST(TransientSolverTest, NrPreBatchCallbackInvoked) {
   ASSERT_EQ(status, TransientStatus::SUCCESS);
   EXPECT_EQ(preBatchCallCount, 1) << "Pre-batch callback should fire once per step";
   EXPECT_DOUBLE_EQ(receivedDt, dt) << "Pre-batch callback should receive correct dt";
+}
+
+/**
+ * @test The attempt-accepted callback is called once for each attempt that is accepted,
+ *       with its length and with the solution already taken as prevVoltages(), and not
+ *       for an attempt that is discarded. A step whose first attempt does not converge
+ *       in the iterations allowed is covered in shorter ones: their lengths sum to the
+ *       step, and fewer are accepted than were started.
+ */
+TEST(TransientSolverTest, AttemptAcceptedCallbackIsToldEachAcceptedAttempt) {
+  TransientSolver solver(3);
+  solver.companions().addCapacitor(2, 0, 1e-12);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  solver.setStepCutting(true);
+  solver.setNewtonIterationLimit(3);
+  // A source through a resistor into a net with a cube-law load to ground: the
+  // linearization at each iterate is a conductance 3 K v^2 and the current beside it.
+  solver.setStatefulStampCallbackSparse(
+      [](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& iterate) {
+        constexpr double K = 1e-3;
+        const double V = iterate[2];
+        mna.addVoltageSource(1, 0, VDD);
+        mna.addConductance(1, 2, 1e-3);
+        mna.addConductance(2, 0, 3.0 * K * V * V);
+        mna.addCurrent(2, 0, 2.0 * K * V * V * V);
+      });
+  int started = 0;
+  int accepted = 0;
+  double covered = 0.0;
+  double atAccept = -1.0;
+  solver.setNrPreBatchCallback([&started](double /*seconds*/) { ++started; });
+  solver.setAttemptAcceptedCallback([&](double seconds) {
+    ++accepted;
+    covered += seconds;
+    atAccept = solver.prevVoltages()[2];
+  });
+
+  TransientState state;
+  state.resize(3, 0);
+  const double STEP = 1e-8;
+  ASSERT_EQ(solver.step(STEP, state), TransientStatus::SUCCESS);
+  EXPECT_GT(accepted, 0);
+  EXPECT_GT(solver.rejectedAttemptCount(), 0U) << "the step was meant to need cutting";
+  EXPECT_EQ(static_cast<std::size_t>(started),
+            static_cast<std::size_t>(accepted) + solver.rejectedAttemptCount());
+  EXPECT_NEAR(covered, STEP, 1e-12 * STEP);
+  EXPECT_DOUBLE_EQ(atAccept, state.nodeVoltages[2]);
 }
 
 /* ----------------------------- Stateful Stamp Callback Tests ----------------------------- */

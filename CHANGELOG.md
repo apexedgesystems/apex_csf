@@ -33,7 +33,8 @@ entry that begins with **Breaking:**.
   [#200](https://github.com/apexedgesystems/apex_csf/pull/200),
   [#204](https://github.com/apexedgesystems/apex_csf/pull/204),
   [#216](https://github.com/apexedgesystems/apex_csf/pull/216),
-  [#233](https://github.com/apexedgesystems/apex_csf/pull/233))
+  [#233](https://github.com/apexedgesystems/apex_csf/pull/233),
+  [#237](https://github.com/apexedgesystems/apex_csf/pull/237))
 - `SwitchNetwork` (`sim::electronics::algorithms::switchlevel`) evaluates a
   network of on/off transistors by events, with no matrix and no time step.
   ([#211](https://github.com/apexedgesystems/apex_csf/pull/211))
@@ -308,6 +309,17 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** `GEAR2` reads the charge a capacitor's last step moved,
+  `CapacitorCompanion::lastCharge`, a field after `prevStep`. A history
+  written by hand sets `lastCharge = C * (prevVoltage - prev2Voltage)` beside
+  the two voltages.
+  ([#237](https://github.com/apexedgesystems/apex_csf/pull/237))
+- **Breaking:** `TransientSolver::step` returns `ERROR_INVALID_CONFIG`, with
+  nothing solved, for a length that is not finite or does not move `time()`
+  forward to a finite time, and a sparse Newton step for a state or
+  `prevVoltages()` with more voltages than the circuit has nets. Pass a
+  length above zero that time resolves and one voltage for each net.
+  ([#237](https://github.com/apexedgesystems/apex_csf/pull/237))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
   effect from the next step, and the layout and exported symbols of
