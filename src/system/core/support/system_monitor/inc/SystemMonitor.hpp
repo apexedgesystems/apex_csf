@@ -10,10 +10,12 @@
  *    Captures static system properties: kernel version, RT config, CPU
  *    topology, memory limits, GPU info. Logged at startup.
  *
- * 2. Runtime Telemetry (NOT RT-safe, scheduled task at configurable rate):
- *    Periodically samples: per-core CPU utilization, CPU temperature,
- *    RAM/swap usage, FD count, RT throttle count, and optionally GPU
- *    telemetry. Compares against configurable warn/crit thresholds.
+ * 2. Runtime Telemetry (scheduled task at configurable rate):
+ *    A collector thread the monitor owns reads per-core CPU utilization,
+ *    CPU temperature, RAM/swap usage, FD count, RT throttle count, and
+ *    optionally GPU telemetry. The scheduled task reads no file: each pass
+ *    takes the last finished reading with its age, compares it against the
+ *    configurable warn/crit thresholds, posts it, and asks for the next.
  *
  * Domains (individually enabled via TPRM):
  *   - CPU: per-core load, temperature, RT throttle events
@@ -23,7 +25,8 @@
  * componentId = 200  (support component range)
  * fullUid = 0xC800   (single instance, instanceIndex=0)
  *
- * @note NOT RT-safe: doInit(), and the telemetry() task (see its note).
+ * @note NOT RT-safe: doInit(), and the telemetry() task where it formats a
+ *       log line (see its note).
  */
 
 #include "src/system/core/support/system_monitor/inc/SystemMonitorConfig.hpp"
@@ -33,10 +36,14 @@
 #include "src/system/core/support/system_monitor/inc/SystemMonitorTlm.hpp"
 
 #include "src/system/core/infrastructure/system_component/posix/inc/SupportComponentBase.hpp"
+#include "src/utilities/concurrency/inc/Semaphore.hpp"
 
 #include <cstdint>
 
+#include <array>
+#include <atomic>
 #include <filesystem>
+#include <thread>
 
 // Forward-declare seeker types to avoid header inclusion in this header.
 // The .cpp includes the actual seeker headers.
@@ -59,8 +66,9 @@ using system_core::system_component::SupportComponentBase;
  * @brief Runtime system health monitor with threshold alerting.
  *
  * Scheduled task:
- *   - telemetry (configurable, default 1 Hz): Sample system metrics,
- *     compare against thresholds, log warnings/errors.
+ *   - telemetry (configurable, default 1 Hz): take the collector thread's
+ *     last reading, compare against thresholds, log warnings/errors, post
+ *     the health packet and request the next reading.
  *
  * Usage:
  * @code
@@ -90,6 +98,9 @@ public:
   enum class TaskUid : std::uint8_t {
     TELEMETRY = 1 ///< Periodic system health check.
   };
+
+  /// sampleAgeMs() and the packet's sampleAgeMs before the first reading.
+  static constexpr std::uint32_t SAMPLE_AGE_NONE = UINT32_MAX;
 
   /* ----------------------------- Construction ----------------------------- */
 
@@ -135,23 +146,31 @@ public:
   /* ----------------------------- Task Methods ----------------------------- */
 
   /**
-   * @brief Periodic telemetry collection and threshold check.
+   * @brief Periodic threshold check of the collector thread's last reading.
    *
-   * For each enabled domain:
-   *   CPU:    Snapshot /proc/stat, compute delta, check per-core load.
-   *           Read thermal zone temp. Check RT throttle count delta.
-   *   Memory: Read /proc/meminfo, check RAM/swap usage. Check FD count.
-   *   GPU:    Read NVML telemetry, check temp/util/throttle.
+   * The readings are taken on the collector thread, one for each request:
+   *   CPU:    /proc/stat delta per core, thermal zone temp, RT throttle count.
+   *   Memory: /proc/meminfo, the process's FD count.
+   *   GPU:    NVML telemetry.
    *
-   * Logs warnings on threshold breaches. Increments warn/crit counters.
+   * A pass takes the reading its previous pass asked for, if the collector
+   * has finished it: checks each enabled domain against its thresholds,
+   * logs a warning or an error on a breach and increments the warn/crit
+   * counters. It then posts the health packet, which carries whether a
+   * reading exists and how old it is, and asks for the next reading. So
+   * the values of a pass are one task period old, and the first pass has
+   * none. A pass that finds its reading unfinished checks nothing, counts
+   * itself late, posts the previous values with their greater age and logs
+   * one warning for the run of such passes.
    *
    * @return 0 on success.
-   * @note NOT RT-safe: every pass opens, reads and closes procfs and sysfs
-   *       files and reads the process's descriptor directory for the FD
-   *       count, and the C library allocates for the streams it opens.
-   *       Measured on a Raspberry Pi 4 with the CPU and memory domains
-   *       enabled: 34 system calls and about 1 ms a pass, which is a whole
-   *       frame at 1 kHz.
+   * @note NOT RT-safe: the pass formats and logs a line, which allocates,
+   *       on a threshold breach, on a reading that is late, every tenth
+   *       reading (the summary) and on the first pass (the host
+   *       requirements report). Without a line to log a pass opens no
+   *       file and allocates nothing: it reads the clock, copies the
+   *       reading, posts the packet and releases a semaphore, which is a
+   *       futex wake, a system call, while the collector waits.
    */
   std::uint8_t telemetry() noexcept;
 
@@ -168,8 +187,18 @@ public:
   /// Total critical threshold breaches since init.
   [[nodiscard]] std::uint32_t critCount() const noexcept { return critCount_; }
 
-  /// Total telemetry samples taken.
+  /// Readings the telemetry task has taken from the collector and checked.
   [[nodiscard]] std::uint32_t sampleCount() const noexcept { return sampleCount_; }
+
+  /// Whether the latest values below come from a reading (false until the first one).
+  [[nodiscard]] bool sampleValid() const noexcept { return healthTlm_.sampleValid != 0; }
+
+  /// Age of the latest values at the last telemetry pass, in milliseconds
+  /// (SAMPLE_AGE_NONE until the first reading).
+  [[nodiscard]] std::uint32_t sampleAgeMs() const noexcept { return healthTlm_.sampleAgeMs; }
+
+  /// Telemetry passes that found the reading they had asked for unfinished.
+  [[nodiscard]] std::uint32_t lateCount() const noexcept { return lateCount_; }
 
   /* ----------------------------- Latest Telemetry ----------------------------- */
 
@@ -230,11 +259,55 @@ private:
   void captureGpuSnapshot() noexcept;
   void logSnapshot() noexcept;
 
+  /* ----------------------------- Collection ----------------------------- */
+
+  /// What the task asks the collector to read: the configuration as of the
+  /// request, so the collector never looks at config_.
+  struct Request {
+    bool cpu{false};
+    bool memory{false};
+    bool gpu{false};
+    std::int8_t gpuDevice{0};
+    std::uint8_t coreCount{0}; ///< Entries of cores, at most MAX_MONITORED_CORES.
+    std::array<std::uint16_t, MAX_MONITORED_CORES> cores{};
+  };
+
+  /// One reading of the requested domains.
+  struct Sample {
+    std::int64_t takenNs{0}; ///< CLOCK_MONOTONIC when the reading finished.
+    std::array<float, MAX_MONITORED_CORES> coreLoad{}; ///< Percent, by monitored index.
+    std::uint16_t coreRead{0};                         ///< Bit i set: coreLoad[i] was read.
+    std::int32_t cpuTempMilliC{0};                     ///< TEMP_UNREAD_MILLI_C or below: not read.
+    std::uint64_t rtThrottleCount{0};                  ///< Cumulative.
+    float ramUsedPercent{0.0F};
+    std::uint64_t swapUsedBytes{0};
+    std::uint32_t fdCount{0};
+    std::uint64_t fdLimit{0};
+    std::int16_t gpuTempC{-1};
+    float gpuUtilPercent{0.0F};
+    float gpuMemUsedPercent{0.0F};
+    bool gpuThrottling{false};
+    bool gpuThermalThrottle{false};
+    bool gpuPowerThrottle{false};
+  };
+
+  /// Who holds request_ and sample_: the task (IDLE, READY) or the collector (REQUESTED).
+  enum class Collect : std::uint32_t { IDLE, REQUESTED, READY };
+
+  void collectLoop() noexcept;
+  void collectCpu(const Request& want, Sample& out) noexcept;
+  static void collectMemory(Sample& out) noexcept;
+  static void collectGpu(const Request& want, Sample& out) noexcept;
+
   /* ----------------------------- Telemetry Helpers ----------------------------- */
 
-  void sampleCpu() noexcept;
-  void sampleMemory() noexcept;
-  void sampleGpu() noexcept;
+  /// Count and log a breach of crit, or else of warn. TEXT(limit) is the line.
+  template <class Value, class Limit, class Text>
+  void grade(Value value, Limit warn, Limit crit, const Text& text) noexcept;
+
+  void checkCpu(const Request& asked, const Sample& in) noexcept;
+  void checkMemory(const Sample& in) noexcept;
+  void checkGpu(const Sample& in) noexcept;
 
   /* ----------------------------- State ----------------------------- */
 
@@ -246,12 +319,27 @@ private:
   std::uint32_t warnCount_{0};
   std::uint32_t critCount_{0};
   std::uint32_t sampleCount_{0};
+  std::uint32_t lateCount_{0};
 
-  /// CPU utilization snapshot (previous sample for delta computation).
+  /// CPU utilization snapshot (previous reading for delta computation).
   /// Opaque storage to avoid seeker header in this header.
   /// Actual type: seeker::cpu::CpuUtilizationSnapshot (aligned, ~82 KB).
+  /// The collector thread's once it runs.
   struct CpuSnapStorage;
   CpuSnapStorage* cpuSnap_{nullptr};
+
+  /// The request and its reading, handed between the task and the collector.
+  /// collectState_ says whose they are; each side touches them only while it
+  /// holds them.
+  Request request_{};
+  Sample sample_{};
+  std::atomic<Collect> collectState_{Collect::IDLE};
+  apex::concurrency::Semaphore collectWake_{0}; ///< One permit a request, one to stop.
+  std::atomic<bool> collectStop_{false};
+  std::thread collector_;
+
+  std::int64_t lastTakenNs_{0}; ///< takenNs of the reading the latest values come from.
+  bool lateLogged_{false};      ///< The current run of late passes has its warning.
 
   /// Latest telemetry values.
   float lastCoreLoad_[MAX_MONITORED_CORES]{};
@@ -267,7 +355,7 @@ private:
   /// RT throttle tracking (cumulative from /proc/sys/kernel/sched_rt_throttled).
   std::uint64_t prevRtThrottleCount_{0};
 
-  /// Health snapshot for INSPECT OUTPUT readback (populated on each telemetry cycle).
+  /// Health snapshot for INSPECT OUTPUT readback (populated on each telemetry pass).
   SysMonHealthTlm healthTlm_{};
 
   /* ----------------------------- Host Requirements ----------------------------- */

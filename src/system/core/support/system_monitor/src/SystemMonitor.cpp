@@ -2,15 +2,20 @@
  * @file SystemMonitor.cpp
  * @brief Implementation of the SystemMonitor support component.
  *
- * The init phase captures the system snapshot. The runtime telemetry task
- * samples procfs and sysfs on every pass. Neither is RT-safe (see the header).
+ * The init phase captures the system snapshot and starts the collector
+ * thread, which reads procfs, sysfs and NVML once for each request. The
+ * telemetry task checks and posts the last finished reading and requests the
+ * next (see the header for what a pass costs).
  */
 
 #include "src/system/core/support/system_monitor/inc/SystemMonitor.hpp"
 
 #include "src/system/core/infrastructure/system_component/posix/inc/HostRequirements.hpp"
 
+#include "src/utilities/concurrency/inc/ThreadConfig.hpp" // WorkerSignalScope
+
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include "src/system/core/support/system_monitor/inc/SystemMonitorTlm.hpp"
 #include "src/system/core/infrastructure/system_component/posix/inc/IInternalBus.hpp"
@@ -46,7 +51,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <ctime>
 
+#include <algorithm>
 #include <new>
 
 #include <fmt/format.h>
@@ -64,10 +71,20 @@ static constexpr const char* THERMAL_ZONE0_PATH = "/sys/class/thermal/thermal_zo
 /// Not available on all kernels; returns 0 if missing.
 static constexpr const char* RT_THROTTLE_PATH = "/proc/sys/kernel/sched_rt_throttled";
 
+/// A thermal zone reading at or below this was not read (the read's fallback).
+static constexpr std::int32_t TEMP_UNREAD_MILLI_C = -1000;
+
+/// CLOCK_MONOTONIC in nanoseconds (no system call where the vDSO serves it).
+static std::int64_t monotonicNs() noexcept {
+  timespec ts{};
+  (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
 /* ----------------------------- CpuSnapStorage ----------------------------- */
 
 /// Opaque wrapper around seeker::cpu::CpuUtilizationSnapshot.
-/// Allocated once in doInit() so the telemetry task can compute deltas.
+/// Allocated once in doInit() so the collector can compute deltas.
 struct SystemMonitor::CpuSnapStorage {
   seeker::cpu::CpuUtilizationSnapshot snap;
 };
@@ -77,6 +94,11 @@ struct SystemMonitor::CpuSnapStorage {
 SystemMonitor::SystemMonitor() noexcept = default;
 
 SystemMonitor::~SystemMonitor() {
+  if (collector_.joinable()) {
+    collectStop_.store(true, std::memory_order_release);
+    collectWake_.release();
+    collector_.join();
+  }
   delete cpuSnap_;
   cpuSnap_ = nullptr;
 }
@@ -230,6 +252,21 @@ std::uint8_t SystemMonitor::doInit() noexcept {
 
   // Log the snapshot
   logSnapshot();
+
+  // Start the collector last: from here cpuSnap_ is its own. Without it the
+  // task keeps running and reports that it has no reading.
+  if (!collector_.joinable()) {
+    try {
+      // The collector inherits the blocked process signals from this scope.
+      const apex::concurrency::WorkerSignalScope SIGNALS;
+      collector_ = std::thread([this]() { collectLoop(); });
+    } catch (...) {
+      auto* log = componentLog();
+      if (log != nullptr) {
+        log->error(label(), 0, "collector thread not started: no readings will be taken");
+      }
+    }
+  }
 
   return static_cast<std::uint8_t>(Status::SUCCESS);
 }
@@ -474,31 +511,51 @@ std::uint8_t SystemMonitor::telemetry() noexcept {
     assessHostRequirements();
   }
 
-  if (config_.cpu.enabled) {
-    sampleCpu();
-  }
-  if (config_.memory.enabled) {
-    sampleMemory();
-  }
-#if COMPAT_NVML_AVAILABLE
-  if (config_.gpu.enabled && snapshot_.gpu.available) {
-    sampleGpu();
-  }
-#endif
+  const std::int64_t NOW_NS = monotonicNs();
+  const Collect STATE = collectState_.load(std::memory_order_acquire);
+  auto* log = componentLog();
 
-  ++sampleCount_;
+  if (STATE == Collect::READY) {
+    // The collector has handed the reading back: check what was asked for.
+    if (request_.cpu) {
+      checkCpu(request_, sample_);
+    }
+    if (request_.memory) {
+      checkMemory(sample_);
+    }
+    if (request_.gpu) {
+      checkGpu(sample_);
+    }
+    lastTakenNs_ = sample_.takenNs;
+    lateLogged_ = false;
+    ++sampleCount_;
+    healthTlm_.sampleValid = 1;
+  } else if (STATE == Collect::REQUESTED) {
+    ++lateCount_;
+    if (!lateLogged_ && log != nullptr) {
+      log->warning(label(), 0, "reading not finished by the next pass: values repeat");
+    }
+    lateLogged_ = true;
+  }
 
   // Update persistent health snapshot (also used for INSPECT OUTPUT readback).
+  const std::uint8_t CORES = static_cast<std::uint8_t>(
+      std::min<std::size_t>(config_.cpu.monitoredCoreCount, MAX_MONITORED_CORES));
   healthTlm_.sampleCount = sampleCount_;
   healthTlm_.warnCount = warnCount_;
   healthTlm_.critCount = critCount_;
-  healthTlm_.monitoredCoreCount = config_.cpu.monitoredCoreCount;
+  healthTlm_.monitoredCoreCount = CORES;
   healthTlm_.cpuTempC = lastCpuTempC_;
-  for (std::uint8_t i = 0; i < config_.cpu.monitoredCoreCount; ++i) {
+  for (std::uint8_t i = 0; i < CORES; ++i) {
     healthTlm_.coreLoad[i] = lastCoreLoad_[i];
   }
   healthTlm_.ramUsedPercent = lastRamUsedPercent_;
   healthTlm_.fdCount = lastFdCount_;
+  if (healthTlm_.sampleValid != 0) {
+    const std::int64_t AGE_MS = (NOW_NS - lastTakenNs_) / 1'000'000;
+    healthTlm_.sampleAgeMs = static_cast<std::uint32_t>(
+        std::clamp<std::int64_t>(AGE_MS, 0, static_cast<std::int64_t>(SAMPLE_AGE_NONE) - 1));
+  }
 
   // Post structured telemetry via interface pipeline (RT-safe, zero-alloc at call site).
   auto* bus = internalBus();
@@ -509,52 +566,68 @@ std::uint8_t SystemMonitor::telemetry() noexcept {
         fullUid(), static_cast<std::uint16_t>(SysMonTlmOpcode::HEALTH_SAMPLE), PAYLOAD);
   }
 
-  // Event-level log: periodic summary only (not per-sample).
-  if ((sampleCount_ % 10) == 0) {
-    auto* log = componentLog();
-    if (log != nullptr) {
-      log->info(label(),
-                fmt::format("samples={} warns={} crits={}", sampleCount_, warnCount_, critCount_));
-    }
+  // Event-level log: periodic summary only (not per-reading).
+  if (STATE == Collect::READY && (sampleCount_ % 10) == 0 && log != nullptr) {
+    log->info(label(), fmt::format("samples={} warns={} crits={} late={}", sampleCount_, warnCount_,
+                                   critCount_, lateCount_));
+  }
+
+  // The pair is the task's unless a request is out: ask for the next reading.
+  if (STATE != Collect::REQUESTED) {
+    request_.cpu = config_.cpu.enabled;
+    request_.memory = config_.memory.enabled;
+    request_.gpu = config_.gpu.enabled && snapshot_.gpu.available;
+    request_.gpuDevice = config_.gpu.deviceIndex;
+    request_.coreCount = CORES;
+    std::copy_n(config_.cpu.monitoredCores, CORES, request_.cores.begin());
+    collectState_.store(Collect::REQUESTED, std::memory_order_release);
+    collectWake_.release();
   }
 
   return 0;
 }
 
-/* ----------------------------- CPU Sampling ----------------------------- */
+/* ----------------------------- Collector Thread ----------------------------- */
 
-void SystemMonitor::sampleCpu() noexcept {
-  auto* log = componentLog();
+void SystemMonitor::collectLoop() noexcept {
+  // Off the real-time classes, whatever the thread that ran init() has.
+  const sched_param OTHER{};
+  (void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &OTHER);
+  (void)pthread_setname_np(pthread_self(), "sysmon");
 
-  // CPU utilization delta
+  while (true) {
+    collectWake_.acquire();
+    if (collectStop_.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    // One permit is one request, and the pair is this thread's until READY.
+    sample_ = Sample{};
+    if (request_.cpu) {
+      collectCpu(request_, sample_);
+    }
+    if (request_.memory) {
+      collectMemory(sample_);
+    }
+    if (request_.gpu) {
+      collectGpu(request_, sample_);
+    }
+    sample_.takenNs = monotonicNs();
+    collectState_.store(Collect::READY, std::memory_order_release);
+  }
+}
+
+void SystemMonitor::collectCpu(const Request& want, Sample& out) noexcept {
+  // CPU utilization delta since the previous reading
   if (cpuSnap_ != nullptr) {
     const auto NOW = seeker::cpu::getCpuUtilizationSnapshot();
     const auto DELTA = seeker::cpu::computeUtilizationDelta(cpuSnap_->snap, NOW);
 
-    // Check each monitored core
-    for (std::uint8_t i = 0; i < config_.cpu.monitoredCoreCount; ++i) {
-      const std::uint16_t CORE_IDX = config_.cpu.monitoredCores[i];
-      if (CORE_IDX >= DELTA.coreCount) {
-        continue;
-      }
-
-      const float LOAD = static_cast<float>(DELTA.perCore[CORE_IDX].active());
-      lastCoreLoad_[i] = LOAD;
-
-      if (LOAD >= config_.cpu.loadCritPercent) {
-        ++critCount_;
-        if (log != nullptr) {
-          log->error(label(), 0,
-                     fmt::format("core {} load {:.1f}% >= {:.0f}%", CORE_IDX, LOAD,
-                                 config_.cpu.loadCritPercent));
-        }
-      } else if (LOAD >= config_.cpu.loadWarnPercent) {
-        ++warnCount_;
-        if (log != nullptr) {
-          log->warning(label(), 0,
-                       fmt::format("core {} load {:.1f}% >= {:.0f}%", CORE_IDX, LOAD,
-                                   config_.cpu.loadWarnPercent));
-        }
+    for (std::size_t i = 0; i < want.coreCount; ++i) {
+      const std::uint16_t CORE_IDX = want.cores[i];
+      if (CORE_IDX < DELTA.coreCount) {
+        out.coreLoad[i] = static_cast<float>(DELTA.perCore[CORE_IDX].active());
+        out.coreRead = static_cast<std::uint16_t>(out.coreRead | (1U << i));
       }
     }
 
@@ -562,189 +635,139 @@ void SystemMonitor::sampleCpu() noexcept {
     cpuSnap_->snap = NOW;
   }
 
-  // CPU temperature (RT-safe: single file read)
-  const std::int32_t TEMP_MILLI = seeker::helpers::files::readFileInt(THERMAL_ZONE0_PATH, -1000);
-  if (TEMP_MILLI > -1000) {
-    lastCpuTempC_ = static_cast<std::int16_t>(TEMP_MILLI / 1000);
-
-    if (lastCpuTempC_ >= config_.cpu.tempCritC) {
-      ++critCount_;
-      if (log != nullptr) {
-        log->error(label(), 0,
-                   fmt::format("CPU temp {}C >= {}C", lastCpuTempC_, config_.cpu.tempCritC));
-      }
-    } else if (lastCpuTempC_ >= config_.cpu.tempWarnC) {
-      ++warnCount_;
-      if (log != nullptr) {
-        log->warning(label(), 0,
-                     fmt::format("CPU temp {}C >= {}C", lastCpuTempC_, config_.cpu.tempWarnC));
-      }
-    }
-  }
-
-  // RT throttle count delta (RT-safe: single file read)
-  const auto CUR_THROTTLE =
+  out.cpuTempMilliC = seeker::helpers::files::readFileInt(THERMAL_ZONE0_PATH, TEMP_UNREAD_MILLI_C);
+  out.rtThrottleCount =
       static_cast<std::uint64_t>(seeker::helpers::files::readFileInt64(RT_THROTTLE_PATH, 0));
-  if (CUR_THROTTLE > prevRtThrottleCount_) {
-    const std::uint64_t DELTA_THROTTLE = CUR_THROTTLE - prevRtThrottleCount_;
-
-    if (DELTA_THROTTLE >= config_.cpu.rtThrottleCrit) {
-      ++critCount_;
-      if (log != nullptr) {
-        log->error(
-            label(), 0,
-            fmt::format("RT throttle delta {} >= {}", DELTA_THROTTLE, config_.cpu.rtThrottleCrit));
-      }
-    } else if (DELTA_THROTTLE >= config_.cpu.rtThrottleWarn) {
-      ++warnCount_;
-      if (log != nullptr) {
-        log->warning(
-            label(), 0,
-            fmt::format("RT throttle delta {} >= {}", DELTA_THROTTLE, config_.cpu.rtThrottleWarn));
-      }
-    }
-  }
-  prevRtThrottleCount_ = CUR_THROTTLE;
 }
 
-/* ----------------------------- Memory Sampling ----------------------------- */
-
-void SystemMonitor::sampleMemory() noexcept {
-  auto* log = componentLog();
-
-  // RAM and swap (RT-safe)
+void SystemMonitor::collectMemory(Sample& out) noexcept {
   const auto MEM = seeker::memory::getMemoryStats();
-  lastRamUsedPercent_ = static_cast<float>(MEM.utilizationPercent());
-  lastSwapUsedBytes_ = MEM.swapUsedBytes();
+  out.ramUsedPercent = static_cast<float>(MEM.utilizationPercent());
+  out.swapUsedBytes = MEM.swapUsedBytes();
 
-  if (lastRamUsedPercent_ >= config_.memory.ramUsedCritPercent) {
+  // Iterates /proc/self/fd; the limit is one getrlimit call.
+  out.fdCount = seeker::system::getOpenFdCount();
+  out.fdLimit = seeker::system::getFdSoftLimit();
+}
+
+void SystemMonitor::collectGpu(const Request& want, Sample& out) noexcept {
+#if COMPAT_NVML_AVAILABLE
+  const auto TEL = seeker::gpu::getGpuTelemetry(want.gpuDevice);
+  out.gpuTempC = static_cast<std::int16_t>(TEL.temperatureC);
+  out.gpuUtilPercent = static_cast<float>(TEL.gpuUtilization);
+  out.gpuMemUsedPercent = static_cast<float>(TEL.memoryUtilization);
+  out.gpuThrottling = TEL.throttleReasons.isThrottling();
+  out.gpuThermalThrottle = TEL.throttleReasons.isThermalThrottling();
+  out.gpuPowerThrottle = TEL.throttleReasons.isPowerThrottling();
+#else
+  (void)want;
+  (void)out;
+#endif
+}
+
+/* ----------------------------- Threshold Checks ----------------------------- */
+
+template <class Value, class Limit, class Text>
+void SystemMonitor::grade(Value value, Limit warn, Limit crit, const Text& text) noexcept {
+  auto* log = componentLog();
+  if (value >= crit) {
     ++critCount_;
     if (log != nullptr) {
-      log->error(label(), 0,
-                 fmt::format("RAM {:.1f}% >= {:.0f}%", lastRamUsedPercent_,
-                             config_.memory.ramUsedCritPercent));
+      log->error(label(), 0, text(crit));
     }
-  } else if (lastRamUsedPercent_ >= config_.memory.ramUsedWarnPercent) {
+  } else if (value >= warn) {
     ++warnCount_;
     if (log != nullptr) {
-      log->warning(label(), 0,
-                   fmt::format("RAM {:.1f}% >= {:.0f}%", lastRamUsedPercent_,
-                               config_.memory.ramUsedWarnPercent));
-    }
-  }
-
-  if (lastSwapUsedBytes_ >= config_.memory.swapUsedCritBytes) {
-    ++critCount_;
-    if (log != nullptr) {
-      log->error(
-          label(), 0,
-          fmt::format("swap {}B >= {}B", lastSwapUsedBytes_, config_.memory.swapUsedCritBytes));
-    }
-  } else if (lastSwapUsedBytes_ >= config_.memory.swapUsedWarnBytes) {
-    ++warnCount_;
-    if (log != nullptr) {
-      log->warning(
-          label(), 0,
-          fmt::format("swap {}B >= {}B", lastSwapUsedBytes_, config_.memory.swapUsedWarnBytes));
-    }
-  }
-
-  // File descriptors (NOT RT-safe: iterates /proc/self/fd)
-  // Using getFdSoftLimit which IS RT-safe (getrlimit syscall)
-  lastFdCount_ = seeker::system::getOpenFdCount();
-  const std::uint64_t FD_LIMIT = seeker::system::getFdSoftLimit();
-  if (FD_LIMIT > 0) {
-    lastFdUsedPercent_ = static_cast<float>(lastFdCount_) / static_cast<float>(FD_LIMIT) * 100.0F;
-
-    if (lastFdUsedPercent_ >= config_.memory.fdUsedCritPercent) {
-      ++critCount_;
-      if (log != nullptr) {
-        log->error(label(), 0,
-                   fmt::format("FD {}/{} ({:.1f}%) >= {:.0f}%", lastFdCount_, FD_LIMIT,
-                               lastFdUsedPercent_, config_.memory.fdUsedCritPercent));
-      }
-    } else if (lastFdUsedPercent_ >= config_.memory.fdUsedWarnPercent) {
-      ++warnCount_;
-      if (log != nullptr) {
-        log->warning(label(), 0,
-                     fmt::format("FD {}/{} ({:.1f}%) >= {:.0f}%", lastFdCount_, FD_LIMIT,
-                                 lastFdUsedPercent_, config_.memory.fdUsedWarnPercent));
-      }
+      log->warning(label(), 0, text(warn));
     }
   }
 }
 
-/* ----------------------------- GPU Sampling ----------------------------- */
+void SystemMonitor::checkCpu(const Request& asked, const Sample& in) noexcept {
+  const auto& cpu = config_.cpu;
 
-void SystemMonitor::sampleGpu() noexcept {
+  for (std::size_t i = 0; i < asked.coreCount; ++i) {
+    if ((in.coreRead & (1U << i)) == 0) {
+      continue;
+    }
+    const float LOAD = in.coreLoad[i];
+    lastCoreLoad_[i] = LOAD;
+    grade(LOAD, cpu.loadWarnPercent, cpu.loadCritPercent, [&](float limit) {
+      return fmt::format("core {} load {:.1f}% >= {:.0f}%", asked.cores[i], LOAD, limit);
+    });
+  }
+
+  if (in.cpuTempMilliC > TEMP_UNREAD_MILLI_C) {
+    lastCpuTempC_ = static_cast<std::int16_t>(in.cpuTempMilliC / 1000);
+    grade(lastCpuTempC_, cpu.tempWarnC, cpu.tempCritC, [&](std::int16_t limit) {
+      return fmt::format("CPU temp {}C >= {}C", lastCpuTempC_, limit);
+    });
+  }
+
+  // RT throttle count delta since the previous reading
+  if (in.rtThrottleCount > prevRtThrottleCount_) {
+    const std::uint64_t DELTA_THROTTLE = in.rtThrottleCount - prevRtThrottleCount_;
+    grade(DELTA_THROTTLE, static_cast<std::uint64_t>(cpu.rtThrottleWarn),
+          static_cast<std::uint64_t>(cpu.rtThrottleCrit), [&](std::uint64_t limit) {
+            return fmt::format("RT throttle delta {} >= {}", DELTA_THROTTLE, limit);
+          });
+  }
+  prevRtThrottleCount_ = in.rtThrottleCount;
+}
+
+void SystemMonitor::checkMemory(const Sample& in) noexcept {
+  const auto& mem = config_.memory;
+
+  lastRamUsedPercent_ = in.ramUsedPercent;
+  grade(lastRamUsedPercent_, mem.ramUsedWarnPercent, mem.ramUsedCritPercent, [&](float limit) {
+    return fmt::format("RAM {:.1f}% >= {:.0f}%", lastRamUsedPercent_, limit);
+  });
+
+  lastSwapUsedBytes_ = in.swapUsedBytes;
+  grade(lastSwapUsedBytes_, mem.swapUsedWarnBytes, mem.swapUsedCritBytes, [&](std::uint64_t limit) {
+    return fmt::format("swap {}B >= {}B", lastSwapUsedBytes_, limit);
+  });
+
+  lastFdCount_ = in.fdCount;
+  if (in.fdLimit > 0) {
+    lastFdUsedPercent_ = static_cast<float>(in.fdCount) / static_cast<float>(in.fdLimit) * 100.0F;
+    grade(lastFdUsedPercent_, mem.fdUsedWarnPercent, mem.fdUsedCritPercent, [&](float limit) {
+      return fmt::format("FD {}/{} ({:.1f}%) >= {:.0f}%", in.fdCount, in.fdLimit,
+                         lastFdUsedPercent_, limit);
+    });
+  }
+}
+
+void SystemMonitor::checkGpu(const Sample& in) noexcept {
 #if COMPAT_NVML_AVAILABLE
-  auto* log = componentLog();
+  const auto& gpu = config_.gpu;
 
-  const auto TEL = seeker::gpu::getGpuTelemetry(config_.gpu.deviceIndex);
-  lastGpuTempC_ = static_cast<std::int16_t>(TEL.temperatureC);
-  lastGpuUtilPercent_ = static_cast<std::int8_t>(TEL.gpuUtilization);
-  lastGpuMemUsedPercent_ = static_cast<float>(TEL.memoryUtilization);
+  lastGpuTempC_ = in.gpuTempC;
+  lastGpuUtilPercent_ = static_cast<std::int8_t>(in.gpuUtilPercent);
+  lastGpuMemUsedPercent_ = in.gpuMemUsedPercent;
 
-  // Temperature
-  if (lastGpuTempC_ >= config_.gpu.tempCritC) {
-    ++critCount_;
-    if (log != nullptr) {
-      log->error(label(), 0,
-                 fmt::format("GPU temp {}C >= {}C", lastGpuTempC_, config_.gpu.tempCritC));
-    }
-  } else if (lastGpuTempC_ >= config_.gpu.tempWarnC) {
+  grade(lastGpuTempC_, gpu.tempWarnC, gpu.tempCritC, [&](std::int16_t limit) {
+    return fmt::format("GPU temp {}C >= {}C", lastGpuTempC_, limit);
+  });
+  grade(in.gpuUtilPercent, gpu.utilWarnPercent, gpu.utilCritPercent, [&](float limit) {
+    return fmt::format("GPU util {:.0f}% >= {:.0f}%", in.gpuUtilPercent, limit);
+  });
+  grade(in.gpuMemUsedPercent, gpu.memUsedWarnPercent, gpu.memUsedCritPercent, [&](float limit) {
+    return fmt::format("GPU mem {:.0f}% >= {:.0f}%", in.gpuMemUsedPercent, limit);
+  });
+
+  if (gpu.throttleWarnOnAny && in.gpuThrottling) {
     ++warnCount_;
-    if (log != nullptr) {
-      log->warning(label(), 0,
-                   fmt::format("GPU temp {}C >= {}C", lastGpuTempC_, config_.gpu.tempWarnC));
-    }
-  }
-
-  // Compute utilization
-  const float GPU_UTIL = static_cast<float>(TEL.gpuUtilization);
-  if (GPU_UTIL >= config_.gpu.utilCritPercent) {
-    ++critCount_;
-    if (log != nullptr) {
-      log->error(label(), 0,
-                 fmt::format("GPU util {:.0f}% >= {:.0f}%", GPU_UTIL, config_.gpu.utilCritPercent));
-    }
-  } else if (GPU_UTIL >= config_.gpu.utilWarnPercent) {
-    ++warnCount_;
-    if (log != nullptr) {
-      log->warning(
-          label(), 0,
-          fmt::format("GPU util {:.0f}% >= {:.0f}%", GPU_UTIL, config_.gpu.utilWarnPercent));
-    }
-  }
-
-  // GPU memory
-  const float GPU_MEM = static_cast<float>(TEL.memoryUtilization);
-  if (GPU_MEM >= config_.gpu.memUsedCritPercent) {
-    ++critCount_;
-    if (log != nullptr) {
-      log->error(
-          label(), 0,
-          fmt::format("GPU mem {:.0f}% >= {:.0f}%", GPU_MEM, config_.gpu.memUsedCritPercent));
-    }
-  } else if (GPU_MEM >= config_.gpu.memUsedWarnPercent) {
-    ++warnCount_;
-    if (log != nullptr) {
-      log->warning(
-          label(), 0,
-          fmt::format("GPU mem {:.0f}% >= {:.0f}%", GPU_MEM, config_.gpu.memUsedWarnPercent));
-    }
-  }
-
-  // Throttle state
-  if (config_.gpu.throttleWarnOnAny && TEL.throttleReasons.isThrottling()) {
-    ++warnCount_;
+    auto* log = componentLog();
     if (log != nullptr) {
       log->warning(label(), 0,
                    fmt::format("GPU throttling (thermal={} power={})",
-                               TEL.throttleReasons.isThermalThrottling() ? "yes" : "no",
-                               TEL.throttleReasons.isPowerThrottling() ? "yes" : "no"));
+                               in.gpuThermalThrottle ? "yes" : "no",
+                               in.gpuPowerThrottle ? "yes" : "no"));
     }
   }
+#else
+  (void)in;
 #endif
 }
 

@@ -6,7 +6,7 @@
  *  - Default construction and identity
  *  - Configuration (thresholds, domain enable/disable)
  *  - Init snapshot population
- *  - Telemetry task execution
+ *  - The telemetry task and the collector thread's readings
  *  - Threshold alerting (warn/crit counters)
  *  - Accessor correctness
  *
@@ -18,13 +18,56 @@
 #include "src/system/core/support/system_monitor/inc/SystemMonitorConfig.hpp"
 #include "src/system/core/support/system_monitor/inc/SystemMonitorSnapshot.hpp"
 
+#include <cstdint>
 #include <cstring>
 
+#include <array>
+#include <chrono>
 #include <thread>
 
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <unistd.h>
+
+using system_core::support::SystemMonitor;
+using system_core::support::SystemMonitorConfig;
+
+namespace {
+
+/// Configures and initializes a monitor as instance 0.
+bool start(SystemMonitor& monitor, const SystemMonitorConfig& cfg) {
+  monitor.setInstanceIndex(0);
+  monitor.setConfig(cfg);
+  return monitor.init() == 0;
+}
+
+/// Runs telemetry passes until the monitor has checked COUNT readings. A pass
+/// asks the collector for a reading and a later pass that finds it finished
+/// checks it, so a reading takes at least two passes.
+bool passUntilSamples(SystemMonitor& monitor, std::uint32_t count) {
+  for (int pass = 0; pass < 5000 && monitor.sampleCount() < count; ++pass) {
+    monitor.telemetry();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return monitor.sampleCount() == count;
+}
+
+/// A configuration with every domain off and no threshold that can fire.
+SystemMonitorConfig quietConfig() {
+  SystemMonitorConfig cfg;
+  cfg.cpu.enabled = false;
+  cfg.memory.enabled = false;
+  cfg.gpu.enabled = false;
+  cfg.memory.ramUsedWarnPercent = 101.0F;
+  cfg.memory.ramUsedCritPercent = 101.0F;
+  cfg.memory.swapUsedWarnBytes = UINT64_MAX;
+  cfg.memory.swapUsedCritBytes = UINT64_MAX;
+  cfg.memory.fdUsedWarnPercent = 101.0F;
+  cfg.memory.fdUsedCritPercent = 101.0F;
+  return cfg;
+}
+
+} // namespace
 
 /* ----------------------------- Default Construction ----------------------------- */
 
@@ -152,103 +195,189 @@ TEST(SystemMonitor, InitGpuSnapshotDisabled) {
 
 /* ----------------------------- Telemetry Task ----------------------------- */
 
-/** @test Telemetry task runs and increments sample counter. */
-TEST(SystemMonitor, TelemetryIncrementsSampleCount) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
+/** @test The first pass only asks for a reading: it has none to check. */
+TEST(SystemMonitor, FirstPassHasNoReading) {
+  SystemMonitor monitor;
+  ASSERT_TRUE(start(monitor, quietConfig()));
 
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.cpu.monitoredCores[0] = 0;
-  cfg.cpu.monitoredCoreCount = 1;
-  cfg.gpu.enabled = false;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  monitor.telemetry();
 
   EXPECT_EQ(monitor.sampleCount(), 0U);
-
-  // Need a small delay so the CPU utilization delta is non-zero
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-  monitor.telemetry();
-  EXPECT_EQ(monitor.sampleCount(), 1U);
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-  monitor.telemetry();
-  EXPECT_EQ(monitor.sampleCount(), 2U);
+  EXPECT_FALSE(monitor.sampleValid());
+  EXPECT_EQ(monitor.sampleAgeMs(), SystemMonitor::SAMPLE_AGE_NONE);
 }
 
-/** @test Telemetry populates CPU load values. */
-TEST(SystemMonitor, TelemetryCpuLoad) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
+/** @test Each request yields one reading, which a later pass checks once. */
+TEST(SystemMonitor, EachRequestYieldsOneReading) {
+  SystemMonitor monitor;
+  ASSERT_TRUE(start(monitor, quietConfig()));
 
-  system_core::support::SystemMonitorConfig cfg;
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  EXPECT_TRUE(monitor.sampleValid());
+
+  ASSERT_TRUE(passUntilSamples(monitor, 2));
+  ASSERT_TRUE(passUntilSamples(monitor, 3));
+  EXPECT_TRUE(monitor.sampleValid());
+}
+
+/** @test Without its collector thread the task checks nothing and says it has no reading. */
+TEST(SystemMonitor, WithoutCollectorNoReadingIsReported) {
+  SystemMonitor monitor;
+  monitor.setInstanceIndex(0);
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  cfg.memory.ramUsedWarnPercent = 0.0F; // Any reading would count a breach.
+  cfg.memory.ramUsedCritPercent = 0.0F;
+  monitor.setConfig(cfg);
+
+  // No init(), so no collector: the request of the first pass stays out.
+  for (int pass = 0; pass < 3; ++pass) {
+    monitor.telemetry();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  EXPECT_EQ(monitor.sampleCount(), 0U);
+  EXPECT_EQ(monitor.lateCount(), 2U); // Every pass after the one that asked.
+  EXPECT_FALSE(monitor.sampleValid());
+  EXPECT_EQ(monitor.sampleAgeMs(), SystemMonitor::SAMPLE_AGE_NONE);
+  EXPECT_EQ(monitor.critCount(), 0U);
+  EXPECT_FLOAT_EQ(monitor.lastRamUsedPercent(), 0.0F);
+}
+
+/** @test A reading's age is no more than the time since the pass that asked for it. */
+TEST(SystemMonitor, ReadingAgeIsWithinTheTimeSinceItsRequest) {
+  SystemMonitor monitor;
+  ASSERT_TRUE(start(monitor, quietConfig()));
+
+  const auto BEFORE = std::chrono::steady_clock::now();
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  const auto ELAPSED_MS = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - BEFORE)
+                              .count();
+
+  EXPECT_LE(monitor.sampleAgeMs(), static_cast<std::uint32_t>(ELAPSED_MS));
+}
+
+/** @test Every reading is taken anew: one asked for after a change shows the change. */
+TEST(SystemMonitor, AReadingAskedForAfterAChangeShowsIt) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  ASSERT_TRUE(start(monitor, cfg));
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  const std::uint32_t BEFORE = monitor.lastFdCount();
+
+  std::array<int, 5> extra{};
+  for (int& fd : extra) {
+    fd = ::dup(STDIN_FILENO);
+    ASSERT_GE(fd, 0);
+  }
+  // The second reading may have been under way at the first dup; the third was asked for after.
+  ASSERT_TRUE(passUntilSamples(monitor, 3));
+  for (const int FD : extra) {
+    ::close(FD);
+  }
+
+  EXPECT_EQ(monitor.lastFdCount(), BEFORE + 5);
+}
+
+/** @test A pass that finds its reading unfinished repeats the values and counts itself late. */
+TEST(SystemMonitor, LatePassRepeatsTheValuesWithTheirAge) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  cfg.memory.ramUsedWarnPercent = 0.0F; // A breach for each reading checked.
+  ASSERT_TRUE(start(monitor, cfg));
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+
+  // A pass straight after another finds the collector still reading, unless the
+  // collector finished in between: then the pair is run again.
+  bool late = false;
+  for (int attempt = 0; attempt < 500 && !late; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    monitor.telemetry();
+    const std::uint32_t SAMPLES = monitor.sampleCount();
+    const std::uint32_t WARNS = monitor.warnCount();
+    const std::uint32_t LATE = monitor.lateCount();
+    const std::uint32_t AGE = monitor.sampleAgeMs();
+    const float RAM = monitor.lastRamUsedPercent();
+
+    monitor.telemetry();
+
+    late = monitor.lateCount() == LATE + 1;
+    if (late) {
+      EXPECT_EQ(monitor.sampleCount(), SAMPLES);
+      EXPECT_EQ(monitor.warnCount(), WARNS);
+      EXPECT_FLOAT_EQ(monitor.lastRamUsedPercent(), RAM);
+      EXPECT_TRUE(monitor.sampleValid());
+      EXPECT_GE(monitor.sampleAgeMs(), AGE);
+    }
+  }
+  EXPECT_TRUE(late);
+}
+
+/** @test The monitor stops its collector with a reading under way. */
+TEST(SystemMonitor, DestroyedWithAReadingUnderWay) {
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.cpu.enabled = true;
+  cfg.memory.enabled = true;
   cfg.cpu.monitoredCores[0] = 0;
   cfg.cpu.monitoredCoreCount = 1;
-  cfg.gpu.enabled = false;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
 
-  // Wait for measurable delta
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  monitor.telemetry();
+  for (int round = 0; round < 20; ++round) {
+    SystemMonitor monitor;
+    ASSERT_TRUE(start(monitor, cfg));
+    monitor.telemetry();
+  }
+}
 
-  // CPU load should be between 0 and 100
+/** @test A reading carries the load of each monitored core. */
+TEST(SystemMonitor, TelemetryCpuLoad) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.cpu.enabled = true;
+  cfg.cpu.loadWarnPercent = 101.0F;
+  cfg.cpu.loadCritPercent = 101.0F;
+  cfg.cpu.monitoredCores[0] = 0;
+  cfg.cpu.monitoredCoreCount = 1;
+  ASSERT_TRUE(start(monitor, cfg));
+
+  ASSERT_TRUE(passUntilSamples(monitor, 2));
+
   const float LOAD = monitor.lastCpuLoad(0);
   EXPECT_GE(LOAD, 0.0F);
   EXPECT_LE(LOAD, 100.0F);
 }
 
-/** @test Telemetry populates RAM utilization. */
+/** @test A reading carries RAM utilization and the open descriptor count. */
 TEST(SystemMonitor, TelemetryMemory) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  ASSERT_TRUE(start(monitor, cfg));
 
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.cpu.enabled = false;
-  cfg.gpu.enabled = false;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
 
-  monitor.telemetry();
-
-  // RAM utilization should be between 0 and 100
-  EXPECT_GE(monitor.lastRamUsedPercent(), 0.0F);
+  // A running host uses some RAM; the process holds stdin, stdout and stderr.
+  EXPECT_GT(monitor.lastRamUsedPercent(), 0.0F);
   EXPECT_LE(monitor.lastRamUsedPercent(), 100.0F);
-}
-
-/** @test Telemetry populates FD count. */
-TEST(SystemMonitor, TelemetryFdCount) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
-
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.cpu.enabled = false;
-  cfg.gpu.enabled = false;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
-
-  monitor.telemetry();
-
-  // Must have at least a few open FDs (stdin, stdout, stderr)
   EXPECT_GE(monitor.lastFdCount(), 3U);
 }
 
 /** @test CPU temperature returns a value (may be -1 in containers). */
 TEST(SystemMonitor, TelemetryCpuTemp) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
-
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.gpu.enabled = false;
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.cpu.enabled = true;
+  cfg.cpu.tempWarnC = INT16_MAX;
+  cfg.cpu.tempCritC = INT16_MAX;
+  cfg.cpu.loadWarnPercent = 101.0F;
+  cfg.cpu.loadCritPercent = 101.0F;
   cfg.cpu.monitoredCores[0] = 0;
   cfg.cpu.monitoredCoreCount = 1;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  ASSERT_TRUE(start(monitor, cfg));
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  monitor.telemetry();
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
 
   // Temperature is either a reasonable value or -1 (unavailable in Docker)
   const std::int16_t TEMP = monitor.lastCpuTempC();
@@ -257,71 +386,58 @@ TEST(SystemMonitor, TelemetryCpuTemp) {
 
 /* ----------------------------- Threshold Alerting ----------------------------- */
 
-/** @test Warn threshold triggers on high RAM usage. */
+/** @test One reading above the RAM warn threshold counts one warning and no critical. */
 TEST(SystemMonitor, WarnThresholdRam) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  cfg.memory.ramUsedWarnPercent = 0.0F; // Any utilization reaches it.
+  ASSERT_TRUE(start(monitor, cfg));
 
-  // Set very low threshold so it always triggers
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.cpu.enabled = false;
-  cfg.gpu.enabled = false;
-  cfg.memory.ramUsedWarnPercent = 0.001F;    // 0.001% - will always trigger
-  cfg.memory.ramUsedCritPercent = 99.99F;    // High crit so only warn fires
-  cfg.memory.swapUsedWarnBytes = UINT64_MAX; // Disable swap warn
-  cfg.memory.swapUsedCritBytes = UINT64_MAX;
-  cfg.memory.fdUsedWarnPercent = 100.0F; // Disable FD warn
-  cfg.memory.fdUsedCritPercent = 100.0F;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
 
-  monitor.telemetry();
-
-  EXPECT_GE(monitor.warnCount(), 1U);
+  EXPECT_EQ(monitor.warnCount(), 1U);
+  EXPECT_EQ(monitor.critCount(), 0U);
 }
 
-/** @test Crit threshold triggers on high RAM usage. */
+/** @test One reading above the RAM crit threshold counts one critical and no warning. */
 TEST(SystemMonitor, CritThresholdRam) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  cfg.memory.ramUsedWarnPercent = 0.0F;
+  cfg.memory.ramUsedCritPercent = 0.0F; // Any utilization reaches it.
+  ASSERT_TRUE(start(monitor, cfg));
 
-  // Set very low crit threshold
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.cpu.enabled = false;
-  cfg.gpu.enabled = false;
-  cfg.memory.ramUsedWarnPercent = 0.0001F;
-  cfg.memory.ramUsedCritPercent = 0.001F; // Will always trigger
-  cfg.memory.swapUsedWarnBytes = UINT64_MAX;
-  cfg.memory.swapUsedCritBytes = UINT64_MAX;
-  cfg.memory.fdUsedWarnPercent = 100.0F;
-  cfg.memory.fdUsedCritPercent = 100.0F;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
 
-  monitor.telemetry();
-
-  EXPECT_GE(monitor.critCount(), 1U);
+  EXPECT_EQ(monitor.critCount(), 1U);
+  EXPECT_EQ(monitor.warnCount(), 0U);
 }
 
-/** @test No alerts when thresholds are set very high. */
+/** @test A breach is counted once for its reading, not once for each pass. */
+TEST(SystemMonitor, BreachIsCountedOnceForEachReading) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  cfg.memory.ramUsedWarnPercent = 0.0F;
+  ASSERT_TRUE(start(monitor, cfg));
+
+  ASSERT_TRUE(passUntilSamples(monitor, 3));
+
+  EXPECT_EQ(monitor.warnCount(), 3U);
+}
+
+/** @test No alerts when no threshold can be reached. */
 TEST(SystemMonitor, NoAlertsWithHighThresholds) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  ASSERT_TRUE(start(monitor, cfg));
 
-  system_core::support::SystemMonitorConfig cfg;
-  cfg.cpu.enabled = false;
-  cfg.gpu.enabled = false;
-  cfg.memory.ramUsedWarnPercent = 100.0F;
-  cfg.memory.ramUsedCritPercent = 100.0F;
-  cfg.memory.swapUsedWarnBytes = UINT64_MAX;
-  cfg.memory.swapUsedCritBytes = UINT64_MAX;
-  cfg.memory.fdUsedWarnPercent = 100.0F;
-  cfg.memory.fdUsedCritPercent = 100.0F;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
 
-  monitor.telemetry();
-
+  EXPECT_GT(monitor.lastRamUsedPercent(), 0.0F);
   EXPECT_EQ(monitor.warnCount(), 0U);
   EXPECT_EQ(monitor.critCount(), 0U);
 }
@@ -336,25 +452,23 @@ TEST(SystemMonitor, CpuLoadOutOfBounds) {
   EXPECT_FLOAT_EQ(monitor.lastCpuLoad(system_core::support::MAX_MONITORED_CORES), 0.0F);
 }
 
-/** @test Disabled domains produce no alerts and no side effects. */
+/** @test Disabled domains are not read: readings arrive, with no value and no alert. */
 TEST(SystemMonitor, DisabledDomainsNoEffect) {
-  system_core::support::SystemMonitor monitor;
-  monitor.setInstanceIndex(0);
-
-  system_core::support::SystemMonitorConfig cfg;
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg;
   cfg.cpu.enabled = false;
   cfg.memory.enabled = false;
   cfg.gpu.enabled = false;
-  monitor.setConfig(cfg);
-  (void)monitor.init();
+  cfg.memory.ramUsedWarnPercent = 0.0F; // Would fire on any memory reading.
+  ASSERT_TRUE(start(monitor, cfg));
 
-  monitor.telemetry();
-  monitor.telemetry();
-  monitor.telemetry();
+  ASSERT_TRUE(passUntilSamples(monitor, 3));
 
-  EXPECT_EQ(monitor.sampleCount(), 3U);
   EXPECT_EQ(monitor.warnCount(), 0U);
   EXPECT_EQ(monitor.critCount(), 0U);
+  EXPECT_FLOAT_EQ(monitor.lastRamUsedPercent(), 0.0F);
+  EXPECT_EQ(monitor.lastFdCount(), 0U);
+  EXPECT_EQ(monitor.lastCpuTempC(), -1);
 }
 
 /* ----------------------------- Config Struct Tests ----------------------------- */

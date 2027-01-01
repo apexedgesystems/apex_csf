@@ -47,11 +47,11 @@ default = 0
 doc = "Number of valid entries in coreLoad[]."
 
 [[fields.SysMonHealthTlm]]
-name = "pad0"
+name = "sampleValid"
 type = "uint"
 size = 1
 default = 0
-doc = "Alignment padding."
+doc = "1 once the values below come from a reading, 0 before the first."
 
 [[fields.SysMonHealthTlm]]
 name = "cpuTempC"
@@ -79,6 +79,13 @@ type = "uint"
 size = 4
 default = 0
 doc = "Open file descriptor count."
+
+[[fields.SysMonHealthTlm]]
+name = "sampleAgeMs"
+type = "uint"
+size = 4
+default = 4294967295
+doc = "Age of the values at this pass (ms). 4294967295 before the first reading."
 
 [[fields.SystemMonitorTunableParams]]
 name = "sampleRateHz"

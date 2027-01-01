@@ -350,6 +350,13 @@ entry that begins with **Breaking:**.
   `ApexInterface` changed layouts, and `InterfaceBase` gained a virtual.
   Rebuild native TCP callers and interface consumers.
   ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `SystemMonitor` reads procfs, sysfs and NVML on a thread of
+  its own, and `telemetry()` checks and posts the last finished reading, one
+  task period old (`sampleValid()`, `sampleAgeMs()`, `lateCount()`).
+  `SysMonHealthTlm` is 92 bytes where it was 88: `pad0` is `sampleValid` and
+  `sampleAgeMs` is appended. Update decoders of opcode `0x0100` and rebuild
+  the monitor's dependents.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
   out has one consumer, the interface's own drain. Post through the pointer and
   read its state; do not pop from it.
