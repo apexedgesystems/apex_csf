@@ -83,15 +83,17 @@ static std::int64_t monotonicNs() noexcept {
 
 /* ----------------------------- CpuSnapStorage ----------------------------- */
 
-/// Opaque wrapper around seeker::cpu::CpuUtilizationSnapshot.
-/// Allocated once in doInit() so the collector can compute deltas.
+/// Opaque wrapper around seeker::cpu::CpuUtilizationSnapshot: the previous
+/// CPU reading, which the next one is a delta from. The collector allocates
+/// it at its first CPU reading and is the only thread to touch it.
 struct SystemMonitor::CpuSnapStorage {
   seeker::cpu::CpuUtilizationSnapshot snap;
+  bool primed{false}; ///< snap is the reading before this one, with no CPU-less request between.
 };
 
 /* ----------------------------- Construction ----------------------------- */
 
-SystemMonitor::SystemMonitor() noexcept = default;
+SystemMonitor::SystemMonitor() noexcept { lastCoreLoad_.fill(CORE_LOAD_UNREAD); }
 
 SystemMonitor::~SystemMonitor() {
   if (collector_.joinable()) {
@@ -99,8 +101,6 @@ SystemMonitor::~SystemMonitor() {
     collectWake_.release();
     collector_.join();
   }
-  delete cpuSnap_;
-  cpuSnap_ = nullptr;
 }
 
 /* ----------------------------- TPRM Loading ----------------------------- */
@@ -141,6 +141,10 @@ SystemMonitor::loadTprm(const std::filesystem::path& tprmDir) noexcept {
 
   // Cache raw TPRM for INSPECT readback
   tunableParams_ = loaded;
+
+  // The payload is taken: what was read or asked for under the old
+  // parameters no longer stands (see telemetry()).
+  ++configGen_;
 
   // Unpack into runtime config
   config_.sampleRateHz = loaded.sampleRateHz;
@@ -238,14 +242,6 @@ std::uint8_t SystemMonitor::doInit() noexcept {
   captureMemorySnapshot();
   captureGpuSnapshot();
 
-  // Allocate CPU utilization snapshot storage for delta computation
-  if (config_.cpu.enabled) {
-    cpuSnap_ = new (std::nothrow) CpuSnapStorage{};
-    if (cpuSnap_ != nullptr) {
-      cpuSnap_->snap = seeker::cpu::getCpuUtilizationSnapshot();
-    }
-  }
-
   // Capture initial RT throttle count for delta tracking
   prevRtThrottleCount_ =
       static_cast<std::uint64_t>(seeker::helpers::files::readFileInt64(RT_THROTTLE_PATH, 0));
@@ -253,8 +249,8 @@ std::uint8_t SystemMonitor::doInit() noexcept {
   // Log the snapshot
   logSnapshot();
 
-  // Start the collector last: from here cpuSnap_ is its own. Without it the
-  // task keeps running and reports that it has no reading.
+  // Start the collector last, once: an init() after reset() finds it running.
+  // Without it the task keeps running and reports that it has no reading.
   if (!collector_.joinable()) {
     try {
       // The collector inherits the blocked process signals from this scope.
@@ -515,8 +511,18 @@ std::uint8_t SystemMonitor::telemetry() noexcept {
   const Collect STATE = collectState_.load(std::memory_order_acquire);
   auto* log = componentLog();
 
-  if (STATE == Collect::READY) {
-    // The collector has handed the reading back: check what was asked for.
+  // The configuration changed since the last pass: the values published
+  // under the old one are withdrawn until a reading is taken under this one.
+  if (publishedGen_ != configGen_) {
+    publishedGen_ = configGen_;
+    withdrawValues();
+  }
+
+  const bool CHECKED = STATE == Collect::READY && requestGen_ == configGen_;
+  if (CHECKED) {
+    // The collector has handed back a reading asked for under this
+    // configuration: check what was asked for.
+    withdrawValues();
     if (request_.cpu) {
       checkCpu(request_, sample_);
     }
@@ -527,13 +533,16 @@ std::uint8_t SystemMonitor::telemetry() noexcept {
       checkGpu(sample_);
     }
     lastTakenNs_ = sample_.takenNs;
-    lateLogged_ = false;
     ++sampleCount_;
     healthTlm_.sampleValid = 1;
+  }
+  if (STATE == Collect::READY) {
+    // A reading asked for under a configuration since replaced is dropped here.
+    lateLogged_ = false;
   } else if (STATE == Collect::REQUESTED) {
     ++lateCount_;
     if (!lateLogged_ && log != nullptr) {
-      log->warning(label(), 0, "reading not finished by the next pass: values repeat");
+      log->warning(label(), 0, "reading not finished by the next pass");
     }
     lateLogged_ = true;
   }
@@ -546,8 +555,8 @@ std::uint8_t SystemMonitor::telemetry() noexcept {
   healthTlm_.critCount = critCount_;
   healthTlm_.monitoredCoreCount = CORES;
   healthTlm_.cpuTempC = lastCpuTempC_;
-  for (std::uint8_t i = 0; i < CORES; ++i) {
-    healthTlm_.coreLoad[i] = lastCoreLoad_[i];
+  for (std::size_t i = 0; i < MAX_MONITORED_CORES; ++i) {
+    healthTlm_.coreLoad[i] = i < CORES ? lastCoreLoad_[i] : 0.0F;
   }
   healthTlm_.ramUsedPercent = lastRamUsedPercent_;
   healthTlm_.fdCount = lastFdCount_;
@@ -567,13 +576,15 @@ std::uint8_t SystemMonitor::telemetry() noexcept {
   }
 
   // Event-level log: periodic summary only (not per-reading).
-  if (STATE == Collect::READY && (sampleCount_ % 10) == 0 && log != nullptr) {
+  if (CHECKED && (sampleCount_ % 10) == 0 && log != nullptr) {
     log->info(label(), fmt::format("samples={} warns={} crits={} late={}", sampleCount_, warnCount_,
                                    critCount_, lateCount_));
   }
 
-  // The pair is the task's unless a request is out: ask for the next reading.
+  // The pair is the task's unless a request is out: ask for the next reading,
+  // under the configuration in force now.
   if (STATE != Collect::REQUESTED) {
+    requestGen_ = configGen_;
     request_.cpu = config_.cpu.enabled;
     request_.memory = config_.memory.enabled;
     request_.gpu = config_.gpu.enabled && snapshot_.gpu.available;
@@ -605,6 +616,8 @@ void SystemMonitor::collectLoop() noexcept {
     sample_ = Sample{};
     if (request_.cpu) {
       collectCpu(request_, sample_);
+    } else if (cpuSnap_ != nullptr) {
+      cpuSnap_->primed = false; // The next CPU reading starts from a baseline of its own.
     }
     if (request_.memory) {
       collectMemory(sample_);
@@ -618,21 +631,28 @@ void SystemMonitor::collectLoop() noexcept {
 }
 
 void SystemMonitor::collectCpu(const Request& want, Sample& out) noexcept {
-  // CPU utilization delta since the previous reading
+  // CPU utilization delta since the previous reading. The first reading
+  // after the domain is enabled has no previous one: it sets the baseline
+  // and reports no core as read.
+  if (cpuSnap_ == nullptr) {
+    cpuSnap_.reset(new (std::nothrow) CpuSnapStorage{});
+  }
   if (cpuSnap_ != nullptr) {
     const auto NOW = seeker::cpu::getCpuUtilizationSnapshot();
-    const auto DELTA = seeker::cpu::computeUtilizationDelta(cpuSnap_->snap, NOW);
-
-    for (std::size_t i = 0; i < want.coreCount; ++i) {
-      const std::uint16_t CORE_IDX = want.cores[i];
-      if (CORE_IDX < DELTA.coreCount) {
-        out.coreLoad[i] = static_cast<float>(DELTA.perCore[CORE_IDX].active());
-        out.coreRead = static_cast<std::uint16_t>(out.coreRead | (1U << i));
+    if (cpuSnap_->primed) {
+      const auto DELTA = seeker::cpu::computeUtilizationDelta(cpuSnap_->snap, NOW);
+      for (std::size_t i = 0; i < want.coreCount; ++i) {
+        const std::uint16_t CORE_IDX = want.cores[i];
+        if (CORE_IDX < DELTA.coreCount) {
+          out.coreLoad[i] = static_cast<float>(DELTA.perCore[CORE_IDX].active());
+          out.coreRead = static_cast<std::uint16_t>(out.coreRead | (1U << i));
+        }
       }
     }
 
     // Store for next delta
     cpuSnap_->snap = NOW;
+    cpuSnap_->primed = true;
   }
 
   out.cpuTempMilliC = seeker::helpers::files::readFileInt(THERMAL_ZONE0_PATH, TEMP_UNREAD_MILLI_C);
@@ -683,12 +703,26 @@ void SystemMonitor::grade(Value value, Limit warn, Limit crit, const Text& text)
   }
 }
 
+void SystemMonitor::withdrawValues() noexcept {
+  lastCoreLoad_.fill(CORE_LOAD_UNREAD);
+  lastCpuTempC_ = -1;
+  lastRamUsedPercent_ = 0.0F;
+  lastSwapUsedBytes_ = 0;
+  lastFdCount_ = 0;
+  lastFdUsedPercent_ = 0.0F;
+  lastGpuTempC_ = -1;
+  lastGpuUtilPercent_ = -1;
+  lastGpuMemUsedPercent_ = 0.0F;
+  healthTlm_.sampleValid = 0;
+  healthTlm_.sampleAgeMs = SAMPLE_AGE_NONE;
+}
+
 void SystemMonitor::checkCpu(const Request& asked, const Sample& in) noexcept {
   const auto& cpu = config_.cpu;
 
   for (std::size_t i = 0; i < asked.coreCount; ++i) {
     if ((in.coreRead & (1U << i)) == 0) {
-      continue;
+      continue; // Left at CORE_LOAD_UNREAD.
     }
     const float LOAD = in.coreLoad[i];
     lastCoreLoad_[i] = LOAD;

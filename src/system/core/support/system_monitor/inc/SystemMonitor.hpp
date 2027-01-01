@@ -16,6 +16,9 @@
  *    optionally GPU telemetry. The scheduled task reads no file: each pass
  *    takes the last finished reading with its age, compares it against the
  *    configurable warn/crit thresholds, posts it, and asks for the next.
+ *    A reading is checked and posted only under the configuration it was
+ *    asked for: after a parameter reload the packet says it has no reading
+ *    until the first one taken under the new parameters.
  *
  * Domains (individually enabled via TPRM):
  *   - CPU: per-core load, temperature, RT throttle events
@@ -43,6 +46,7 @@
 #include <array>
 #include <atomic>
 #include <filesystem>
+#include <memory>
 #include <thread>
 
 // Forward-declare seeker types to avoid header inclusion in this header.
@@ -99,8 +103,14 @@ public:
     TELEMETRY = 1 ///< Periodic system health check.
   };
 
-  /// sampleAgeMs() and the packet's sampleAgeMs before the first reading.
+  /// sampleAgeMs() and the packet's sampleAgeMs while there is no reading.
   static constexpr std::uint32_t SAMPLE_AGE_NONE = UINT32_MAX;
+
+  /// lastCpuLoad() and the packet's coreLoad entry for a core that was not
+  /// read: its index is past the host's cores, or the reading was the first
+  /// since the CPU domain was enabled (at start-up or by a reload) and only
+  /// set the baseline the next one is a delta from.
+  static constexpr float CORE_LOAD_UNREAD = -1.0F;
 
   /* ----------------------------- Construction ----------------------------- */
 
@@ -112,10 +122,15 @@ public:
   /**
    * @brief Set monitor configuration (thresholds, enabled domains).
    * @param config Configuration struct.
-   * @note Must be called before init() if overriding defaults.
+   * @note Must be called before init() if overriding defaults. After
+   *       init() it is a configuration change like a loaded TPRM (see
+   *       loadTprm()), to be made with the component locked.
    * @note NOT RT-safe.
    */
-  void setConfig(const SystemMonitorConfig& config) noexcept { config_ = config; }
+  void setConfig(const SystemMonitorConfig& config) noexcept {
+    config_ = config;
+    ++configGen_;
+  }
 
   /**
    * @brief Get current configuration.
@@ -127,9 +142,17 @@ public:
   /**
    * @brief Load tunable parameters from TPRM directory.
    * @param tprmDir Path to directory containing extracted TPRMs.
-   * @return true on success, false if TPRM not found (uses defaults).
+   * @return LOADED when the payload was taken, DEFAULTS when there is no
+   *         file, REJECTED when the payload fails a check. Only LOADED
+   *         changes the configuration; the other two leave it, and what is
+   *         published under it, as they were.
    * @pre Must call setInstanceIndex() first to assign UID.
-   * @note NOT RT-safe.
+   * @note NOT RT-safe. At run time the caller holds the component lock, so
+   *       no telemetry() pass runs during the call. The pass after a LOADED
+   *       return withdraws the published values (sampleValid 0) and drops
+   *       the reading asked for under the old parameters without checking
+   *       it; the first reading asked for under the new ones is checked
+   *       against them.
    */
   system_component::TprmIngest loadTprm(const std::filesystem::path& tprmDir) noexcept override;
 
@@ -157,11 +180,18 @@ public:
    * has finished it: checks each enabled domain against its thresholds,
    * logs a warning or an error on a breach and increments the warn/crit
    * counters. It then posts the health packet, which carries whether a
-   * reading exists and how old it is, and asks for the next reading. So
-   * the values of a pass are one task period old, and the first pass has
-   * none. A pass that finds its reading unfinished checks nothing, counts
-   * itself late, posts the previous values with their greater age and logs
-   * one warning for the run of such passes.
+   * reading exists and the time since the collector finished it, and asks
+   * for the next reading. So the values of a pass were read before it, by
+   * up to a task period while the collector keeps up, and the first pass
+   * has none. A pass that finds its reading unfinished checks nothing,
+   * counts itself late, posts the previous values with their greater age
+   * and logs one warning for the run of such passes.
+   *
+   * The request carries the domains and cores of the configuration it was
+   * made under. A reading is checked, counted and posted only while that
+   * configuration is still in force; a pass that finds the configuration
+   * changed posts a packet with no reading, and a reading asked for before
+   * the change is dropped.
    *
    * @return 0 on success.
    * @note NOT RT-safe: the pass formats and logs a line, which allocates,
@@ -190,11 +220,15 @@ public:
   /// Readings the telemetry task has taken from the collector and checked.
   [[nodiscard]] std::uint32_t sampleCount() const noexcept { return sampleCount_; }
 
-  /// Whether the latest values below come from a reading (false until the first one).
+  /// Whether the latest values below come from a reading taken under the
+  /// configuration in force (false until the first one, and again after a
+  /// configuration change until the first reading under it).
   [[nodiscard]] bool sampleValid() const noexcept { return healthTlm_.sampleValid != 0; }
 
-  /// Age of the latest values at the last telemetry pass, in milliseconds
-  /// (SAMPLE_AGE_NONE until the first reading).
+  /// Time from the collector finishing the reading the latest values come
+  /// from to the last telemetry pass, in milliseconds (SAMPLE_AGE_NONE
+  /// while sampleValid() is false). It grows while late passes repeat the
+  /// values.
   [[nodiscard]] std::uint32_t sampleAgeMs() const noexcept { return healthTlm_.sampleAgeMs; }
 
   /// Telemetry passes that found the reading they had asked for unfinished.
@@ -202,19 +236,21 @@ public:
 
   /* ----------------------------- Latest Telemetry ----------------------------- */
 
-  /// Latest per-core CPU load (percent, 0-100). Index = monitoredCores[i].
+  /// Latest per-core CPU load (percent, 0-100), by position in
+  /// monitoredCores. CORE_LOAD_UNREAD for a core that was not read; 0 for a
+  /// position past MAX_MONITORED_CORES.
   [[nodiscard]] float lastCpuLoad(std::size_t monitoredIdx) const noexcept;
 
   /// Latest CPU temperature (Celsius). -1 if unavailable.
   [[nodiscard]] std::int16_t lastCpuTempC() const noexcept { return lastCpuTempC_; }
 
-  /// Latest RAM utilization (percent, 0-100).
+  /// Latest RAM utilization (percent, 0-100). 0 while the memory domain has no reading.
   [[nodiscard]] float lastRamUsedPercent() const noexcept { return lastRamUsedPercent_; }
 
-  /// Latest swap used (bytes).
+  /// Latest swap used (bytes). 0 while the memory domain has no reading.
   [[nodiscard]] std::uint64_t lastSwapUsedBytes() const noexcept { return lastSwapUsedBytes_; }
 
-  /// Latest open FD count.
+  /// Latest open FD count. 0 while the memory domain has no reading.
   [[nodiscard]] std::uint32_t lastFdCount() const noexcept { return lastFdCount_; }
 
   /// Latest GPU temperature (Celsius). -1 if unavailable.
@@ -251,6 +287,10 @@ private:
   void assessHostRequirements() noexcept;
 
 private:
+  /// White-box access for the unit tests, which wait for the collector to
+  /// finish a reading before the pass that is to find it.
+  friend struct SystemMonitorTestAccess;
+
   /* ----------------------------- Init Helpers ----------------------------- */
 
   void captureKernelSnapshot() noexcept;
@@ -309,10 +349,19 @@ private:
   void checkMemory(const Sample& in) noexcept;
   void checkGpu(const Sample& in) noexcept;
 
+  /// Withdraws the latest values: no reading, every value at its "not read".
+  void withdrawValues() noexcept;
+
   /* ----------------------------- State ----------------------------- */
 
   SystemMonitorConfig config_;
   SystemMonitorTunableParams tunableParams_{};
+
+  /// Counts the changes of config_. Written with it (setConfig(), a loaded
+  /// TPRM), so under the component lock at run time; read by the task.
+  std::uint32_t configGen_{0};
+  std::uint32_t publishedGen_{0}; ///< configGen_ the latest values were taken under.
+  std::uint32_t requestGen_{0};   ///< configGen_ the request that is out was made under.
   SystemMonitorSnapshot snapshot_;
 
   /// Counters.
@@ -324,9 +373,10 @@ private:
   /// CPU utilization snapshot (previous reading for delta computation).
   /// Opaque storage to avoid seeker header in this header.
   /// Actual type: seeker::cpu::CpuUtilizationSnapshot (aligned, ~82 KB).
-  /// The collector thread's once it runs.
+  /// Allocated once, by the collector thread at its first CPU reading, and
+  /// touched by that thread alone.
   struct CpuSnapStorage;
-  CpuSnapStorage* cpuSnap_{nullptr};
+  std::unique_ptr<CpuSnapStorage> cpuSnap_;
 
   /// The request and its reading, handed between the task and the collector.
   /// collectState_ says whose they are; each side touches them only while it
@@ -342,7 +392,7 @@ private:
   bool lateLogged_{false};      ///< The current run of late passes has its warning.
 
   /// Latest telemetry values.
-  float lastCoreLoad_[MAX_MONITORED_CORES]{};
+  std::array<float, MAX_MONITORED_CORES> lastCoreLoad_{};
   std::int16_t lastCpuTempC_{-1};
   float lastRamUsedPercent_{0.0F};
   std::uint64_t lastSwapUsedBytes_{0};

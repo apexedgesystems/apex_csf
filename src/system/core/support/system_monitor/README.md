@@ -69,18 +69,43 @@ A `telemetry()` pass:
 1. takes the reading its previous pass asked for, if the collector has
    finished it, and checks it against the thresholds;
 2. posts the health packet, which says whether its values come from a reading
-   (`sampleValid`) and how old they are (`sampleAgeMs`);
+   (`sampleValid`) and how long ago the collector finished it (`sampleAgeMs`);
 3. asks for the next reading.
 
-So the values of a pass are one task period old, and the first pass has none
-(`sampleValid` 0, `sampleAgeMs` 4294967295). A pass that finds its reading
+So the values of a pass were read before it: by up to one task period while
+the collector keeps up, and `sampleAgeMs` gives the time. The first pass has
+none (`sampleValid` 0, `sampleAgeMs` 4294967295). A pass that finds its reading
 unfinished checks nothing, adds one to `lateCount()`, posts the previous
 values with their greater age and logs one warning for the run of such
-passes. If the thread could not be started, `init()` logs an error and every
-pass after the first is late. The request and its reading belong to one side
-at a time, passed through one atomic word, so a pass never sees part of a
-reading and never waits for the collector. The destructor stops and joins the
-thread, also with a reading under way.
+passes. If the thread could not be started, `init()` logs an error, every
+pass after the first is late, and the monitor reports no reading for as long
+as it runs: health monitoring is then off, and the packet and the log say so.
+The request and its reading belong to one side at a time, passed through one
+atomic word, so a pass never sees part of a reading and never waits for the
+collector. The destructor stops and joins the thread, also with a request
+out. `init()` after `reset()` keeps the collector it has.
+
+**What a packet's values are.** All the values of a packet with `sampleValid`
+1 come from one reading, and `sampleAgeMs` is that reading's age; nothing is
+kept from an earlier one. Within it:
+
+| Value                       | Not read is | When                                                                                                                                       |
+| --------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `coreLoad[i]`               | -1          | The core's index is past the host's cores, or the reading is the first since the CPU domain was enabled (the baseline the next is against) |
+| `cpuTempC`                  | -1          | The CPU domain is off, or the thermal zone cannot be read                                                                                  |
+| `ramUsedPercent`, `fdCount` | 0           | The memory domain is off                                                                                                                   |
+
+`monitoredCoreCount` is the number of configured cores and `coreLoad[i]`
+belongs to the i-th of them, read or not; entries past the count are 0. So a
+load is a percentage from the second reading of an enabled CPU domain on.
+
+**Across a parameter reload.** A reading is checked, counted and posted only
+under the parameters it was asked for. The pass after a reload (or a
+`setConfig()` made with the component locked) posts `sampleValid` 0 with every
+value at its "not read", and a reading asked for before the change is dropped
+when it arrives; the first reading asked for under the new parameters is
+checked against them. A reload that is refused, or finds no file, changes
+nothing.
 
 ### Three Monitoring Domains
 
@@ -127,10 +152,12 @@ monitor.setConfig(cfg);
 monitor.init();
 
 // Periodic passes (call at configured rate). The first asks for a reading;
-// each later one checks the reading the pass before it asked for.
-monitor.telemetry();
-std::this_thread::sleep_for(std::chrono::milliseconds(100));
-monitor.telemetry();
+// each later one checks the reading the pass before it asked for. The first
+// CPU reading is the baseline, so the core load comes with the second.
+for (int pass = 0; pass < 3; ++pass) {
+  monitor.telemetry();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
 
 // Query results
 fmt::print("CPU load: {:.1f}%\n", monitor.lastCpuLoad(0));
@@ -205,13 +232,13 @@ enabled, measured when the task made them).
 | `critCount()`          | Yes     | Total critical threshold breaches            |
 | `sampleCount()`        | Yes     | Readings the task has checked                |
 | `sampleValid()`        | Yes     | Whether the values come from a reading       |
-| `sampleAgeMs()`        | Yes     | Age of the values at the last pass (ms)      |
+| `sampleAgeMs()`        | Yes     | Time since that reading ended (ms)           |
 | `lateCount()`          | Yes     | Passes that found their reading unfinished   |
-| `lastCpuLoad(i)`       | Yes     | Per-core CPU load (0-100%)                   |
+| `lastCpuLoad(i)`       | Yes     | Per-core CPU load (0-100%, -1 = not read)    |
 | `lastCpuTempC()`       | Yes     | CPU temperature (Celsius, -1 = N/A)          |
-| `lastRamUsedPercent()` | Yes     | RAM utilization (0-100%)                     |
+| `lastRamUsedPercent()` | Yes     | RAM utilization (0-100%, 0 = not read)       |
 | `lastSwapUsedBytes()`  | Yes     | Swap usage (bytes)                           |
-| `lastFdCount()`        | Yes     | Open file descriptor count                   |
+| `lastFdCount()`        | Yes     | Open file descriptor count (0 = not read)    |
 | `lastGpuTempC()`       | Yes     | GPU temperature (Celsius, -1 = N/A)          |
 | `lastGpuUtilPercent()` | Yes     | GPU utilization (0-100%, -1 = N/A)           |
 
@@ -246,7 +273,9 @@ Top-level configuration with per-domain sub-structs:
 Telemetry wire format posted via internal bus at each pass. Contains
 sample/warn/crit counters, whether the values come from a reading
 (`sampleValid`), per-core load, CPU temperature, RAM utilization, FD count
-and the age of the values in milliseconds (`sampleAgeMs`).
+and the time since the reading ended in milliseconds (`sampleAgeMs`). The
+task does not look at what the bus returns for the post, and nothing in the
+monitor counts a packet the bus did not take.
 
 ---
 
@@ -291,12 +320,15 @@ docker compose run --rm -T dev-cuda ctest --test-dir build/hosted-x86_64-debug -
 
 | Test File               | Tests | Coverage                            |
 | ----------------------- | ----- | ----------------------------------- |
-| SystemMonitor_uTest.cpp | 29    | CPU/memory/threshold/accessor paths |
+| SystemMonitor_uTest.cpp | 37    | CPU/memory/threshold/accessor paths |
 
 Tests run on the host and exercise real `/proc` and `/sys` reads. They
 verify invariants (core count > 0, load in 0-100%) rather than exact values.
 The collector is covered at its first pass, late, absent and stopped with a
-reading under way. GPU paths are not covered (requires NVIDIA hardware).
+request out; a parameter reload with a reading finished, with a request out,
+with the cores reordered and when refused; the reported age against a known
+wait; and `init()` after `reset()`. GPU paths are not covered (requires
+NVIDIA hardware).
 
 ---
 

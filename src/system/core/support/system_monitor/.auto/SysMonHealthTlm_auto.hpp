@@ -16,13 +16,13 @@ struct SysMonHealthTlm {
   std::uint32_t sampleCount{0};
   std::uint32_t warnCount{0}; ///< Cumulative warning threshold breaches.
   std::uint32_t critCount{0}; ///< Cumulative critical threshold breaches.
-  std::uint8_t monitoredCoreCount{0}; ///< Number of valid entries in coreLoad[].
-  std::uint8_t sampleValid{0}; ///< 1 once the values below come from a reading, 0 before the first.
+  std::uint8_t monitoredCoreCount{0}; ///< Entries of coreLoad[] in use: the configured cores, in order.
+  std::uint8_t sampleValid{0}; ///< 1 when the values below come from a reading taken under the parameters in force; 0 before the first and after a parameter reload.
   std::int16_t cpuTempC{-1}; ///< CPU temperature (Celsius). -1 = unavailable.
-  float coreLoad[16]{};
-  float ramUsedPercent{0.0F}; ///< RAM utilization (percent, 0-100).
-  std::uint32_t fdCount{0}; ///< Open file descriptor count.
-  std::uint32_t sampleAgeMs{4294967295}; ///< Age of the values at this pass (ms). 4294967295 before the first reading.
+  float coreLoad[16]{}; ///< Load of each monitored core (percent, 0-100). -1 = that core was not read. 0 past monitoredCoreCount.
+  float ramUsedPercent{0.0F}; ///< RAM utilization (percent, 0-100). 0 = memory domain not read.
+  std::uint32_t fdCount{0}; ///< Open file descriptor count. 0 = memory domain not read.
+  std::uint32_t sampleAgeMs{4294967295}; ///< Time from the end of the reading to this pass (ms). 4294967295 while sampleValid is 0.
 };
 static_assert(sizeof(SysMonHealthTlm) == 92, "layout diverged from the spec");
 static_assert(offsetof(SysMonHealthTlm, sampleCount) == 0, "field offset diverged");

@@ -7,6 +7,7 @@
  *  - Configuration (thresholds, domain enable/disable)
  *  - Init snapshot population
  *  - The telemetry task and the collector thread's readings
+ *  - A parameter reload between a request and its reading
  *  - Threshold alerting (warn/crit counters)
  *  - Accessor correctness
  *
@@ -17,20 +18,45 @@
 #include "src/system/core/support/system_monitor/inc/SystemMonitor.hpp"
 #include "src/system/core/support/system_monitor/inc/SystemMonitorConfig.hpp"
 #include "src/system/core/support/system_monitor/inc/SystemMonitorSnapshot.hpp"
+#include "src/system/core/support/system_monitor/inc/SystemMonitorTlm.hpp"
+
+#include "src/system/core/infrastructure/system_component/posix/inc/TprmPayload.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include <array>
 #include <chrono>
+#include <fstream>
+#include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <unistd.h>
 
+using system_core::support::SysMonHealthTlm;
 using system_core::support::SystemMonitor;
 using system_core::support::SystemMonitorConfig;
+using system_core::support::SystemMonitorTunableParams;
+using system_core::system_component::TprmIngest;
+
+namespace system_core {
+namespace support {
+
+/// What the cases below need to see of the monitor's private state.
+struct SystemMonitorTestAccess {
+  /// The collector has finished the reading that is out and no pass has taken it.
+  static bool readingFinished(const SystemMonitor& monitor) {
+    return monitor.collectState_.load(std::memory_order_acquire) == SystemMonitor::Collect::READY;
+  }
+};
+
+} // namespace support
+} // namespace system_core
+
+using system_core::support::SystemMonitorTestAccess;
 
 namespace {
 
@@ -52,6 +78,84 @@ bool passUntilSamples(SystemMonitor& monitor, std::uint32_t count) {
   return monitor.sampleCount() == count;
 }
 
+/// Waits, for at most five seconds, until the collector has finished the
+/// reading that is out. True when it has, so the next pass is known to find it.
+bool waitFinished(const SystemMonitor& monitor) {
+  for (int spin = 0; spin < 5000 && !SystemMonitorTestAccess::readingFinished(monitor); ++spin) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return SystemMonitorTestAccess::readingFinished(monitor);
+}
+
+/// The health packet as the monitor registers it for readback (after init()).
+const SysMonHealthTlm& health(const SystemMonitor& monitor) {
+  for (std::size_t i = 0; i < monitor.dataCount(); ++i) {
+    const auto* entry = monitor.dataDescriptor(i);
+    if (std::strcmp(entry->name, "health") == 0) {
+      return *static_cast<const SysMonHealthTlm*>(entry->ptr);
+    }
+  }
+  ADD_FAILURE() << "no registered health output";
+  static const SysMonHealthTlm none{};
+  return none;
+}
+
+/// Parameters with every domain off and no threshold that can fire.
+SystemMonitorTunableParams quietParams() {
+  SystemMonitorTunableParams params{};
+  params.cpuEnabled = 0;
+  params.monitoredCoreCount = 0;
+  params.cpuLoadWarnPercent = 101.0F;
+  params.cpuLoadCritPercent = 101.0F;
+  params.cpuTempWarnC = INT16_MAX;
+  params.cpuTempCritC = INT16_MAX;
+  params.cpuRtThrottleWarn = UINT32_MAX;
+  params.cpuRtThrottleCrit = UINT32_MAX;
+  params.memEnabled = 0;
+  params.memRamWarnPercent = 101.0F;
+  params.memRamCritPercent = 101.0F;
+  params.memSwapWarnBytes = UINT64_MAX;
+  params.memSwapCritBytes = UINT64_MAX;
+  params.memFdWarnPercent = 101.0F;
+  params.memFdCritPercent = 101.0F;
+  params.gpuEnabled = 0;
+  return params;
+}
+
+/// Reloads PARAMS the way the executive does: a payload file with its
+/// header in a directory of its own, loaded under the component lock.
+/// CORRUPT writes a checksum the body does not have.
+TprmIngest reload(SystemMonitor& monitor, const SystemMonitorTunableParams& params,
+                  bool corrupt = false) {
+  using namespace system_core::system_component;
+  const auto DIR =
+      std::filesystem::temp_directory_path() / ("sysmon_reload_" + std::to_string(getpid()));
+  std::filesystem::create_directories(DIR);
+
+  TprmPayloadHeader header{};
+  header.magic = TPRM_PAYLOAD_MAGIC;
+  header.version = TPRM_PAYLOAD_VERSION;
+  header.payloadSize = sizeof(params);
+  header.fullUid = monitor.fullUid();
+  header.layoutHash = system_core::support::SYSTEM_MONITOR_TUNABLE_PARAMS_LAYOUT_HASH;
+  header.payloadCrc =
+      tprmCrc32(reinterpret_cast<const std::uint8_t*>(&params), sizeof(params)) + (corrupt ? 1 : 0);
+
+  std::array<char, 32> name{};
+  std::snprintf(name.data(), name.size(), "%06x.tprm", monitor.fullUid());
+  {
+    std::ofstream file(DIR / name.data(), std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(&params), sizeof(params));
+  }
+
+  monitor.lock();
+  const TprmIngest RESULT = monitor.loadTprm(DIR);
+  monitor.unlock();
+  std::filesystem::remove_all(DIR);
+  return RESULT;
+}
+
 /// A configuration with every domain off and no threshold that can fire.
 SystemMonitorConfig quietConfig() {
   SystemMonitorConfig cfg;
@@ -64,6 +168,12 @@ SystemMonitorConfig quietConfig() {
   cfg.memory.swapUsedCritBytes = UINT64_MAX;
   cfg.memory.fdUsedWarnPercent = 101.0F;
   cfg.memory.fdUsedCritPercent = 101.0F;
+  cfg.cpu.loadWarnPercent = 101.0F;
+  cfg.cpu.loadCritPercent = 101.0F;
+  cfg.cpu.tempWarnC = INT16_MAX;
+  cfg.cpu.tempCritC = INT16_MAX;
+  cfg.cpu.rtThrottleWarn = UINT32_MAX;
+  cfg.cpu.rtThrottleCrit = UINT32_MAX;
   return cfg;
 }
 
@@ -258,6 +368,29 @@ TEST(SystemMonitor, ReadingAgeIsWithinTheTimeSinceItsRequest) {
   EXPECT_LE(monitor.sampleAgeMs(), static_cast<std::uint32_t>(ELAPSED_MS));
 }
 
+/** @test The age counts from the end of the reading: a pass 30 ms after it reports 30 ms or more.
+ */
+TEST(SystemMonitor, ReadingAgeCountsFromTheEndOfTheReading) {
+  SystemMonitor monitor;
+  ASSERT_TRUE(start(monitor, quietConfig()));
+
+  const auto ASKED = std::chrono::steady_clock::now();
+  monitor.telemetry();
+  ASSERT_TRUE(waitFinished(monitor));
+  EXPECT_EQ(health(monitor).sampleAgeMs, SystemMonitor::SAMPLE_AGE_NONE); // Not taken yet.
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  monitor.telemetry();
+  const auto SINCE_ASKED_MS = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - ASKED)
+                                  .count();
+
+  ASSERT_EQ(health(monitor).sampleValid, 1U);
+  EXPECT_GE(health(monitor).sampleAgeMs, 30U);
+  EXPECT_LE(health(monitor).sampleAgeMs, static_cast<std::uint32_t>(SINCE_ASKED_MS));
+  EXPECT_EQ(monitor.sampleAgeMs(), health(monitor).sampleAgeMs);
+}
+
 /** @test Every reading is taken anew: one asked for after a change shows the change. */
 TEST(SystemMonitor, AReadingAskedForAfterAChangeShowsIt) {
   SystemMonitor monitor;
@@ -316,19 +449,297 @@ TEST(SystemMonitor, LatePassRepeatsTheValuesWithTheirAge) {
   EXPECT_TRUE(late);
 }
 
-/** @test The monitor stops its collector with a reading under way. */
-TEST(SystemMonitor, DestroyedWithAReadingUnderWay) {
+/** @test The monitor stops its collector with a request out, and with a reading nobody took. */
+TEST(SystemMonitor, DestroyedWithARequestOut) {
   SystemMonitorConfig cfg = quietConfig();
   cfg.cpu.enabled = true;
   cfg.memory.enabled = true;
   cfg.cpu.monitoredCores[0] = 0;
   cfg.cpu.monitoredCoreCount = 1;
 
+  // Where the collector is when the destructor runs is not held: it may be
+  // asleep, reading, or done. The odd rounds wait until it is done.
   for (int round = 0; round < 20; ++round) {
     SystemMonitor monitor;
     ASSERT_TRUE(start(monitor, cfg));
     monitor.telemetry();
+    if ((round % 2) != 0) {
+      ASSERT_TRUE(waitFinished(monitor));
+    }
   }
+}
+
+/* ----------------------------- Parameter Reload ----------------------------- */
+
+/**
+ * @test A reading finished before a reload is not checked or posted under the new
+ *       parameters, and the first reading under them is. The new parameters switch
+ *       memory off with a threshold any reading reaches, and switch the CPU domain on.
+ */
+TEST(SystemMonitor, ReloadDropsAReadingFinishedUnderTheOldParameters) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  ASSERT_TRUE(start(monitor, cfg));
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  EXPECT_GT(health(monitor).ramUsedPercent, 0.0F);
+  EXPECT_GE(health(monitor).fdCount, 3U);
+  ASSERT_TRUE(waitFinished(monitor)); // A second memory reading nobody has taken.
+
+  SystemMonitorTunableParams params = quietParams();
+  params.memRamWarnPercent = 0.0F; // Memory is off: these must not fire.
+  params.memRamCritPercent = 0.0F;
+  params.cpuEnabled = 1;
+  params.monitoredCores[0] = 0;
+  params.monitoredCores[1] = 1;
+  params.monitoredCoreCount = 2;
+  ASSERT_EQ(reload(monitor, params), TprmIngest::LOADED);
+
+  // The pass after the reload has the old reading in hand and publishes nothing
+  // from it, and nothing of the reading before it.
+  monitor.telemetry();
+  const SysMonHealthTlm& tlm = health(monitor);
+  EXPECT_EQ(tlm.sampleCount, 1U);
+  EXPECT_EQ(tlm.warnCount, 0U);
+  EXPECT_EQ(tlm.critCount, 0U);
+  EXPECT_EQ(tlm.sampleValid, 0U);
+  EXPECT_EQ(tlm.sampleAgeMs, SystemMonitor::SAMPLE_AGE_NONE);
+  EXPECT_EQ(tlm.monitoredCoreCount, 2U);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[0], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[1], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_FLOAT_EQ(tlm.ramUsedPercent, 0.0F);
+  EXPECT_EQ(tlm.fdCount, 0U);
+
+  // The first reading asked for under the new parameters: no memory value, no
+  // alert, and no core load yet, since the CPU domain has only its baseline.
+  ASSERT_TRUE(waitFinished(monitor));
+  monitor.telemetry();
+  EXPECT_EQ(tlm.sampleCount, 2U);
+  EXPECT_EQ(tlm.sampleValid, 1U);
+  EXPECT_NE(tlm.sampleAgeMs, SystemMonitor::SAMPLE_AGE_NONE);
+  EXPECT_EQ(tlm.warnCount, 0U);
+  EXPECT_EQ(tlm.critCount, 0U);
+  EXPECT_FLOAT_EQ(tlm.ramUsedPercent, 0.0F);
+  EXPECT_EQ(tlm.fdCount, 0U);
+  EXPECT_EQ(tlm.monitoredCoreCount, 2U);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[0], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[1], SystemMonitor::CORE_LOAD_UNREAD);
+
+  // The second has both loads.
+  ASSERT_TRUE(waitFinished(monitor));
+  monitor.telemetry();
+  EXPECT_EQ(tlm.sampleCount, 3U);
+  EXPECT_GE(tlm.coreLoad[0], 0.0F);
+  EXPECT_LE(tlm.coreLoad[0], 100.0F);
+  EXPECT_GE(tlm.coreLoad[1], 0.0F);
+  EXPECT_LE(tlm.coreLoad[1], 100.0F);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[2], 0.0F);
+  EXPECT_EQ(tlm.critCount, 0U);
+}
+
+/**
+ * @test A request still out at a reload: its reading is dropped when it arrives, and the
+ *       next request is made under the new parameters. The collector is started after
+ *       the reload, so the request is certain to be out when the reload is made.
+ */
+TEST(SystemMonitor, ReloadDropsTheReadingOfARequestStillOut) {
+  SystemMonitor monitor;
+  monitor.setInstanceIndex(0);
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  monitor.setConfig(cfg);
+
+  monitor.telemetry(); // Asks for a memory reading; no collector yet to take it.
+
+  SystemMonitorTunableParams params = quietParams();
+  params.memRamWarnPercent = 0.0F; // Memory is off: these must not fire.
+  params.memRamCritPercent = 0.0F;
+  ASSERT_EQ(reload(monitor, params), TprmIngest::LOADED);
+
+  monitor.telemetry(); // The old request is out: nothing to check, nothing new to ask.
+  EXPECT_EQ(monitor.lateCount(), 1U);
+  EXPECT_FALSE(monitor.sampleValid());
+
+  ASSERT_EQ(monitor.init(), 0); // The collector starts and takes the old request.
+  ASSERT_TRUE(waitFinished(monitor));
+  monitor.telemetry();
+  const SysMonHealthTlm& tlm = health(monitor);
+  EXPECT_EQ(tlm.sampleCount, 0U);
+  EXPECT_EQ(tlm.critCount, 0U);
+  EXPECT_EQ(tlm.sampleValid, 0U);
+  EXPECT_EQ(tlm.sampleAgeMs, SystemMonitor::SAMPLE_AGE_NONE);
+  EXPECT_FLOAT_EQ(tlm.ramUsedPercent, 0.0F);
+
+  ASSERT_TRUE(waitFinished(monitor));
+  monitor.telemetry();
+  EXPECT_EQ(tlm.sampleCount, 1U);
+  EXPECT_EQ(tlm.sampleValid, 1U);
+  EXPECT_EQ(tlm.warnCount, 0U);
+  EXPECT_EQ(tlm.critCount, 0U);
+  EXPECT_FLOAT_EQ(tlm.ramUsedPercent, 0.0F);
+  EXPECT_EQ(monitor.lateCount(), 1U);
+}
+
+/**
+ * @test A reload that changes the number and order of the cores never posts a load under
+ *       another core's position. A core index no host has marks a position: it reads
+ *       as not read, and the cores beside it keep theirs.
+ */
+TEST(SystemMonitor, ReloadThatReordersCoresKeepsEachLoadWithItsCore) {
+  constexpr std::uint16_t NO_SUCH_CORE = 60000;
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.cpu.enabled = true;
+  cfg.cpu.monitoredCores[0] = 0;
+  cfg.cpu.monitoredCores[1] = NO_SUCH_CORE;
+  cfg.cpu.monitoredCoreCount = 2;
+  ASSERT_TRUE(start(monitor, cfg));
+
+  ASSERT_TRUE(passUntilSamples(monitor, 2)); // The first CPU reading is the baseline.
+  const SysMonHealthTlm& tlm = health(monitor);
+  EXPECT_EQ(tlm.monitoredCoreCount, 2U);
+  EXPECT_GE(tlm.coreLoad[0], 0.0F);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[1], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_FLOAT_EQ(monitor.lastCpuLoad(1), SystemMonitor::CORE_LOAD_UNREAD);
+  ASSERT_TRUE(waitFinished(monitor)); // A reading in the old order nobody has taken.
+
+  SystemMonitorTunableParams params = quietParams();
+  params.cpuEnabled = 1;
+  params.monitoredCores[0] = NO_SUCH_CORE;
+  params.monitoredCores[1] = 0;
+  params.monitoredCores[2] = 0;
+  params.monitoredCoreCount = 3;
+  ASSERT_EQ(reload(monitor, params), TprmIngest::LOADED);
+
+  monitor.telemetry();
+  EXPECT_EQ(tlm.sampleCount, 2U);
+  EXPECT_EQ(tlm.sampleValid, 0U);
+  EXPECT_EQ(tlm.monitoredCoreCount, 3U);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[0], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[1], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[2], SystemMonitor::CORE_LOAD_UNREAD);
+
+  // The CPU domain stayed on, so the first reading in the new order has its loads.
+  ASSERT_TRUE(waitFinished(monitor));
+  monitor.telemetry();
+  EXPECT_EQ(tlm.sampleCount, 3U);
+  EXPECT_EQ(tlm.sampleValid, 1U);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[0], SystemMonitor::CORE_LOAD_UNREAD);
+  EXPECT_GE(tlm.coreLoad[1], 0.0F);
+  EXPECT_GE(tlm.coreLoad[2], 0.0F);
+  EXPECT_FLOAT_EQ(tlm.coreLoad[3], 0.0F);
+}
+
+/** @test The CPU domain switched off and on again starts from a baseline of its own. */
+TEST(SystemMonitor, CpuDomainSwitchedOffAndOnStartsFromANewBaseline) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.cpu.enabled = true;
+  cfg.cpu.monitoredCores[0] = 0;
+  cfg.cpu.monitoredCoreCount = 1;
+  ASSERT_TRUE(start(monitor, cfg));
+  ASSERT_TRUE(passUntilSamples(monitor, 2));
+  EXPECT_GE(monitor.lastCpuLoad(0), 0.0F);
+
+  ASSERT_EQ(reload(monitor, quietParams()), TprmIngest::LOADED); // CPU off.
+  ASSERT_TRUE(passUntilSamples(monitor, 3));
+  EXPECT_EQ(health(monitor).monitoredCoreCount, 0U);
+
+  SystemMonitorTunableParams params = quietParams();
+  params.cpuEnabled = 1;
+  params.monitoredCores[0] = 0;
+  params.monitoredCoreCount = 1;
+  ASSERT_EQ(reload(monitor, params), TprmIngest::LOADED);
+
+  // Its first reading would otherwise be a delta over the time the domain was off.
+  ASSERT_TRUE(passUntilSamples(monitor, 4));
+  EXPECT_FLOAT_EQ(health(monitor).coreLoad[0], SystemMonitor::CORE_LOAD_UNREAD);
+  ASSERT_TRUE(passUntilSamples(monitor, 5));
+  EXPECT_GE(health(monitor).coreLoad[0], 0.0F);
+}
+
+/** @test setConfig() after init() is a configuration change too: the reading in hand is dropped. */
+TEST(SystemMonitor, SetConfigAfterInitDropsTheReadingInHand) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  ASSERT_TRUE(start(monitor, cfg));
+  monitor.telemetry();
+  ASSERT_TRUE(waitFinished(monitor));
+
+  SystemMonitorConfig off = quietConfig();
+  off.memory.ramUsedCritPercent = 0.0F; // Memory is off: this must not fire.
+  monitor.lock();
+  monitor.setConfig(off);
+  monitor.unlock();
+
+  monitor.telemetry();
+  EXPECT_EQ(health(monitor).sampleCount, 0U);
+  EXPECT_EQ(health(monitor).critCount, 0U);
+  EXPECT_EQ(health(monitor).sampleValid, 0U);
+
+  ASSERT_TRUE(waitFinished(monitor));
+  monitor.telemetry();
+  EXPECT_EQ(health(monitor).sampleCount, 1U);
+  EXPECT_EQ(health(monitor).critCount, 0U);
+  EXPECT_FLOAT_EQ(health(monitor).ramUsedPercent, 0.0F);
+}
+
+/** @test A reload that is refused, or finds no file, leaves the parameters and what is published.
+ */
+TEST(SystemMonitor, RefusedReloadLeavesTheReadingsAndAlertsAsTheyWere) {
+  SystemMonitor monitor;
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.memory.enabled = true;
+  cfg.memory.ramUsedWarnPercent = 0.0F; // A warning for each reading checked.
+  ASSERT_TRUE(start(monitor, cfg));
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  ASSERT_TRUE(waitFinished(monitor));
+
+  EXPECT_EQ(reload(monitor, quietParams(), true), TprmIngest::REJECTED);
+  const auto EMPTY =
+      std::filesystem::temp_directory_path() / ("sysmon_empty_" + std::to_string(getpid()));
+  std::filesystem::create_directories(EMPTY);
+  EXPECT_EQ(monitor.loadTprm(EMPTY), TprmIngest::DEFAULTS);
+  std::filesystem::remove_all(EMPTY);
+  EXPECT_TRUE(monitor.config().memory.enabled);
+
+  // The reading that was out is taken and checked under the parameters that stand.
+  monitor.telemetry();
+  const SysMonHealthTlm& tlm = health(monitor);
+  EXPECT_EQ(tlm.sampleCount, 2U);
+  EXPECT_EQ(tlm.warnCount, 2U);
+  EXPECT_EQ(tlm.sampleValid, 1U);
+  EXPECT_GT(tlm.ramUsedPercent, 0.0F);
+}
+
+/* ----------------------------- Boot Reset ----------------------------- */
+
+/**
+ * @test init(), reset(), init() with the CPU domain on: the collector started by the
+ *       first init() serves the second, and the monitor reads and stops. The sequence
+ *       without a pass is the one to run with leak detection on (it allocates nothing).
+ */
+TEST(SystemMonitor, SecondInitAfterResetKeepsTheOneCollector) {
+  SystemMonitorConfig cfg = quietConfig();
+  cfg.cpu.enabled = true;
+  cfg.cpu.monitoredCores[0] = 0;
+  cfg.cpu.monitoredCoreCount = 1;
+  {
+    SystemMonitor boot;
+    ASSERT_TRUE(start(boot, cfg));
+    boot.reset();
+    ASSERT_EQ(boot.init(), 0);
+  }
+
+  SystemMonitor monitor;
+  ASSERT_TRUE(start(monitor, cfg));
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  monitor.reset();
+  ASSERT_EQ(monitor.init(), 0);
+
+  ASSERT_TRUE(passUntilSamples(monitor, 3));
+  EXPECT_GE(health(monitor).coreLoad[0], 0.0F);
 }
 
 /** @test A reading carries the load of each monitored core. */
@@ -342,11 +753,17 @@ TEST(SystemMonitor, TelemetryCpuLoad) {
   cfg.cpu.monitoredCoreCount = 1;
   ASSERT_TRUE(start(monitor, cfg));
 
+  // The first CPU reading is the baseline; the second has the load.
+  ASSERT_TRUE(passUntilSamples(monitor, 1));
+  EXPECT_FLOAT_EQ(monitor.lastCpuLoad(0), SystemMonitor::CORE_LOAD_UNREAD);
   ASSERT_TRUE(passUntilSamples(monitor, 2));
 
   const float LOAD = monitor.lastCpuLoad(0);
   EXPECT_GE(LOAD, 0.0F);
   EXPECT_LE(LOAD, 100.0F);
+  EXPECT_EQ(health(monitor).monitoredCoreCount, 1U);
+  EXPECT_FLOAT_EQ(health(monitor).coreLoad[0], LOAD);
+  EXPECT_FLOAT_EQ(health(monitor).coreLoad[1], 0.0F);
 }
 
 /** @test A reading carries RAM utilization and the open descriptor count. */
@@ -444,10 +861,11 @@ TEST(SystemMonitor, NoAlertsWithHighThresholds) {
 
 /* ----------------------------- Accessor Tests ----------------------------- */
 
-/** @test lastCpuLoad out of bounds returns 0. */
+/** @test lastCpuLoad out of bounds returns 0; a core with no reading is "not read". */
 TEST(SystemMonitor, CpuLoadOutOfBounds) {
   system_core::support::SystemMonitor monitor;
 
+  EXPECT_FLOAT_EQ(monitor.lastCpuLoad(0), SystemMonitor::CORE_LOAD_UNREAD);
   EXPECT_FLOAT_EQ(monitor.lastCpuLoad(999), 0.0F);
   EXPECT_FLOAT_EQ(monitor.lastCpuLoad(system_core::support::MAX_MONITORED_CORES), 0.0F);
 }
