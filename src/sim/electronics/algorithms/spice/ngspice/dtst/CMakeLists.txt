@@ -10,8 +10,10 @@ include(apex/All)
 # Test Sources
 # ------------------------------------------------------------------------------
 
-set(DEV_TEST_SOURCES MosfetLevel1Verification_dTest.cpp MosfetLevel2Verification_dTest.cpp
-                     MosfetLevel3Verification_dTest.cpp MosfetChargeVerification_dTest.cpp
+set(DEV_TEST_SOURCES
+    MosfetLevel1Verification_dTest.cpp MosfetLevel2Verification_dTest.cpp
+    MosfetLevel3Verification_dTest.cpp MosfetBsim3Verification_dTest.cpp
+    MosfetChargeVerification_dTest.cpp
 )
 
 # ------------------------------------------------------------------------------

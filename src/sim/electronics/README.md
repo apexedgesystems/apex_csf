@@ -82,12 +82,12 @@ delegates simulation to the algorithms layer. Every model in `devices/`,
 
 ### devices/
 
-| Module                                       | Captures                                                     |
-| -------------------------------------------- | ------------------------------------------------------------ |
-| [linear](devices/linear/README.md)           | R / L / C primitives plus reactance / impedance helpers      |
-| [nonlinear](devices/nonlinear/README.md)     | Diodes, MOSFETs (binary switch through Level 3), JFETs, BJTs |
-| [composite](devices/composite/README.md)     | CMOS composite primitives (Inverter, NAND, NOR)              |
-| [descriptors](devices/descriptors/README.md) | Topology-only descriptors with no attached physics           |
+| Module                                       | Captures                                                   |
+| -------------------------------------------- | ---------------------------------------------------------- |
+| [linear](devices/linear/README.md)           | R / L / C primitives plus reactance / impedance helpers    |
+| [nonlinear](devices/nonlinear/README.md)     | Diodes, MOSFETs (binary switch through BSIM3), JFETs, BJTs |
+| [composite](devices/composite/README.md)     | CMOS composite primitives (Inverter, NAND, NOR)            |
+| [descriptors](devices/descriptors/README.md) | Topology-only descriptors with no attached physics         |
 
 #### MOSFET ladder
 
@@ -97,11 +97,12 @@ delegates simulation to the algorithms layer. Every model in `devices/`,
 | `MosfetLevel1.hpp`       | Shichman-Hodges 3-region             | General analog work                        |
 | `MosfetLevel2.hpp`       | SPICE Level 2, from a `LEVEL=2` card | A Level 2 card as it stands                |
 | `MosfetLevel3.hpp`       | SPICE Level 3, from a `LEVEL=3` card | A Level 3 card as it stands                |
+| `MosfetBsim3.hpp`        | BSIM3v3.3, from a `LEVEL=8` card     | Submicron devices, weak inversion          |
 
 The Intel 4004 grid's second level has two reduced MOSFET models of its own,
 `ReducedMosfetLevel2` and `ReducedMosfetBsim3`, in
 [chips/intel4004/grid/inc](chips/intel4004/README.md). They are neither the
-SPICE Level 2 model above nor BSIM3: they do not read SPICE model cards and
+SPICE Level 2 model nor the BSIM3 above: they do not read SPICE model cards and
 do not implement those models' parameter sets. They are not part of the
 device library.
 
