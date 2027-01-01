@@ -809,13 +809,32 @@ device has no check: `MOBMOD` outside 1 to 3, `M`, `NJ` or `MULU0` not
 positive, `PSCBE1` negative with `PSCBE2` positive, a channel doping at
 or below the intrinsic concentration, a device temperature or `TNOM` that is
 not a finite number of kelvins above zero, and a `CAPMOD` other than 3.
-Refused last is a device with a quantity that is not a finite number. The
-temperature laws leave the range of a double far below where they were
+
+Refused where it is not a finite number is a card value that a selection or
+a clamp would turn into a finite setting: `XPART`, which selects how the
+channel's charge divides; `CLC` and `CLE`, whose power is one at an exponent
+of zero; `VBM`, which bounds the body bias of the threshold's fit; the
+junction capacitances and potentials with their temperature coefficients
+(`CJ`, `CJSW`, `CJSWG`, `TCJ`, `TCJSW`, `TCJSWG`, `PB`, `PBSW`, `PBSWG`,
+`TPB`, `TPBSW`, `TPBSWG`); and `JS` and `JSW` where a junction has an area
+or a perimeter. A finite value on either side of such a selection is taken
+as the model takes it: a capacitance whose coefficient takes it below zero
+is none, a potential is held at 0.01 V, and a negative current density is
+none.
+
+Refused last is a device that keeps a quantity that is not a finite number.
+The temperature laws leave the range of a double far below where they were
 fitted: with `TNOM` and the device both at 15 K the square of the intrinsic
 concentration is zero and the built-in potential taken from it is not finite,
-so the card is refused, as it is at 4.2 K; at 77 K it is a device. A value of
-the card that is not finite, or a junction current density whose product
-with a diffusion's area is not, is refused the same way.
+so the card is refused, as it is at 4.2 K; at 77 K it is a device. A card
+value whose product with a width, a length or an area is not finite is
+refused the same way. Three kept quantities are voltages at which something
+sets in, and are positive infinity where it never does: the two at which a
+junction carries `IJTH`, on a card without `IJTH`, and the drain voltage
+past saturation at which the substrate current or its body effect leaves
+its floor, on a card with neither. A card value the device does not take is
+not examined: `JS` and `JSW` of a junction without an area or a perimeter,
+which carries the model's own 1e-14 A, may be any value.
 
 ### BJT family
 

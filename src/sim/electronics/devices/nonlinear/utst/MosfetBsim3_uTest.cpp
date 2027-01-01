@@ -959,6 +959,180 @@ TEST(MosfetBsim3Test, PrepareRefusesADeviceWithAQuantityThatIsNotFinite) {
 }
 
 /**
+ * @test A card value that a comparison or a clamp would turn into a finite setting is
+ *       refused while it still shows that it is not a finite number, and the device is
+ *       left alone: XPART, which selects how the channel's charge divides; the three
+ *       junction capacitances and their temperature coefficients, which a fall past
+ *       nothing takes to zero; the junction potentials and their falls, which are held at
+ *       0.01 V from below; CLC and CLE, whose power is one at an exponent of zero; VBM,
+ *       which bounds the body bias of the threshold's fit; and JS and JSW, which are
+ *       taken as zero when negative, where a junction takes them. Beside each, finite
+ *       values on the two sides of the selection are taken and give the model's setting
+ *       for them.
+ */
+TEST(MosfetBsim3Test, PrepareRefusesAnInputASelectionWouldHide) {
+  const double NOT_A_NUMBER = std::numeric_limits<double>::quiet_NaN();
+  const double INFINITE = std::numeric_limits<double>::infinity();
+  const auto REFUSED = [](const MosfetBsim3Model& card, const MosfetBsim3Instance& instance) {
+    MosfetBsim3Device device;
+    device.leff = -1.0;
+    const bool TAKEN = MosfetBsim3::prepare(card, instance, device);
+    return !TAKEN && device.leff == -1.0;
+  };
+  // A drain diffusion all along the gate and a source diffusion that goes round, at the
+  // card's nominal temperature and 49.85 K above it.
+  const MosfetBsim3Instance COOL = SHORT_WITH_DIFFUSIONS;
+  MosfetBsim3Instance warm = SHORT_WITH_DIFFUSIONS;
+  warm.temp = 350.0;
+  const double WARMER = 350.0 - chargeCard().tnom;
+
+  // How the channel's charge divides.
+  for (const double XPART : {NOT_A_NUMBER, INFINITE, -INFINITE}) {
+    MosfetBsim3Model card = chargeCard();
+    card.xpart = XPART;
+    EXPECT_TRUE(REFUSED(card, COOL)) << "XPART " << XPART;
+  }
+  struct Division {
+    double xpart;
+    bool channel;
+    int partition;
+  };
+  for (const Division& at : {Division{-1.0, false, 0}, Division{0.0, true, 0},
+                             Division{std::nextafter(0.5, 0.0), true, 0}, Division{0.5, true, 1},
+                             Division{std::nextafter(0.5, 1.0), true, 2}, Division{1.0, true, 2}}) {
+    MosfetBsim3Model card = chargeCard();
+    card.xpart = at.xpart;
+    const MosfetBsim3Device DEVICE = prepared(card, COOL);
+    EXPECT_EQ(DEVICE.cv.channel, at.channel) << at.xpart;
+    EXPECT_EQ(DEVICE.cv.partition, at.partition) << at.xpart;
+  }
+
+  // The junction capacitances, their potentials, and what moves each with temperature.
+  for (const double BAD : {NOT_A_NUMBER, INFINITE, -INFINITE}) {
+    for (double MosfetBsim3Model::* const FIELD :
+         {&MosfetBsim3Model::cj, &MosfetBsim3Model::cjsw, &MosfetBsim3Model::tcj,
+          &MosfetBsim3Model::tcjsw, &MosfetBsim3Model::tcjswg, &MosfetBsim3Model::pb,
+          &MosfetBsim3Model::pbsw, &MosfetBsim3Model::tpb, &MosfetBsim3Model::tpbsw,
+          &MosfetBsim3Model::tpbswg}) {
+      MosfetBsim3Model card = chargeCard();
+      card.*FIELD = BAD;
+      EXPECT_TRUE(REFUSED(card, COOL)) << BAD << " at TNOM";
+      EXPECT_TRUE(REFUSED(card, warm)) << BAD << " at 350 K";
+    }
+    for (std::optional<double> MosfetBsim3Model::* const FIELD :
+         {&MosfetBsim3Model::cjswg, &MosfetBsim3Model::pbswg}) {
+      MosfetBsim3Model card = chargeCard();
+      card.*FIELD = BAD;
+      EXPECT_TRUE(REFUSED(card, COOL)) << BAD << " at TNOM";
+      EXPECT_TRUE(REFUSED(card, warm)) << BAD << " at 350 K";
+    }
+  }
+  // A capacitance that is not a number under a coefficient that takes it to nothing.
+  MosfetBsim3Model card = chargeCard();
+  card.cj = NOT_A_NUMBER;
+  card.tcj = -0.03;
+  EXPECT_TRUE(REFUSED(card, warm)) << "CJ not a number, fallen to nothing";
+  card = chargeCard();
+  card.cjsw = NOT_A_NUMBER;
+  card.tcjsw = -0.03;
+  EXPECT_TRUE(REFUSED(card, warm)) << "CJSW not a number, fallen to nothing";
+  card = chargeCard();
+  card.cjswg = NOT_A_NUMBER;
+  card.tcjswg = -0.03;
+  EXPECT_TRUE(REFUSED(card, warm)) << "CJSWG not a number, fallen to nothing";
+
+  // Finite coefficients on the two sides of that: the capacitance less a half, and none.
+  card = chargeCard();
+  card.tcj = 0.0;
+  card.tcjsw = 0.0;
+  card.tcjswg = 0.0;
+  const MosfetBsim3Device PLAIN = prepared(card, warm);
+  EXPECT_GT(PLAIN.cv.drain.bottom, 0.0);
+  EXPECT_GT(PLAIN.cv.source.sidewall, 0.0);
+  EXPECT_GT(PLAIN.cv.drain.gateSidewall, 0.0);
+  EXPECT_EQ(PLAIN.cv.drain.sidewall, 0.0);
+  card.tcj = -0.01;
+  card.tcjsw = -0.01;
+  card.tcjswg = -0.01;
+  const MosfetBsim3Device LESS = prepared(card, warm);
+  const double KEPT = 1.0 - 0.01 * WARMER;
+  EXPECT_NEAR(LESS.cv.drain.bottom, KEPT * PLAIN.cv.drain.bottom, 1e-12 * PLAIN.cv.drain.bottom);
+  EXPECT_NEAR(LESS.cv.source.sidewall, KEPT * PLAIN.cv.source.sidewall,
+              1e-12 * PLAIN.cv.source.sidewall);
+  EXPECT_NEAR(LESS.cv.drain.gateSidewall, KEPT * PLAIN.cv.drain.gateSidewall,
+              1e-12 * PLAIN.cv.drain.gateSidewall);
+  card.tcj = -0.03;
+  card.tcjsw = -0.03;
+  card.tcjswg = -0.03;
+  const MosfetBsim3Device NONE = prepared(card, warm);
+  for (const double FARADS :
+       {NONE.cv.drain.bottom, NONE.cv.drain.gateSidewall, NONE.cv.source.bottom,
+        NONE.cv.source.sidewall, NONE.cv.source.gateSidewall}) {
+    EXPECT_EQ(FARADS, 0.0);
+  }
+
+  // A potential that has fallen with temperature, and one held at 0.01 V.
+  card = chargeCard();
+  card.pb = 1.0;
+  card.tpb = 0.01;
+  card.tpbsw = 1.0;
+  const MosfetBsim3Device FALLEN = prepared(card, warm);
+  EXPECT_NEAR(FALLEN.cv.pb, 1.0 - 0.01 * WARMER, 1e-12);
+  EXPECT_EQ(FALLEN.cv.pbsw, 0.01);
+
+  // The bulk charge factor's length and exponent.
+  struct Power {
+    double clc;
+    double cle;
+  };
+  for (const Power& at :
+       {Power{NOT_A_NUMBER, 0.0}, Power{INFINITE, -1.0}, Power{INFINITE, 0.0},
+        Power{0.1e-6, NOT_A_NUMBER}, Power{0.1e-6, INFINITE}, Power{0.1e-6, -INFINITE}}) {
+    card = chargeCard();
+    card.clc = {at.clc};
+    card.cle = {at.cle};
+    EXPECT_TRUE(REFUSED(card, COOL)) << "CLC " << at.clc << ", CLE " << at.cle;
+  }
+  card = chargeCard();
+  card.cle = {0.0};
+  EXPECT_EQ(prepared(card, COOL).cv.abulkFactor, 2.0);
+
+  // The bound of the threshold's fit, with both body coefficients on the card.
+  for (const double VBM : {NOT_A_NUMBER, INFINITE, -INFINITE}) {
+    card = chargeCard();
+    card.k1.value = 0.5;
+    card.k2.value = -0.02;
+    card.vbm = {VBM};
+    EXPECT_TRUE(REFUSED(card, COOL)) << "VBM " << VBM;
+  }
+  card = chargeCard();
+  card.k1.value = 0.5;
+  card.k2.value = -0.02;
+  EXPECT_EQ(prepared(card, COOL).vbsc, -30.0);
+  card.vbm = {-40.0};
+  EXPECT_EQ(prepared(card, COOL).vbsc, -40.0);
+
+  // The current densities of a junction that has an area or a perimeter. A junction
+  // without either carries the model's own current, and does not take them.
+  for (double MosfetBsim3Model::* const FIELD : {&MosfetBsim3Model::js, &MosfetBsim3Model::jsw}) {
+    for (const double BAD : {NOT_A_NUMBER, INFINITE, -INFINITE}) {
+      card = chargeCard();
+      card.*FIELD = BAD;
+      EXPECT_TRUE(REFUSED(card, COOL)) << "a current density " << BAD;
+      const MosfetBsim3Device BARE = prepared(card, SHORT);
+      EXPECT_EQ(BARE.isDrain, 1.0e-14) << BAD;
+      EXPECT_EQ(BARE.isSource, 1.0e-14) << BAD;
+    }
+  }
+  card = chargeCard();
+  card.js = -1.0e-4;
+  card.jsw = -1.0e-10;
+  const MosfetBsim3Device NEGATIVE = prepared(card, COOL);
+  EXPECT_EQ(NEGATIVE.isDrain, 0.0);
+  EXPECT_EQ(NEGATIVE.isSource, 0.0);
+}
+
+/**
  * @test At any temperature a card is refused or gives a device whose currents and
  *       derivatives are finite: TNOM and the device together from 4.2 K, where the
  *       temperature laws are far outside what they were fitted to, to 1e8 K, and one of

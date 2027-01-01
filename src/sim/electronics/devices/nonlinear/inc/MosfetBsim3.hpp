@@ -346,7 +346,8 @@ struct MosfetBsim3Device {
   double invScbeFloor = 0.0;   ///< One over the Early voltage it has there (1/V).
   double pscbe2OverLeff = 0.0; ///< PSCBE2 / Leff (1/V).
   double pastOnset = 0.0;      ///< Smallest drain voltage past saturation at which the substrate
-                               ///< current or its body effect leaves its floor (V).
+                               ///< current or its body effect leaves its floor (V). Positive
+                               ///< infinity on a card with neither.
 
   bool substrate = false;   ///< There is a substrate current.
   double impactRatio = 0.0; ///< (ALPHA0 + ALPHA1 Leff) / Leff (1/V).
@@ -358,7 +359,9 @@ struct MosfetBsim3Device {
   double isSource = 0.0; ///< Bulk-source saturation current (A).
   double isDrain = 0.0;  ///< Bulk-drain saturation current (A).
   double vjsm = 0.0;     ///< Bulk-source voltage at which the junction carries IJTH (V).
-  double vjdm = 0.0;     ///< Bulk-drain voltage at which the junction carries IJTH (V).
+                         ///< Positive infinity without IJTH or without a saturation current.
+  double vjdm = 0.0;     ///< Bulk-drain voltage at which the junction carries IJTH (V). Positive
+                         ///< infinity the same way.
   double isEvjsm = 0.0;  ///< Bulk-source saturation current times exp(vjsm / nvtm) (A).
   double isEvjdm = 0.0;  ///< Bulk-drain saturation current times exp(vjdm / nvtm) (A).
 
@@ -422,12 +425,21 @@ struct MosfetBsim3 {
    *         that is not a finite number of kelvins above zero. Of the charge:
    *         CLC negative and a length or width of the charge not positive
    *         after its offsets, as the model refuses them, and a CAPMOD other
-   *         than 3. Refused last, a device with a quantity that is not a
-   *         finite number: a temperature at which the laws leave the range
-   *         of a double (TNOM and the device at 15 K), or a value of the
-   *         card that does so times a width, a length or an area. An IJTH
-   *         that is not a number is refused with the negative ones.
-   *         `device` is then not written.
+   *         than 3. An IJTH that is not a number is refused with the negative
+   *         ones. Refused where it is not a finite number, a card value that
+   *         a selection or a clamp would turn into a finite setting: XPART,
+   *         CLC, CLE, VBM, the junction capacitances and potentials with
+   *         their temperature coefficients (CJ, CJSW, CJSWG, TCJ, TCJSW,
+   *         TCJSWG, PB, PBSW, PBSWG, TPB, TPBSW, TPBSWG), and JS and JSW
+   *         where a junction has an area or a perimeter. Refused last, a
+   *         device that keeps a quantity that is not a finite number: a
+   *         temperature at which the laws leave the range of a double (TNOM
+   *         and the device at 15 K), or a value of the card that does so
+   *         times a width, a length or an area. Three kept quantities are
+   *         voltages at which something sets in, and are positive infinity
+   *         where it never does (`vjsm`, `vjdm`, `pastOnset`): those are
+   *         tested for being a number. A card value the device does not take
+   *         is not examined. `device` is then not written.
    *
    * @note RT-safe (no allocations, pure math).
    */
@@ -612,6 +624,13 @@ struct MosfetBsim3 {
       return false;
     }
     if (PSCBE2 > 0.0 && PSCBE1 < 0.0) {
+      return false;
+    }
+    // A comparison takes a value that is not a number for one of its sides,
+    // and a clamp takes an infinite one for its bound: a value that is
+    // selected on or clamped below is refused first, while it still shows
+    // what it is. VBM bounds the body bias of the threshold's fit.
+    if (!std::isfinite(vbm)) {
       return false;
     }
 
@@ -820,12 +839,16 @@ struct MosfetBsim3 {
     // The junctions: a saturation current from the diffusion's area and
     // perimeter, and the voltage at which each carries IJTH.
     d.nvtm = VTM * model.nj;
-    d.isSource = ((instance.as <= 0.0) && (instance.ps <= 0.0))
-                     ? 1.0e-14
-                     : instance.as * js + instance.ps * jsw;
-    d.isDrain = ((instance.ad <= 0.0) && (instance.pd <= 0.0))
-                    ? 1.0e-14
-                    : instance.ad * js + instance.pd * jsw;
+    const bool SOURCE_SIZED = !((instance.as <= 0.0) && (instance.ps <= 0.0));
+    const bool DRAIN_SIZED = !((instance.ad <= 0.0) && (instance.pd <= 0.0));
+    // A negative current density is taken as none. One that is not finite is
+    // refused where a junction takes it: a junction without an area or a
+    // perimeter carries the model's own current and takes neither.
+    if ((SOURCE_SIZED || DRAIN_SIZED) && !(std::isfinite(model.js) && std::isfinite(model.jsw))) {
+      return false;
+    }
+    d.isSource = SOURCE_SIZED ? instance.as * js + instance.ps * jsw : 1.0e-14;
+    d.isDrain = DRAIN_SIZED ? instance.ad * js + instance.pd * jsw : 1.0e-14;
     d.vjsm = std::numeric_limits<double>::infinity();
     d.vjdm = std::numeric_limits<double>::infinity();
     if ((d.isSource > 0.0) && (model.ijth > 0.0)) {
@@ -840,8 +863,12 @@ struct MosfetBsim3 {
     // What the device stores. The channel's charge has a flat-band voltage
     // of its own: the threshold at no bias with a long channel's body terms
     // taken out of it.
+    // XPART selects how the channel's charge divides, and the power of CLC
+    // is one at an exponent of zero whatever CLC is: neither shows a value
+    // that is not finite in what is kept.
     const double CLC = SIZED(model.clc);
-    if (CLC < 0.0) {
+    const double CLE = SIZED(model.cle);
+    if (CLC < 0.0 || !std::isfinite(CLC) || !std::isfinite(CLE) || !std::isfinite(model.xpart)) {
       return false;
     }
     MosfetBsim3ChargeDevice& c = d.cv;
@@ -869,7 +896,7 @@ struct MosfetBsim3 {
       c.surfaceScale = MOIN * VTM * K1OX * K1OX;
       c.surfaceRoot = K1OX * SQRT_PHI;
     }
-    c.abulkFactor = 1.0 + std::pow(CLC / LEFF_CV, SIZED(model.cle));
+    c.abulkFactor = 1.0 + std::pow(CLC / LEFF_CV, CLE);
 
     // Overlaps: the card's per width, or the charge's length offset (or a
     // share of the junction depth) under the oxide; the fringe is added.
@@ -892,6 +919,16 @@ struct MosfetBsim3 {
     // Junction capacitances at temperature. Of a diffusion's perimeter the
     // channel's width lies along the gate; a perimeter shorter than the
     // width is all along the gate.
+    // A capacitance that has fallen past nothing is none, and a potential is
+    // held at 0.01 V from below: the values that go into either are refused
+    // where they are not finite, before the fall or the hold can take them.
+    const double CJSWG_CARD = model.cjswg.value_or(model.cjsw);
+    const double PBSWG_CARD = model.pbswg.value_or(model.pbsw);
+    if (!MosfetSpicePhysics::allFinite({model.cj, model.cjsw, CJSWG_CARD, model.tcj, model.tcjsw,
+                                        model.tcjswg, model.pb, model.pbsw, PBSWG_CARD, model.tpb,
+                                        model.tpbsw, model.tpbswg})) {
+      return false;
+    }
     const double WARMER = TEMP - TNOM;
     const auto AT_TEMP = [WARMER](double capacitance, double coefficient) {
       const double RISE_OF = coefficient * WARMER;
@@ -899,7 +936,7 @@ struct MosfetBsim3 {
     };
     const double CJ = AT_TEMP(model.cj, model.tcj);
     const double CJSW = AT_TEMP(model.cjsw, model.tcjsw);
-    const double CJSWG = AT_TEMP(model.cjswg.value_or(model.cjsw), model.tcjswg);
+    const double CJSWG = AT_TEMP(CJSWG_CARD, model.tcjswg);
     const auto JUNCTION_CAPS = [CJ, CJSW, CJSWG, WEFF](double area, double perimeter) {
       MosfetBsim3JunctionCaps caps;
       caps.bottom = CJ * area;
@@ -915,17 +952,19 @@ struct MosfetBsim3 {
     c.source = JUNCTION_CAPS(instance.as, instance.ps);
     c.pb = std::max(model.pb - model.tpb * WARMER, 0.01);
     c.pbsw = std::max(model.pbsw - model.tpbsw * WARMER, 0.01);
-    c.pbswg = std::max(model.pbswg.value_or(model.pbsw) - model.tpbswg * WARMER, 0.01);
+    c.pbswg = std::max(PBSWG_CARD - model.tpbswg * WARMER, 0.01);
     c.mj = model.mj;
     c.mjsw = model.mjsw;
     c.mjswg = model.mjswg.value_or(model.mjsw);
 
     d.atZeroBody = body(0.0, d);
-    // A device is given out only with every quantity a finite number. The
-    // temperature laws leave the range of a double far from where they were
-    // fitted (at 15 K the square of the intrinsic concentration is zero, and
-    // the built-in potential taken from it is not finite), and a card's value
-    // times a width, a length or an area can do the same.
+    // A device is given out only with every quantity it keeps a finite
+    // number, but for the three voltages that are infinite where nothing
+    // sets in. The temperature laws leave the range of a double far from
+    // where they were fitted (at 15 K the square of the intrinsic
+    // concentration is zero, and the built-in potential taken from it is not
+    // finite), and a card's value times a width, a length or an area can do
+    // the same.
     if (!everyQuantityFinite(d)) {
       return false;
     }
@@ -2146,11 +2185,12 @@ struct MosfetBsim3 {
   }
 
 private:
-  /// Whether every quantity of a prepared device is a finite number: the
+  /// Whether every quantity a prepared device keeps is a finite number: the
   /// device's own, what it stores and its body terms at no body bias. Three
-  /// are voltages at which something sets in, and are infinite where it
-  /// never does: a junction's without IJTH and the substrate current's
-  /// without its terms. They are tested for being a number.
+  /// are voltages at which something sets in, and are positive infinity
+  /// where it never does: `vjsm` and `vjdm`, a junction's without IJTH or
+  /// without a saturation current, and `pastOnset`, the substrate current's
+  /// without its terms. Those three are tested for being a number.
   [[nodiscard]] static bool everyQuantityFinite(const MosfetBsim3Device& d) noexcept {
     const MosfetBsim3ChargeDevice& c = d.cv;
     const MosfetBsim3Body& b = d.atZeroBody;
