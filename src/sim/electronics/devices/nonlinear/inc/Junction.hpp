@@ -51,6 +51,31 @@ struct JunctionPoint {
   double conductance = 0.0; ///< dI/dV (S).
 };
 
+/* ----------------------------- JunctionDepletion ----------------------------- */
+
+/**
+ * @brief The shape of a graded junction's depletion charge: what
+ *        Junction::depletion() reads besides the voltage.
+ *
+ * With CJ the zero-bias capacitance, the capacitance is
+ * `CJ (1 - v / potential)^-grading` below `straightFrom` and continues from
+ * there along a straight line.
+ */
+struct JunctionDepletion {
+  double potential = 0.0;    ///< Junction potential (V).
+  double grading = 0.0;      ///< Grading coefficient, below 1.
+  double straightFrom = 0.0; ///< FC times the potential: the capacitance is straight above (V).
+  double f1 = 0.0;           ///< Depletion charge at straightFrom, per farad of CJ (V).
+  double f2 = 0.0;           ///< (1 - FC)^(1 + grading).
+  double f3 = 0.0;           ///< 1 - FC (1 + grading).
+};
+
+/// A depletion charge and its capacitance, both per farad of zero-bias capacitance.
+struct JunctionStored {
+  double volts = 0.0; ///< Charge per farad of CJ (V).
+  double ratio = 0.0; ///< Capacitance as a multiple of CJ.
+};
+
 /* ----------------------------- Junction ----------------------------- */
 
 /**
@@ -266,6 +291,17 @@ struct Junction {
    * operating point, which grows only logarithmically with the proposed
    * step.
    *
+   * Two cases have no such voltage. Where the extrapolated current is not
+   * positive, which here is a step down of more than two thermal voltages
+   * that still ends above the critical voltage, the result is the critical
+   * voltage, and so lies below the proposal. Where the previous voltage
+   * is not positive there is no operating point on the exponential to
+   * extrapolate from, and the result is nVt * ln(vNew / nVt).
+   *
+   * A proposal at or below the critical voltage is returned as it is,
+   * however far it lies from the previous voltage: a step toward reverse
+   * bias is not limited.
+   *
    * @param vNew Junction voltage proposed by the linear solve (V).
    * @param vOld Junction voltage of the previous iteration (V).
    * @param nVt Ideality factor times thermal voltage (V).
@@ -283,6 +319,89 @@ struct Junction {
       return (ARG > 0.0) ? vOld + nVt * std::log(ARG) : vCrit;
     }
     return nVt * std::log(vNew / nVt);
+  }
+
+  /// An exponential and its slope.
+  struct Exponential {
+    double value = 0.0;
+    double slope = 0.0;
+  };
+
+  /**
+   * @brief limitedExp() and limitedExpSlope() of one argument from one call of exp.
+   * @param x Exponent (junction voltage over n*Vt).
+   * @note RT-safe.
+   */
+  [[nodiscard]] static Exponential exponential(double x) noexcept {
+    const double SLOPE = std::exp(std::min(x, EXP_LINEAR_FROM));
+    return {x <= EXP_LINEAR_FROM ? SLOPE : SLOPE * (1.0 + x - EXP_LINEAR_FROM), SLOPE};
+  }
+
+  /**
+   * @brief Limit a junction's step between two iterations as SPICE limits it.
+   *
+   * A step that ends above the critical voltage and is longer than two
+   * thermal voltages is taken in current: from a forward voltage, up by
+   * `vt (2 + ln(step / vt - 2))` or down by `vt (2 + ln(2 - step / vt))`;
+   * from a voltage that is not forward, to `vt ln(vNew / vt)`. Any other
+   * step that ends in reverse goes no further than to twice the previous
+   * voltage less a volt, or to a volt below the previous voltage's negative
+   * from a forward one.
+   *
+   * @param vNew Junction voltage proposed by the linear solve (V).
+   * @param vOld Junction voltage the junction was last evaluated at (V).
+   * @param vt Thermal voltage of the limiting, times the emission coefficient
+   *        where the device limits with it (V).
+   * @param vCritical Voltage above which a step is limited (V).
+   * @param limited Set where the result is not @p vNew; left alone otherwise.
+   * @return The voltage to evaluate at: @p vNew itself, bit for bit, when
+   *         the step is not limited.
+   * @note RT-safe.
+   */
+  [[nodiscard]] static double limitStep(double vNew, double vOld, double vt, double vCritical,
+                                        bool& limited) noexcept {
+    if (vNew > vCritical && std::abs(vNew - vOld) > vt + vt) {
+      limited = true;
+      if (vOld > 0.0) {
+        const double ARG = (vNew - vOld) / vt;
+        return ARG > 0.0 ? vOld + vt * (2.0 + std::log(ARG - 2.0))
+                         : vOld - vt * (2.0 + std::log(2.0 - ARG));
+      }
+      return vt * std::log(vNew / vt);
+    }
+    if (vNew < 0.0) {
+      const double FLOOR = vOld > 0.0 ? -vOld - 1.0 : 2.0 * vOld - 1.0;
+      if (vNew < FLOOR) {
+        limited = true;
+        return FLOOR;
+      }
+    }
+    return vNew;
+  }
+
+  /**
+   * @brief A graded junction's depletion charge and capacitance at a voltage.
+   *
+   * Below `straightFrom` the charge is that of the capacitance
+   * `(1 - v / potential)^-grading`; above, of the straight line that
+   * continues it with the same value and slope.
+   *
+   * @param v Junction voltage (V), positive forward.
+   * @param shape The junction's shape.
+   * @return Charge and capacitance per farad of zero-bias capacitance.
+   * @note RT-safe.
+   */
+  [[nodiscard]] static JunctionStored depletion(double v, const JunctionDepletion& shape) noexcept {
+    if (v < shape.straightFrom) {
+      const double ARG = 1.0 - v / shape.potential;
+      const double SARG = std::exp(-shape.grading * std::log(ARG));
+      return {shape.potential * (1.0 - ARG * SARG) / (1.0 - shape.grading), SARG};
+    }
+    return {shape.f1 + (shape.f3 * (v - shape.straightFrom) +
+                        (shape.grading / (shape.potential + shape.potential)) *
+                            (v * v - shape.straightFrom * shape.straightFrom)) /
+                           shape.f2,
+            (shape.f3 + shape.grading * v / shape.potential) / shape.f2};
   }
 };
 
