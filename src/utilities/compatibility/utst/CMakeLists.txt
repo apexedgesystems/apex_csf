@@ -33,3 +33,37 @@ apex_add_gtest(
   utilities
   compatibility
 )
+
+# ------------------------------------------------------------------------------
+# The concurrency shim at C++17
+#
+# Below C++20 waitEq() and the notify calls are the shim's own: a futex on a
+# 32-bit word, a spin on any other width, and a spin on every width without the
+# futex, where parkIfEq() is waitEq() too. The build's own standard compiles
+# none of that, so the shim's cases run again as C++17, with the futex and
+# without it.
+# ------------------------------------------------------------------------------
+
+foreach (_variant IN ITEMS Cpp17 Cpp17NoFutex)
+  set(_defs "")
+  if (_variant STREQUAL "Cpp17NoFutex")
+    set(_defs DEFS COMPAT_DISABLE_FUTEX)
+  endif ()
+  apex_add_gtest(
+    TARGET
+    TestUtilitiesCompatibility${_variant}
+    SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/compat_concurrency_uTest.cpp"
+    LINK
+    utilities_compatibility
+    ${_defs}
+    LABELS
+    utilities
+    compatibility
+    TEST_SUFFIX
+    .${_variant}
+    CXX_STANDARD
+    17
+    NO_PCH
+  )
+endforeach ()

@@ -53,6 +53,7 @@
 #include "src/system/core/components/action/apex/inc/ActionEngineConfig.hpp"
 #include "src/system/core/infrastructure/system_component/posix/inc/DataTarget.hpp"
 #include "src/utilities/concurrency/inc/Delegate.hpp"
+#include "src/utilities/compatibility/inc/compat_attributes.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -295,7 +296,8 @@ struct DataWatchpoint {
   std::uint16_t eventId{0};                               ///< Event ID fired on trigger.
   std::array<std::uint8_t, WATCH_VALUE_SIZE> threshold{}; ///< Comparison value.
   std::array<std::uint8_t, WATCH_VALUE_SIZE>
-      lastValue{};                      ///< Previous value (for CHANGED/DELTA/RATE).
+      lastValue{};                      ///< Last readable datum (for CHANGED and STALE).
+  std::uint8_t lastLen{0};              ///< Bytes of it kept in lastValue (0 = none yet).
   WatchAssessDelegate customAssess{};   ///< Custom predicate (CUSTOM mode).
   WatchComputeDelegate customCompute{}; ///< Custom compute (WatchFunction::CUSTOM).
   bool armed{false};                    ///< Active flag.
@@ -322,68 +324,209 @@ struct DataWatchpoint {
 namespace detail {
 
 /**
+ * @brief One value of type T from the front of a datum, as a double.
+ * @return The value; 0.0 for a datum shorter than T.
+ * @note RT-safe: O(1).
+ *
+ * The length is checked beside the read, where the width is the type's own,
+ * so the read stays inside the datum whatever path reached it.
+ */
+template <typename T>
+[[nodiscard]] inline double readAsDouble(const std::uint8_t* data, std::size_t dataLen) noexcept {
+  T value{};
+  if (dataLen >= sizeof(T)) {
+    std::memcpy(&value, data, sizeof(T));
+  }
+  return static_cast<double>(value);
+}
+
+/**
  * @brief Extract a double from raw bytes based on WatchDataType.
+ * @return The value; 0.0 for a datum shorter than the type. RAW reads one byte.
  * @note RT-safe: O(1).
  */
-[[nodiscard]] inline double extractDouble(const std::uint8_t* data, WatchDataType type) noexcept {
+[[nodiscard]] inline double extractDouble(const std::uint8_t* data, std::size_t dataLen,
+                                          WatchDataType type) noexcept {
   switch (type) {
-  case WatchDataType::UINT8: {
-    std::uint8_t v;
-    std::memcpy(&v, data, 1);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::UINT16: {
-    std::uint16_t v;
-    std::memcpy(&v, data, 2);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::UINT32: {
-    std::uint32_t v;
-    std::memcpy(&v, data, 4);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::UINT64: {
-    std::uint64_t v;
-    std::memcpy(&v, data, 8);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT8: {
-    std::int8_t v;
-    std::memcpy(&v, data, 1);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT16: {
-    std::int16_t v;
-    std::memcpy(&v, data, 2);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT32: {
-    std::int32_t v;
-    std::memcpy(&v, data, 4);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::INT64: {
-    std::int64_t v;
-    std::memcpy(&v, data, 8);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::FLOAT32: {
-    float v;
-    std::memcpy(&v, data, 4);
-    return static_cast<double>(v);
-  }
-  case WatchDataType::FLOAT64: {
-    double v;
-    std::memcpy(&v, data, 8);
-    return v;
-  }
+  case WatchDataType::UINT8:
   case WatchDataType::RAW:
-    return static_cast<double>(data[0]);
+    return readAsDouble<std::uint8_t>(data, dataLen);
+  case WatchDataType::UINT16:
+    return readAsDouble<std::uint16_t>(data, dataLen);
+  case WatchDataType::UINT32:
+    return readAsDouble<std::uint32_t>(data, dataLen);
+  case WatchDataType::UINT64:
+    return readAsDouble<std::uint64_t>(data, dataLen);
+  case WatchDataType::INT8:
+    return readAsDouble<std::int8_t>(data, dataLen);
+  case WatchDataType::INT16:
+    return readAsDouble<std::int16_t>(data, dataLen);
+  case WatchDataType::INT32:
+    return readAsDouble<std::int32_t>(data, dataLen);
+  case WatchDataType::INT64:
+    return readAsDouble<std::int64_t>(data, dataLen);
+  case WatchDataType::FLOAT32:
+    return readAsDouble<float>(data, dataLen);
+  case WatchDataType::FLOAT64:
+    return readAsDouble<double>(data, dataLen);
   }
   return 0.0;
 }
 
+/**
+ * @brief Bytes a byte-wise read takes from a datum.
+ * @param target Target whose byte length sets the read; 0 reads the datum as it is.
+ * @param dataLen Byte count available.
+ * @return The read's length, at most WATCH_VALUE_SIZE; 0 for a target that names
+ *         more bytes than the datum holds.
+ * @note RT-safe: O(1).
+ *
+ * The byte predicates (BIT_SET, BIT_CLEAR, CHANGED, RAW EQ and NE), the STALE
+ * function and the kept last value all read this many bytes. A zero is a
+ * refusal: the datum is not read, so no read leaves it.
+ */
+[[nodiscard]] inline std::size_t byteReadLen(const DataTarget& target,
+                                             std::size_t dataLen) noexcept {
+  // A target that names its length is the usual one, and one the datum covers.
+  const std::size_t LEN = COMPAT_LIKELY(target.byteLen != 0) ? target.byteLen : dataLen;
+  if (COMPAT_UNLIKELY(LEN > dataLen)) {
+    return 0;
+  }
+  return (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
+}
+
+/**
+ * @brief Whether a run's bits under a mask are all set, or all clear.
+ * @tparam AllSet True to ask for every masked bit set, false for none.
+ * @param value Bytes to test.
+ * @param mask Bits to look at, as many bytes.
+ * @param bytes Length of each; not 0.
+ * @return True if the masked bits are as asked in every byte.
+ * @note RT-safe: O(bytes).
+ *
+ * Eight bytes, the run that costs most byte by byte, are tested as one
+ * word. A shorter run is cheaper in the loop than in a choice of widths.
+ */
+template <bool AllSet>
+[[nodiscard]] inline bool maskedBitsAre(const std::uint8_t* value, const std::uint8_t* mask,
+                                        std::size_t bytes) noexcept {
+  if (bytes == sizeof(std::uint64_t)) {
+    std::uint64_t v = 0;
+    std::uint64_t m = 0;
+    std::memcpy(&v, value, sizeof(v));
+    std::memcpy(&m, mask, sizeof(m));
+    return (v & m) == (AllSet ? m : 0);
+  }
+  for (std::size_t i = 0; i < bytes; ++i) {
+    if ((value[i] & mask[i]) != (AllSet ? mask[i] : 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief Whether two runs of bytes are the same.
+ * @param a First run.
+ * @param b Second run.
+ * @param bytes Length of each.
+ * @return True if every byte matches.
+ * @note RT-safe: O(bytes).
+ *
+ * The runs the byte predicates read are a field's width as a rule. Those
+ * widths compare at a fixed size, which is one load a side; any other
+ * length goes to the library.
+ */
+[[nodiscard]] inline bool sameBytes(const std::uint8_t* a, const std::uint8_t* b,
+                                    std::size_t bytes) noexcept {
+  switch (bytes) {
+  case 1:
+    return *a == *b;
+  case 2:
+    return std::memcmp(a, b, 2) == 0;
+  case 4:
+    return std::memcmp(a, b, 4) == 0;
+  case 8:
+    return std::memcmp(a, b, 8) == 0;
+  default:
+    return std::memcmp(a, b, bytes) == 0;
+  }
+}
+
+/**
+ * @brief Copy a run of bytes, the usual field widths at a fixed size.
+ * @param dst Destination, at least `bytes` long.
+ * @param src Source.
+ * @param bytes Length to copy.
+ * @note RT-safe: O(bytes).
+ */
+inline void copyBytes(std::uint8_t* dst, const std::uint8_t* src, std::size_t bytes) noexcept {
+  switch (bytes) {
+  case 1:
+    *dst = *src;
+    break;
+  case 2:
+    std::memcpy(dst, src, 2);
+    break;
+  case 4:
+    std::memcpy(dst, src, 4);
+    break;
+  case 8:
+    std::memcpy(dst, src, 8);
+    break;
+  default:
+    std::memcpy(dst, src, bytes);
+    break;
+  }
+}
+
+/**
+ * @brief Whether a datum is the sample a watchpoint kept last.
+ * @param wp Watchpoint holding the kept sample and its length.
+ * @param data Pointer to the datum.
+ * @param bytes The read's length, from byteReadLen(); not 0.
+ * @return True if the datum has the kept sample's length and bytes.
+ * @note RT-safe: O(bytes).
+ *
+ * A sample is its bytes and how many there are. A whole-block target reads
+ * a datum at whatever length it resolves to, so two samples can differ in
+ * length; one of another length than the kept one is another sample,
+ * whatever its bytes. Before any sample is kept the comparison is with
+ * zeros of the datum's own length.
+ */
+[[nodiscard]] inline bool isLastValue(const DataWatchpoint& wp, const std::uint8_t* data,
+                                      std::size_t bytes) noexcept {
+  if (wp.lastLen != bytes && wp.lastLen != 0) {
+    return false;
+  }
+  return sameBytes(data, wp.lastValue.data(), bytes);
+}
+
 } // namespace detail
+
+/**
+ * @brief Whether a datum is long enough for a watchpoint's watch function to read.
+ * @param wp Watchpoint whose data type, function and field count set the read.
+ * @param data Pointer to raw watched bytes.
+ * @param dataLen Byte count available.
+ * @return True if the function has a value to compute from.
+ * @note RT-safe: O(1).
+ *
+ * The read is one value of the data type, or magnitudeFields of them for
+ * MAGNITUDE, and at least one byte. STALE also reads the target's bytes. A
+ * shorter datum has no value.
+ */
+[[nodiscard]] inline bool watchFunctionInputFits(const DataWatchpoint& wp, const std::uint8_t* data,
+                                                 std::size_t dataLen) noexcept {
+  const std::size_t WIDTH = dataTypeSize(wp.dataType);
+  if (data == nullptr || dataLen == 0 || dataLen < WIDTH) {
+    return false;
+  }
+  if (wp.function == WatchFunction::STALE) {
+    return detail::byteReadLen(wp.target, dataLen) != 0;
+  }
+  return wp.function != WatchFunction::MAGNITUDE || dataLen >= WIDTH * wp.magnitudeFields;
+}
 
 /**
  * @brief Apply a WatchFunction to compute a derived value from raw data.
@@ -392,19 +535,23 @@ namespace detail {
  * @param dataLen Byte count available.
  * @param dtSeconds Time step in seconds (for RATE function).
  * @return Computed value as double. For NONE, returns the raw typed value.
+ *         0.0, with no state updated, for a datum watchFunctionInputFits()
+ *         refuses.
  * @note RT-safe: O(magnitudeFields) for MAGNITUDE, O(1) otherwise.
  *
  * Updates internal state (previousValue, sampleSum, staleTicks) each call.
  * The caller compares the returned value against the threshold using the
- * standard predicate.
+ * standard predicate. The 0.0 of a refused datum is not a reading: a caller
+ * that compares the value asks watchFunctionInputFits() first, as
+ * evaluateEdge() does.
  */
 inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, std::size_t dataLen,
                                  double dtSeconds = 0.01) noexcept {
-  if (data == nullptr || dataLen == 0) {
+  if (!watchFunctionInputFits(wp, data, dataLen)) {
     return 0.0;
   }
 
-  const double CURRENT = detail::extractDouble(data, wp.dataType);
+  const double CURRENT = detail::extractDouble(data, dataLen, wp.dataType);
 
   switch (wp.function) {
   case WatchFunction::NONE:
@@ -436,10 +583,7 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
         (wp.magnitudeFields > 0) ? wp.magnitudeFields : static_cast<std::uint8_t>(1);
     for (std::uint8_t f = 0; f < FIELDS; ++f) {
       const std::size_t OFFSET = static_cast<std::size_t>(f) * FIELD_SIZE;
-      if (OFFSET + FIELD_SIZE > dataLen) {
-        break;
-      }
-      const double V = detail::extractDouble(data + OFFSET, wp.dataType);
+      const double V = detail::extractDouble(data + OFFSET, dataLen - OFFSET, wp.dataType);
       sumSq += V * V;
     }
     // Fast inverse sqrt approximation for RT, or just use sqrt
@@ -460,10 +604,8 @@ inline double applyWatchFunction(DataWatchpoint& wp, const std::uint8_t* data, s
   }
 
   case WatchFunction::STALE: {
-    // Compare current bytes against lastValue
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t CMP_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    if (std::memcmp(data, wp.lastValue.data(), CMP_LEN) == 0) {
+    // A tick without a change is a datum that is the kept sample, length and bytes.
+    if (detail::isLastValue(wp, data, detail::byteReadLen(wp.target, dataLen))) {
       ++wp.staleTicks;
     } else {
       wp.staleTicks = 0;
@@ -523,6 +665,24 @@ template <typename T>
 }
 
 /**
+ * @brief compareTyped() for a datum of a known length.
+ * @tparam T Arithmetic type to interpret bytes as.
+ * @param value Pointer to the datum.
+ * @param valueLen Readable bytes at value.
+ * @param threshold Pointer to threshold bytes.
+ * @param pred Predicate to apply.
+ * @return False if the datum is shorter than T, which is then not read;
+ *         otherwise compareTyped()'s result.
+ * @note RT-safe: O(1).
+ */
+template <typename T>
+[[nodiscard]] inline bool compareTyped(const std::uint8_t* value, std::size_t valueLen,
+                                       const std::uint8_t* threshold,
+                                       WatchPredicate pred) noexcept {
+  return valueLen >= sizeof(T) && compareTyped<T>(value, threshold, pred);
+}
+
+/**
  * @brief Compare a computed double value against a threshold using a predicate.
  * @param computed Computed value from WatchFunction.
  * @param thresholdBytes Threshold stored as raw bytes in the watchpoint.
@@ -555,86 +715,88 @@ template <typename T>
 
 } // namespace detail
 
+namespace detail {
+
+static_assert(WatchPredicate::NE < WatchPredicate::BIT_SET &&
+                  WatchPredicate::BIT_SET < WatchPredicate::BIT_CLEAR &&
+                  WatchPredicate::BIT_CLEAR < WatchPredicate::CHANGED &&
+                  WatchPredicate::CHANGED < WatchPredicate::CUSTOM,
+              "predicateHolds() sorts the predicates by this order");
+
 /**
- * @brief Evaluate a watchpoint predicate against live data.
+ * @brief A watchpoint predicate's result for a datum that is there.
  * @param wp Watchpoint to evaluate.
- * @param data Pointer to the watched bytes (already offset-adjusted).
+ * @param data Pointer to the watched bytes; not null.
  * @param dataLen Number of bytes available at data pointer.
  * @return True if predicate is currently satisfied.
  * @note RT-safe: O(byteLen).
  *
- * This evaluates the raw predicate result. For edge detection, use
- * evaluateEdge() which also updates lastResult and lastValue.
+ * The pointer is the caller's to check. The length is not: every path
+ * here refuses a datum too short for what it reads, an empty one included.
  */
-[[nodiscard]] inline bool evaluatePredicate(const DataWatchpoint& wp, const std::uint8_t* data,
-                                            std::size_t dataLen) noexcept {
-  if (data == nullptr || dataLen == 0) {
-    return false;
-  }
-
+[[nodiscard]] inline bool predicateHolds(const DataWatchpoint& wp, const std::uint8_t* data,
+                                         std::size_t dataLen) noexcept {
   const auto PRED = wp.predicate;
 
-  // CUSTOM: delegate-based assessment
-  if (PRED == WatchPredicate::CUSTOM) {
-    return wp.customAssess ? wp.customAssess(data, dataLen) : false;
-  }
-
-  // BIT_SET: (value & threshold) == threshold
-  if (PRED == WatchPredicate::BIT_SET) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    for (std::size_t i = 0; i < LEN && i < WATCH_VALUE_SIZE; ++i) {
-      if ((data[i] & wp.threshold[i]) != wp.threshold[i]) {
-        return false;
-      }
+  // The typed comparisons are the predicates below BIT_SET: one test sends
+  // them past the rest, and they pay for none of the byte predicates'
+  // length work.
+  if (PRED >= WatchPredicate::BIT_SET) {
+    // CUSTOM: delegate-based assessment. A delegate that is not set returns false.
+    if (PRED == WatchPredicate::CUSTOM) {
+      return dataLen != 0 && wp.customAssess(data, dataLen);
     }
-    return true;
-  }
 
-  // BIT_CLEAR: (value & threshold) == 0
-  if (PRED == WatchPredicate::BIT_CLEAR) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    for (std::size_t i = 0; i < LEN && i < WATCH_VALUE_SIZE; ++i) {
-      if ((data[i] & wp.threshold[i]) != 0) {
-        return false;
-      }
+    // The byte predicates read the target's bytes. A target that names
+    // more than the datum holds is not read.
+    const std::size_t BYTES = byteReadLen(wp.target, dataLen);
+    if (BYTES == 0) {
+      return false;
     }
-    return true;
+
+    // BIT_SET: (value & threshold) == threshold. BIT_CLEAR: (value & threshold) == 0.
+    if (PRED <= WatchPredicate::BIT_CLEAR) {
+      return (PRED == WatchPredicate::BIT_SET)
+                 ? maskedBitsAre<true>(data, wp.threshold.data(), BYTES)
+                 : maskedBitsAre<false>(data, wp.threshold.data(), BYTES);
+    }
+
+    // CHANGED: the datum is not the kept sample, by its bytes or by its length.
+    return PRED == WatchPredicate::CHANGED && !isLastValue(wp, data, BYTES);
   }
 
-  // CHANGED: value differs from lastValue
-  if (PRED == WatchPredicate::CHANGED) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t CMP_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    return std::memcmp(data, wp.lastValue.data(), CMP_LEN) != 0;
-  }
-
-  // Typed comparison (GT, LT, GE, LE, EQ, NE)
+  // Typed comparison (GT, LT, GE, LE, EQ, NE). Each reads its type's width:
+  // a shorter datum is not compared.
+  const std::uint8_t* const THRESHOLD = wp.threshold.data();
   switch (wp.dataType) {
   case WatchDataType::UINT8:
-    return detail::compareTyped<std::uint8_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::uint8_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::UINT16:
-    return detail::compareTyped<std::uint16_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::uint16_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::UINT32:
-    return detail::compareTyped<std::uint32_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::uint32_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::UINT64:
-    return detail::compareTyped<std::uint64_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::uint64_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT8:
-    return detail::compareTyped<std::int8_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::int8_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT16:
-    return detail::compareTyped<std::int16_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::int16_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT32:
-    return detail::compareTyped<std::int32_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::int32_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::INT64:
-    return detail::compareTyped<std::int64_t>(data, wp.threshold.data(), PRED);
+    return compareTyped<std::int64_t>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::FLOAT32:
-    return detail::compareTyped<float>(data, wp.threshold.data(), PRED);
+    return compareTyped<float>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::FLOAT64:
-    return detail::compareTyped<double>(data, wp.threshold.data(), PRED);
+    return compareTyped<double>(data, dataLen, THRESHOLD, PRED);
   case WatchDataType::RAW: {
-    // RAW: byte-level memcmp (only EQ/NE meaningful)
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t CMP_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    const int CMP = std::memcmp(data, wp.threshold.data(), CMP_LEN);
+    // RAW: byte-level memcmp (only EQ/NE meaningful), over the target's
+    // bytes as the byte predicates read them.
+    const std::size_t BYTES = byteReadLen(wp.target, dataLen);
+    if (BYTES == 0) {
+      return false;
+    }
+    const int CMP = std::memcmp(data, THRESHOLD, BYTES);
     if (PRED == WatchPredicate::EQ) {
       return CMP == 0;
     }
@@ -648,10 +810,28 @@ template <typename T>
   return false;
 }
 
+} // namespace detail
+
+/**
+ * @brief Evaluate a watchpoint predicate against live data.
+ * @param wp Watchpoint to evaluate.
+ * @param data Pointer to the watched bytes (already offset-adjusted).
+ * @param dataLen Number of bytes available at data pointer.
+ * @return True if predicate is currently satisfied.
+ * @note RT-safe: O(byteLen).
+ *
+ * This evaluates the raw predicate result. For edge detection, use
+ * evaluateEdge() which also updates lastResult and lastValue.
+ */
+[[nodiscard]] inline bool evaluatePredicate(const DataWatchpoint& wp, const std::uint8_t* data,
+                                            std::size_t dataLen) noexcept {
+  return data != nullptr && detail::predicateHolds(wp, data, dataLen);
+}
+
 /**
  * @brief Evaluate a watchpoint with edge detection and state update.
  * @param wp Watchpoint to evaluate (modified: lastResult, lastValue,
- *        heldCount, latched, fireCount).
+ *        lastLen, heldCount, latched, fireCount).
  * @param data Pointer to the watched bytes (already offset-adjusted).
  * @param dataLen Number of bytes available at data pointer.
  * @return True if the watchpoint should dispatch its eventId.
@@ -665,6 +845,22 @@ template <typename T>
  * the run of true evaluations so far and latched records that this
  * excursion has dispatched; both clear when the predicate is false.
  * fireCount counts dispatches; a notification keeps its own invokeCount.
+ *
+ * A datum shorter than the read is an evaluation that is false, on the
+ * direct path and through a watch function alike. The read is the data
+ * type's width (for MAGNITUDE, that width for each of magnitudeFields), and
+ * for the byte predicates and STALE the target's bytes. Nothing dispatches,
+ * a debounced run starts over as it does on any false evaluation, and what
+ * the next evaluation compares against (previous value, running sum, stale
+ * count, kept last value and its length) stays as the last readable datum
+ * left it.
+ *
+ * CHANGED and STALE compare a datum with the last readable one as a whole:
+ * its bytes, up to WATCH_VALUE_SIZE of them, and how many there are. A
+ * readable datum of another length than the last is a change: CHANGED is
+ * true, under the same edge and debounce rules as any other change, and
+ * the stale count starts over. The typed comparisons and the other watch
+ * functions read the data type's width and take no part in this.
  */
 inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
                          std::size_t dataLen) noexcept {
@@ -674,13 +870,18 @@ inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
 
   bool result = false;
 
+  // A datum the watch function cannot read has no value to compare and is
+  // not the sample the next one is compared against.
+  const bool READABLE =
+      wp.function == WatchFunction::NONE || watchFunctionInputFits(wp, data, dataLen);
+
   if (wp.function != WatchFunction::NONE) {
-    // Compute pipeline: raw -> function -> computed double -> predicate
-    const double COMPUTED = applyWatchFunction(wp, data, dataLen);
-    result = detail::compareComputed(COMPUTED, wp.threshold.data(), wp.predicate);
+    // Compute pipeline: raw -> function -> computed double -> predicate.
+    result = READABLE && detail::compareComputed(applyWatchFunction(wp, data, dataLen),
+                                                 wp.threshold.data(), wp.predicate);
   } else {
-    // Direct pipeline: raw bytes -> predicate
-    result = evaluatePredicate(wp, data, dataLen);
+    // Direct pipeline: raw bytes -> predicate. The datum is there: checked above.
+    result = detail::predicateHolds(wp, data, dataLen);
   }
 
   const bool EDGE = result && !wp.lastResult;
@@ -695,11 +896,15 @@ inline bool evaluateEdge(DataWatchpoint& wp, const std::uint8_t* data,
     ++wp.heldCount;
   }
 
-  // Update lastValue for CHANGED predicate and STALE function
-  if (wp.predicate == WatchPredicate::CHANGED || wp.function == WatchFunction::STALE) {
-    const std::size_t LEN = (wp.target.byteLen == 0) ? dataLen : wp.target.byteLen;
-    const std::size_t COPY_LEN = (LEN < WATCH_VALUE_SIZE) ? LEN : WATCH_VALUE_SIZE;
-    std::memcpy(wp.lastValue.data(), data, COPY_LEN);
+  // Keep the datum, bytes and length, as the last value for the CHANGED
+  // predicate and the STALE function, when it was one they could read.
+  if (READABLE &&
+      (wp.predicate == WatchPredicate::CHANGED || wp.function == WatchFunction::STALE)) {
+    const std::size_t KEPT = detail::byteReadLen(wp.target, dataLen);
+    if (KEPT != 0) {
+      detail::copyBytes(wp.lastValue.data(), data, KEPT);
+      wp.lastLen = static_cast<std::uint8_t>(KEPT);
+    }
   }
 
   // Without a debounce the edge is the dispatch; with one, the first

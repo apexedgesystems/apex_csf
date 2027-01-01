@@ -7,7 +7,7 @@
 include(apex/All)
 
 # ------------------------------------------------------------------------------
-# Sources (15 files, plus the thread-launch seam under support/)
+# Sources (16 files, plus the thread-launch and sched_yield seams under support/)
 # ------------------------------------------------------------------------------
 
 set(UNIT_TEST_SOURCES
@@ -24,9 +24,11 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Latch_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Barrier_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Delegate_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Deadline_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Cache_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ThreadConfig_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/support/ThreadStartFault.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/support/YieldCount.cpp"
 )
 
 # ------------------------------------------------------------------------------
@@ -44,12 +46,4 @@ apex_add_gtest(
   LABELS
   utilities
   concurrency
-  # These four assert an upper bound on elapsed wall-clock time, which host
-  # load stretches when the suite runs in parallel. Timing-marked so they run
-  # serially.
-  TIMING_TESTS
-  SemaphoreTest.TryAcquireForSucceedsImmediately
-  SemaphoreTest.TryAcquireForSucceedsOnRelease
-  LatchTest.WaitOnTriggeredReturnsImmediately
-  LatchTest.WaitForSucceedsOnTrigger
 )

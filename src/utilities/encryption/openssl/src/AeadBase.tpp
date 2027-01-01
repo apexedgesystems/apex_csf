@@ -27,11 +27,8 @@ inline typename AeadBase<Derived>::Status
 AeadBase<Derived>::encrypt(bytes_span plaintext, bytes_span aad,
                            std::vector<std::uint8_t>& outCipher,
                            std::vector<std::uint8_t>& outTag) noexcept {
-  outCipher.clear();
-  outCipher.resize(plaintext.size());
-
-  outTag.clear();
-  outTag.resize(Derived::TAG_LENGTH);
+  outCipher.assign(plaintext.size(), std::uint8_t{0});
+  outTag.assign(Derived::TAG_LENGTH, std::uint8_t{0});
 
   std::size_t ctLen = outCipher.size();
   std::size_t tgLen = outTag.size();
@@ -49,8 +46,7 @@ template <typename Derived>
 inline typename AeadBase<Derived>::Status
 AeadBase<Derived>::decrypt(bytes_span ciphertext, bytes_span aad,
                            std::vector<std::uint8_t>& outPlain, bytes_span tag) noexcept {
-  outPlain.clear();
-  outPlain.resize(ciphertext.size());
+  outPlain.assign(ciphertext.size(), std::uint8_t{0});
 
   std::size_t ptLen = outPlain.size();
 

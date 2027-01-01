@@ -14,17 +14,20 @@ message SysMonHealthTlm {
   uint32 warnCount = 2 [(apex.default) = "0"];
   // Cumulative critical threshold breaches.
   uint32 critCount = 3 [(apex.default) = "0"];
-  // Number of valid entries in coreLoad[].
+  // Entries of coreLoad[] in use: the configured cores, in order.
   uint32 monitoredCoreCount = 4 [(apex.width) = 1, (apex.default) = "0"];
-  // Alignment padding.
-  uint32 pad0 = 5 [(apex.width) = 1, (apex.default) = "0"];
+  // 1 when the values below come from a reading taken under the parameters in force; 0 before the first and after a parameter reload.
+  uint32 sampleValid = 5 [(apex.width) = 1, (apex.default) = "0"];
   // CPU temperature (Celsius). -1 = unavailable.
   int32 cpuTempC = 6 [(apex.width) = 2, (apex.default) = "-1"];
+  // Load of each monitored core (percent, 0-100). -1 = that core was not read. 0 past monitoredCoreCount.
   repeated float coreLoad = 7 [(apex.count) = 16];
-  // RAM utilization (percent, 0-100).
+  // RAM utilization (percent, 0-100). 0 = memory domain not read.
   float ramUsedPercent = 8 [(apex.default) = "0.0"];
-  // Open file descriptor count.
+  // Open file descriptor count. 0 = memory domain not read.
   uint32 fdCount = 9 [(apex.default) = "0"];
+  // Time from the end of the reading to this pass (ms). 4294967295 while sampleValid is 0.
+  uint32 sampleAgeMs = 10 [(apex.default) = "4294967295"];
 }
 
 message SystemMonitorTunableParams {

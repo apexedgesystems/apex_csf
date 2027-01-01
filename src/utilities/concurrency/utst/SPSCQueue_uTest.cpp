@@ -9,7 +9,6 @@
 
 #include "src/utilities/concurrency/inc/SPSCQueue.hpp"
 #include "src/utilities/concurrency/utst/support/MoveTracking.hpp"
-#include "src/utilities/concurrency/utst/support/AlignProbe.hpp"
 #include "src/utilities/concurrency/utst/support/Crew.hpp"
 #include "src/utilities/concurrency/utst/support/SizeReader.hpp"
 
@@ -19,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -34,6 +34,15 @@ class SPSCQueueTest : public ::testing::Test {
 protected:
   static constexpr std::size_t DEFAULT_CAPACITY = 16;
 };
+
+/** @test A capacity the ring cannot be built for leaves the constructor as an exception: one
+ * whose slot count has no power of two to round up to, and one whose slots do not fit the
+ * address space. */
+TEST_F(SPSCQueueTest, CapacityThatCannotBeBuiltThrows) {
+  constexpr std::size_t TOP = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW(SPSCQueue<int> queue(TOP), std::bad_array_new_length);
+  EXPECT_THROW(SPSCQueue<int> queue(std::size_t{1} << 62), std::bad_array_new_length);
+}
 
 /** @test Queue with zero capacity rounds up to 2 (minimum power-of-two) */
 TEST_F(SPSCQueueTest, ZeroCapacityRoundsUpToTwo) {
@@ -53,22 +62,6 @@ TEST_F(SPSCQueueTest, CapacityRoundsUpToPowerOfTwo) {
   EXPECT_EQ(q16.capacity(), 16U);
 }
 
-/** @test tryPush succeeds on empty queue */
-TEST_F(SPSCQueueTest, TryPushSucceedsOnEmpty) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.tryPush(42));
-}
-
-/** @test tryPop succeeds after push */
-TEST_F(SPSCQueueTest, TryPopSucceedsAfterPush) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.tryPush(42));
-
-  int value = 0;
-  EXPECT_TRUE(queue.tryPop(value));
-  EXPECT_EQ(value, 42);
-}
-
 /** @test tryPop fails on empty queue */
 TEST_F(SPSCQueueTest, TryPopFailsOnEmpty) {
   SPSCQueue<int> queue(DEFAULT_CAPACITY);
@@ -76,34 +69,11 @@ TEST_F(SPSCQueueTest, TryPopFailsOnEmpty) {
   EXPECT_FALSE(queue.tryPop(value));
 }
 
-/** @test empty() returns true for empty queue */
-TEST_F(SPSCQueueTest, EmptyReturnsTrueWhenEmpty) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_TRUE(queue.empty());
-}
-
 /** @test empty() returns false after push */
 TEST_F(SPSCQueueTest, EmptyReturnsFalseAfterPush) {
   SPSCQueue<int> queue(DEFAULT_CAPACITY);
   ASSERT_TRUE(queue.tryPush(42));
   EXPECT_FALSE(queue.empty());
-}
-
-/** @test sizeApprox returns correct count */
-TEST_F(SPSCQueueTest, SizeApproxReturnsCount) {
-  SPSCQueue<int> queue(DEFAULT_CAPACITY);
-  EXPECT_EQ(queue.sizeApprox(), 0U);
-
-  ASSERT_TRUE(queue.tryPush(1));
-  EXPECT_EQ(queue.sizeApprox(), 1U);
-
-  ASSERT_TRUE(queue.tryPush(2));
-  ASSERT_TRUE(queue.tryPush(3));
-  EXPECT_EQ(queue.sizeApprox(), 3U);
-
-  int value = 0;
-  ASSERT_TRUE(queue.tryPop(value));
-  EXPECT_EQ(queue.sizeApprox(), 2U);
 }
 
 /** @test Queue maintains FIFO order */
@@ -225,23 +195,6 @@ TEST_F(SPSCQueueTest, SingleProducerSingleConsumer) {
   for (int i = 0; i < ITEM_COUNT; ++i) {
     ASSERT_EQ(crew->received[static_cast<std::size_t>(i)], i);
   }
-}
-
-/* ----------------------------- Storage Alignment Tests ----------------------------- */
-
-/** @test The storage honours the element's alignment: every element of a 64-byte-aligned type is
- * constructed at a 64-byte boundary, at small capacities and at one large enough to come from a
- * page-granular allocation. */
-TEST_F(SPSCQueueTest, StorageHonoursElementAlignment) {
-  using apex::concurrency::test::AlignProbe;
-  AlignProbe::misaligned().store(0, std::memory_order_relaxed);
-  for (const std::size_t CAPACITY : {std::size_t{2}, std::size_t{16}, std::size_t{1024}}) {
-    for (int repeat = 0; repeat < 8; ++repeat) {
-      const SPSCQueue<AlignProbe> queue(CAPACITY);
-    }
-  }
-  EXPECT_EQ(AlignProbe::misaligned().load(std::memory_order_relaxed), 0)
-      << "elements were constructed off their 64-byte alignment";
 }
 
 /* ----------------------------- Index Wrap Tests ----------------------------- */

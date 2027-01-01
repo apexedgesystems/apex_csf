@@ -12,16 +12,26 @@
  *
  * Free map:
  *   A buffer changes hands in one atomic operation on its bit. release() sets
- *   the bit unconditionally, so a return cannot be refused or lost, whatever
- *   other threads are doing and wherever they are stopped. acquire() clears a
- *   set bit it finds with a compare-exchange; a thread stopped between
- *   reading a word and exchanging it holds nothing.
+ *   the bit unconditionally, so the return of a held buffer cannot be refused
+ *   or lost, whatever other threads are doing and wherever they are stopped.
+ *   acquire() clears a set bit it finds with a compare-exchange; a thread
+ *   stopped between reading a word and exchanging it holds nothing.
+ *
+ * What release() refuses:
+ *   In every build release() returns false, with nothing read or written
+ *   through the pointer, for one that is not a buffer of this pool: null,
+ *   another pool's buffer, any other address. A second release of the same
+ *   reference is the caller's to prevent. A debug build stops on an assertion.
+ *   A release build finds a buffer the pool still holds as the first release
+ *   left it and changes nothing; if the buffer has gone out again in between,
+ *   the second release takes it from its new holder, which no check in the
+ *   pool can tell from that holder's own release.
  *
  * Usage:
  *   BufferPool pool(100, 4096);  // 100 buffers, 4KB each (startup, NOT RT-safe)
  *   auto* buf = pool.acquire(200);  // lock-free, see RT-Safety
  *   // ... use buffer ...
- *   pool.release(buf);  // cannot be refused, see RT-Safety
+ *   pool.release(buf);  // a held buffer's return cannot be refused, see RT-Safety
  *
  * RT-Safety:
  *   - Constructor: NOT RT-safe (allocates memory)
@@ -142,8 +152,10 @@ public:
   [[nodiscard]] MessageBuffer* acquire(std::size_t requiredSize) noexcept;
 
   /**
-   * @brief Release buffer back to pool (cannot be refused).
-   * @param buf Buffer to release (must have been acquired from this pool).
+   * @brief Give up one reference to a buffer; the last one returns it to the pool.
+   * @param buf A buffer acquired from this pool that the caller holds a reference to.
+   * @return True when the reference was given up. False, with nothing changed, when `buf` is
+   *         not one of this pool's buffers (null included).
    * @note RT-DEPENDS: a buffer with one reference is returned with one atomic update of the
    *       free map, which cannot be refused; the atomic decrement of its count is skipped.
    *       A shared buffer takes that decrement first, and only its last reference goes on
@@ -152,11 +164,10 @@ public:
    *       updates in the file comment).
    * @note Each call gives up one counted reference of the caller's: a count of one means
    *       no other thread holds the buffer.
-   * @note CRITICAL: Do not access buffer after releasing!
-   * @note CRITICAL: Do not release nullptr!
-   * @note CRITICAL: Do not release same buffer twice!
+   * @note Do not access the buffer after releasing it, and do not release a reference twice
+   *       (see "What release() refuses" in the file comment).
    */
-  void release(MessageBuffer* buf) noexcept;
+  bool release(MessageBuffer* buf) noexcept;
 
   /* ----------------------------- Statistics (RT-Safe) ----------------------------- */
 

@@ -48,6 +48,7 @@ apex_add_library(
   ${CPP_SOURCES}
   DEPS_PUBLIC
   system_core_system_component
+  utilities_concurrency
   DEPS_PRIVATE
   ${SEEKER_DEPS}
   utilities_helpers

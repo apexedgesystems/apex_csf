@@ -1,15 +1,17 @@
 /**
  * @file ThreadPoolLockFree_uTest.cpp
  * @brief Unit tests for what only concurrency::ThreadPoolLockFree does: its bounded ring,
- *        admission across shutdown, and the wake of parked workers.
+ *        the ring's close across shutdown, and the wake of parked workers.
  *
  * What it shares with ThreadPool is in PoolContract_uTest.cpp.
  */
 
 #include "src/utilities/concurrency/inc/ThreadPoolLockFree.hpp"
 #include "src/utilities/concurrency/utst/support/PoolTasks.hpp"
+#include "src/utilities/concurrency/utst/support/QueueAccess.hpp"
 #include "src/utilities/concurrency/utst/support/ThreadProbe.hpp"
 #include "src/utilities/concurrency/utst/support/Waiting.hpp"
+#include "src/utilities/concurrency/utst/support/YieldCount.hpp"
 
 #include <gtest/gtest.h>
 
@@ -43,38 +45,7 @@ TEST_F(ThreadPoolLockFreeTest, CapacityIsTheRequestRoundedUpToAPowerOfTwo) {
   EXPECT_EQ(ThreadPoolLockFree(1).capacity(), 1024U);
 }
 
-/* ----------------------------- Admission and Shutdown Tests ----------------------------- */
-
-/** @test Every enqueue reported as SUCCESS runs, including those racing shutdown(): two producers
- * that passed the admission check must not have a task stranded in the ring by the workers
- * leaving, whichever of them publishes last. */
-TEST_F(ThreadPoolLockFreeTest, EverySuccessfulEnqueueRunsAcrossShutdown) {
-  constexpr int LIFETIMES = 1000;
-  for (int lifetime = 0; lifetime < LIFETIMES; ++lifetime) {
-    std::atomic<std::uint32_t> executed{0};
-    std::atomic<std::uint32_t> accepted{0};
-    ThreadPoolLockFree pool(2, 64);
-    const auto PRODUCE = [&]() {
-      for (;;) {
-        const PoolStatus STATUS = pool.tryEnqueue("count", {&countRun, &executed});
-        if (STATUS == PoolStatus::POOL_STOPPED) {
-          return;
-        }
-        if (STATUS == PoolStatus::SUCCESS) {
-          accepted.fetch_add(1, std::memory_order_acq_rel);
-        }
-      }
-    };
-    std::thread producerA(PRODUCE);
-    std::thread producerB(PRODUCE);
-    std::this_thread::yield();
-    pool.shutdown();
-    producerA.join();
-    producerB.join();
-    ASSERT_EQ(executed.load(std::memory_order_acquire), accepted.load(std::memory_order_acquire))
-        << "lifetime " << lifetime;
-  }
-}
+/* ----------------------------- Close and Shutdown Tests ----------------------------- */
 
 namespace apex {
 namespace concurrency {
@@ -115,12 +86,16 @@ struct ThreadPoolLockFreeTestAccess {
   /// One publication moves the counter's lowest bit and leaves the quiescent mark alone.
   static_assert((ThreadPoolLockFree::ADVANCE & ThreadPoolLockFree::QUIESCENT) == 0 &&
                 ThreadPoolLockFree::ADVANCE == 2 * ThreadPoolLockFree::QUIESCENT);
-  /// A producer past the admission check that has not published yet.
-  static void enterAdmission(ThreadPoolLockFree& pool) {
-    pool.admission_.value.fetch_add(1, std::memory_order_acq_rel);
+  /// A producer that has claimed its cell in the ring and not stored its task yet.
+  static LockFreeQueueTestAccess::Claim claimCell(ThreadPoolLockFree& pool) {
+    return LockFreeQueueTestAccess::claim(pool.taskQueue_);
   }
-  /// That producer leaving, after its push and signal.
-  static void leaveAdmission(ThreadPoolLockFree& pool) { pool.leaveAdmission(); }
+  /// That producer storing its task.
+  static void storeTask(ThreadPoolLockFree& pool, const LockFreeQueueTestAccess::Claim& claimed,
+                        const char* label, DelegateU8 task) {
+    LockFreeQueueTestAccess::store(pool.taskQueue_, claimed,
+                                   ThreadPoolLockFree::TaskItem{label, task});
+  }
 };
 
 } // namespace concurrency
@@ -268,33 +243,31 @@ TEST_F(ThreadPoolLockFreeTest, ShutdownRunsTheTaskBehindAMissedSignal) {
   EXPECT_EQ(scenario->pool.workerCount(), 0U);
 }
 
-/** @test With admission closed while a producer is still inside tryEnqueue(), a worker woken to an
- * empty ring parks again rather than exiting, and shutdown() parks until that producer has left;
- * the task the producer then publishes runs before shutdown() returns. */
-TEST_F(ThreadPoolLockFreeTest, ShutdownWaitsForAnAdmittedProducerAndRunsItsTask) {
+/** @test With the ring closed while a producer holds a cell it has claimed and not stored, the
+ * worker does not exit on the close and shutdown() does not return; the task the producer then
+ * stores runs before shutdown() returns. */
+TEST_F(ThreadPoolLockFreeTest, ShutdownWaitsForAProducerHoldingAClaimedCellAndRunsItsTask) {
   Held<ShutdownScenario> scenario(1U, 8U);
-  Access::enterAdmission(scenario->pool); // a producer past the admission check, not yet published
+  const auto CLAIMED = Access::claimCell(scenario->pool); // between a push's claim and its store
+  ASSERT_TRUE(CLAIMED);
   Stopper stopper(scenario.share());
-  // Admission is closed once an enqueue is refused; until then the probes are ordinary tasks.
+  // The ring is closed once an enqueue is refused as stopped. A probe accepted before that waits
+  // in the ring behind the claimed cell.
   ASSERT_TRUE(settles(
       [&]() {
         return scenario->pool.tryEnqueue("probe", {&countRun, &scenario->probes}) ==
                PoolStatus::POOL_STOPPED;
       },
       BOUND));
-  // A signal with nothing behind it: the worker wakes to an empty ring with admission closed
-  // and a producer outstanding, which is the state a pop at an unpublished cell leaves.
-  Access::signalWithoutTask(scenario->pool);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  EXPECT_FALSE(stopper.returned()) << "shutdown() returned with a producer still admitted";
-  // The producer publishes, signals and leaves.
-  ASSERT_TRUE(Access::pushWithoutSignal(scenario->pool, "late", {&countRun, &scenario->executed}));
-  Access::signalWithoutTask(scenario->pool);
-  Access::leaveAdmission(scenario->pool);
-  ASSERT_TRUE(stopper.returnsWithin(BOUND)) << "shutdown() did not return after the producer left";
+  EXPECT_FALSE(stopper.returned()) << "shutdown() returned with a claimed cell not stored";
+  EXPECT_EQ(scenario->pool.workerCount(), 1U) << "the worker exited on the close alone";
+  // The producer stores its task; nothing signals the worker.
+  Access::storeTask(scenario->pool, CLAIMED, "late", {&countRun, &scenario->executed});
+  ASSERT_TRUE(stopper.returnsWithin(BOUND)) << "shutdown() did not return after the store";
   scenario.settled();
   EXPECT_EQ(scenario->executed.load(std::memory_order_acquire), 1U)
-      << "the admitted producer's task did not run: a worker exited on the close alone";
+      << "the task stored after the close did not run";
   EXPECT_EQ(scenario->pool.workerCount(), 0U);
 }
 
@@ -333,7 +306,8 @@ TEST_F(ThreadPoolLockFreeTest, ShutdownReachesWorkersAcrossATurnOfTheWakeCounter
 /** @test A task enqueued while the worker is on its way to parking is run: each round enqueues one
  * task the moment the previous one has run, which is when the worker reads the generation, looks
  * at the ring and parks. Either that look finds the task or the producer's signal stops the park;
- * a round that waits out the bound is a wake lost between the two. */
+ * a round that waits out the bound is a wake lost between the two. A worker whose look found the
+ * task is no longer idle: after the rounds the one worker, asleep, is the one counted. */
 TEST_F(ThreadPoolLockFreeTest, EveryEnqueueReachesAWorkerThatIsParking) {
   constexpr std::uint32_t ROUNDS = 20'000;
   Held<ShutdownScenario> scenario(1U, 8U);
@@ -347,6 +321,9 @@ TEST_F(ThreadPoolLockFreeTest, EveryEnqueueReachesAWorkerThatIsParking) {
       std::this_thread::yield();
     }
   }
+  ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  EXPECT_EQ(Access::idleWorkers(scenario->pool), 1U)
+      << "a worker that took a task on its way to parking stayed counted idle";
   scenario.settled();
 }
 
@@ -508,17 +485,71 @@ TEST_F(ThreadPoolLockFreeTest, EverySuccessFromFourProducersRuns) {
   scenario.settled();
 }
 
-/** @test Sleeping workers are woken for work and for shutdown: with both workers asleep, one
- * task runs; with both asleep again, two more run; and shutdown() then returns with both gone. */
+/** @test An enqueue moves the wake word for an idle worker and not otherwise: with the worker
+ * asleep the word advances and the task runs; with the worker held inside a task, two more
+ * enqueues leave the word where it was and no worker counted idle. */
+TEST_F(ThreadPoolLockFreeTest, EnqueueMovesTheWakeWordOnlyForAnIdleWorker) {
+  Held<ShutdownScenario> scenario(1U, 8U);
+  const auto GATE = std::make_shared<Gate>();
+  ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  const std::uint32_t ASLEEP = Access::wakeWord(scenario->pool);
+  ASSERT_EQ(scenario->pool.tryEnqueue("gate", {&Gate::hold, GATE.get()}), PoolStatus::SUCCESS);
+  EXPECT_NE(Access::wakeWord(scenario->pool), ASLEEP)
+      << "an enqueue left the wake word alone with the worker asleep";
+  ASSERT_TRUE(settles([&]() { return GATE->holding.load(std::memory_order_acquire) == 1; }, BOUND))
+      << "the sleeping worker did not come for the task";
+
+  EXPECT_EQ(Access::idleWorkers(scenario->pool), 0U) << "a worker inside a task is counted idle";
+  const std::uint32_t BUSY = Access::wakeWord(scenario->pool);
+  ASSERT_EQ(scenario->pool.tryEnqueue("one", {&countRun, &scenario->executed}),
+            PoolStatus::SUCCESS);
+  ASSERT_EQ(scenario->pool.tryEnqueue("two", {&countRun, &scenario->executed}),
+            PoolStatus::SUCCESS);
+  EXPECT_EQ(Access::wakeWord(scenario->pool), BUSY)
+      << "an enqueue moved the wake word with no worker idle";
+
+  GATE->open.store(true, std::memory_order_release);
+  ASSERT_TRUE(settles([&]() { return scenario->executed.load() == 2; }, BOUND))
+      << "the tasks queued behind the busy worker did not run";
+  Stopper stopper(scenario.share());
+  ASSERT_TRUE(stopper.returnsWithin(BOUND));
+  scenario.settled();
+}
+
+/** @test A worker that finds the ring empty goes to sleep without offering the CPU first: two
+ * workers sleep after starting, one wakes for a task and sleeps again, and between the pool's
+ * construction and that second sleep the process makes no sched_yield call. */
+TEST_F(ThreadPoolLockFreeTest, WorkersGoToSleepWithoutYieldingFirst) {
+  const std::uint64_t BEFORE = apex::concurrency::test::yieldCalls();
+  Held<ShutdownScenario> scenario(2U, 8U);
+  ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  ASSERT_EQ(scenario->pool.tryEnqueue("one", {&countRun, &scenario->executed}),
+            PoolStatus::SUCCESS);
+  ASSERT_TRUE(settles([&]() { return scenario->executed.load() == 1; }, BOUND));
+  ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  EXPECT_EQ(apex::concurrency::test::yieldCalls() - BEFORE, 0U)
+      << "a worker offered the CPU on its way to sleep";
+
+  Stopper stopper(scenario.share());
+  ASSERT_TRUE(stopper.returnsWithin(BOUND));
+  scenario.settled();
+}
+
+/** @test Sleeping workers are woken for work and for shutdown, and the idle count follows them:
+ * with both workers asleep, one task runs; with both asleep again, two more run; and shutdown()
+ * then returns with both gone. Each time both are asleep two are counted idle, and none once
+ * they have gone. */
 TEST_F(ThreadPoolLockFreeTest, SleepingWorkersWakeForWorkAndForShutdown) {
   Held<ShutdownScenario> scenario(2U, 8U);
   ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  EXPECT_EQ(Access::idleWorkers(scenario->pool), 2U);
   ASSERT_EQ(scenario->pool.tryEnqueue("one", {&countRun, &scenario->executed}),
             PoolStatus::SUCCESS);
   ASSERT_TRUE(settles([&]() { return scenario->executed.load() == 1; }, BOUND))
       << "a task was accepted and no sleeping worker came for it";
 
   ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  EXPECT_EQ(Access::idleWorkers(scenario->pool), 2U) << "a woken worker stayed counted idle";
   ASSERT_EQ(scenario->pool.tryEnqueue("two", {&countRun, &scenario->executed}),
             PoolStatus::SUCCESS);
   ASSERT_EQ(scenario->pool.tryEnqueue("three", {&countRun, &scenario->executed}),
@@ -527,8 +558,10 @@ TEST_F(ThreadPoolLockFreeTest, SleepingWorkersWakeForWorkAndForShutdown) {
       << "ran " << scenario->executed.load() << " of 3";
 
   ASSERT_TRUE(settles([&]() { return scenario->workersParked(); }, BOUND));
+  EXPECT_EQ(Access::idleWorkers(scenario->pool), 2U) << "a woken worker stayed counted idle";
   Stopper stopper(scenario.share());
   ASSERT_TRUE(stopper.returnsWithin(BOUND)) << "shutdown() left a sleeping worker asleep";
   scenario.settled();
   EXPECT_EQ(scenario->pool.workerCount(), 0U);
+  EXPECT_EQ(Access::idleWorkers(scenario->pool), 0U) << "a worker that left stayed counted idle";
 }

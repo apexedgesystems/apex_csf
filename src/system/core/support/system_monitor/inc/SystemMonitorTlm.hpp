@@ -8,7 +8,7 @@
  * sample rate (default 1 Hz). The Interface component wraps this in
  * APROTO and forwards to external TCP clients.
  *
- * Wire format: little-endian, packed, 88 bytes total.
+ * Wire format: little-endian, packed, 92 bytes total.
  *
  * @note RT-safe: Pure data structure, no allocation or I/O.
  */

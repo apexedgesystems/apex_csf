@@ -81,6 +81,24 @@ Pre-process raw telemetry before predicate evaluation:
 | STALE     | Ticks since value last changed     | Stale data detection           |
 | CUSTOM    | User delegate returns double       | Arbitrary computation          |
 
+`STALE` and the `CHANGED` predicate compare a datum with the last one the
+watchpoint read: the bytes its target names, up to the first eight, and
+how many of those there are. A target with a `byteLen` names that many
+bytes every time, so only the bytes can differ. A target with `byteLen` 0
+names a whole block at whatever length it resolves to, and the length
+compared is the capped one: a block of eight bytes and a block of twelve
+with the same first eight are the same sample, and a block that shrinks
+under eight bytes, or grows from under it, is a change whatever its bytes,
+where `CHANGED` is true and the stale count starts over.
+
+What a watchpoint can read depends on how it reads. The byte predicates
+(`BIT_SET`, `BIT_CLEAR`, `CHANGED`) read the target's bytes and do not
+consult the data type: `CHANGED` on a one-byte block is evaluated
+whatever the data type says. A typed comparison (`GT` to `NE`) and every
+watch function, `STALE` among them, read a value of the data type, and a
+datum shorter than that type is not a sample at all: nothing fires and
+the kept sample stays.
+
 ```cpp
 // Monitor rate of temperature change > 5 deg/s
 auto& wp = iface.watchpoints[0];
@@ -193,46 +211,93 @@ of the registered statistics block included) is not synchronized.
 
 ### Index Rebuild Functions
 
-| Function                        | When to Call                        | Cost            |
-| ------------------------------- | ----------------------------------- | --------------- |
-| `rebuildWatchpointIndex(iface)` | After WP activate/deactivate        | 129 ns (32 WPs) |
-| `rebuildEventIndex(iface)`      | After notification/sequence changes | O(tables)       |
+| Function                        | When to Call                        | Cost                                            |
+| ------------------------------- | ----------------------------------- | ----------------------------------------------- |
+| `rebuildWatchpointIndex(iface)` | After WP activate/deactivate        | 72 ns on the Thor, 317 ns on the Pi 4 (128 WPs) |
+| `rebuildEventIndex(iface)`      | After notification/sequence changes | O(tables)                                       |
 
 ---
 
 ## 5. Performance
 
-Measured on x86_64 (clang-21, debug), 15 repeats. Profiled with gperftools,
-callgrind, and perf. Two optimization passes applied.
+Figures from the module's benchmark on two aarch64 hosts, measured
+2026-12-30 with the GCC 13 release build and glibc's allocator. Each is
+the median of the runs, with the lowest and the highest run beside it.
+The figures describe those hosts and that build. No figure here is a
+budget.
+
+- **Thor**: a Jetson AGX Thor, 14 cores, Linux 6.8, pinned to one core
+  with the clocks locked; six runs of 15 repeats.
+- **Pi 4**: a Raspberry Pi 4, four Cortex-A72 cores, Linux 6.18, as it
+  boots: the `ondemand` governor and nothing pinned; five runs of 15
+  repeats.
 
 ### Pipeline Throughput
 
-| Scenario                                    | Median  | Calls/s |
-| ------------------------------------------- | ------- | ------- |
-| Empty cycle                                 | 127 ns  | 7.8M    |
-| Scale steady-state (full tables)            | 1.17 us | 856K    |
-| Raw cascade fire (32 WP + 16 grp + 16 seq)  | 1.68 us | 595K    |
-| Computed cascade (RATE + MAGNITUDE + DELTA) | 2.44 us | 410K    |
+One call of `processCycle()`; the two cascade rows are a pair of calls, one
+that resets every watchpoint and one that fires them. The tables are the
+default sizes below: 128 watchpoints, 32 groups, 48 sequence slots.
 
-### Compute Function Overhead
+| Scenario                                             | Thor    | Thor, lowest and highest run | Thor rate | Pi 4    | Pi 4, lowest and highest run |
+| ---------------------------------------------------- | ------- | ---------------------------- | --------- | ------- | ---------------------------- |
+| Empty cycle                                          | 140 ns  | 140 to 140 ns                | 7.1M/s    | 530 ns  | 520 to 689 ns                |
+| 128 watchpoints armed, none firing                   | 690 ns  | 690 to 691 ns                | 1.4M/s    | 3.06 us | 3.01 to 3.12 us              |
+| 128 watchpoints, 2 groups, 48 sequences, 4 actions   | 848 ns  | 844 to 851 ns                | 1.2M/s    | 3.89 us | 3.79 to 3.94 us              |
+| Full tables: 128, 32 groups, 48 sequences, 8 actions | 940 ns  | 936 to 945 ns                | 1.1M/s    | 4.32 us | 4.24 to 4.43 us              |
+| Cascade, reset and fire: 128 WP to 32 grp to 48 seq  | 2.50 us | 2.49 to 2.53 us              | 399K/s    | 10.9 us | 10.8 to 11.2 us              |
+| Computed cascade: 16 RATE, 8 MAGNITUDE, 8 DELTA      | 1.41 us | 1.41 to 1.43 us              | 707K/s    | 6.19 us | 5.92 to 6.56 us              |
 
-| Function            | Per-WP Cost | Overhead vs NONE |
-| ------------------- | ----------- | ---------------- |
-| NONE                | 352 ns      | baseline         |
-| DELTA               | 346 ns      | ~0               |
-| RATE                | 363 ns      | +11 ns           |
-| MAGNITUDE (3-field) | 371 ns      | +19 ns           |
-| CUSTOM (delegate)   | 381 ns      | +29 ns           |
+### Compute Function Cost
+
+One cycle with one armed watchpoint that does not fire, by the
+watchpoint's function. After the runs each row checks that the function
+computed its value from the datum and that nothing fired.
+
+| Function            | Thor   | Thor, lowest and highest run | Pi 4   | Pi 4, lowest and highest run |
+| ------------------- | ------ | ---------------------------- | ------ | ---------------------------- |
+| NONE                | 144 ns | 144 to 153 ns                | 531 ns | 519 to 663 ns                |
+| DELTA               | 145 ns | 145 to 151 ns                | 535 ns | 528 to 663 ns                |
+| RATE                | 145 ns | 145 to 145 ns                | 535 ns | 527 to 663 ns                |
+| MEAN                | 146 ns | 146 to 152 ns                | 536 ns | 528 to 664 ns                |
+| STALE               | 147 ns | 147 to 154 ns                | 542 ns | 534 to 671 ns                |
+| MAGNITUDE (1-field) | 147 ns | 147 to 153 ns                | 544 ns | 536 to 674 ns                |
+| MAGNITUDE (3-field) | 150 ns | 150 to 157 ns                | 559 ns | 554 to 687 ns                |
+| CUSTOM (delegate)   | 145 ns | 145 to 152 ns                | 535 ns | 529 to 662 ns                |
+
+Most of each figure is the cycle itself: 140 ns of it on the Thor and
+530 ns on the Pi with no watchpoint at all. The functions lie within
+7 ns of one another on the Thor; on the Pi their differences are
+smaller than the spread between runs.
+
+### Byte Predicate Cost
+
+A pair of calls of `processCycle()` with all 128 watchpoints on one
+byte predicate, reading one byte or eight. In the first call every
+watchpoint's predicate is true and it fires; in the second it is
+false. After the runs each row checks that every watchpoint fired
+once for each pair.
+
+| Predicate, bytes read | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| --------------------- | ------- | ---------------------------- | ------- | ---------------------------- |
+| `BIT_SET`, 1          | 1.73 us | 1.72 to 1.73 us              | 7.35 us | 7.30 to 7.46 us              |
+| `BIT_SET`, 8          | 1.72 us | 1.71 to 1.72 us              | 7.30 us | 7.27 to 7.43 us              |
+| `BIT_CLEAR`, 1        | 1.72 us | 1.71 to 1.73 us              | 7.30 us | 7.28 to 7.40 us              |
+| `BIT_CLEAR`, 8        | 1.67 us | 1.67 to 1.68 us              | 7.30 us | 7.27 to 7.43 us              |
+| `CHANGED`, 1          | 2.07 us | 2.06 to 2.15 us              | 8.85 us | 8.81 to 9.00 us              |
+| `CHANGED`, 8          | 2.04 us | 2.04 to 2.05 us              | 8.86 us | 8.82 to 8.98 us              |
+
+`CHANGED` also keeps the sample it compared, which the bit predicates
+do not.
 
 ### Catalog and Trigger Latency
 
-| Operation                                  | Latency |
-| ------------------------------------------ | ------- |
-| Catalog lookup (200 entries)               | 16 ns   |
-| RTS trigger path (200 catalog, 16 running) | 293 ns  |
-| Abort dispatch (8 pending)                 | 983 ns  |
-| Activate 32 watchpoints                    | 3.1 us  |
-| Deactivate + reactivate 1 WP               | 127 ns  |
+| Operation                                  | Thor    | Thor, lowest and highest run | Pi 4    | Pi 4, lowest and highest run |
+| ------------------------------------------ | ------- | ---------------------------- | ------- | ---------------------------- |
+| Catalog lookup (200 entries)               | 8.9 ns  | 8.9 to 9.3 ns                | 37.5 ns | 37.3 to 37.8 ns              |
+| RTS trigger path (200 catalog, 48 running) | 492 ns  | 491 to 513 ns                | 2.56 us | 2.53 to 3.62 us              |
+| Abort dispatch (8 pending)                 | 58.4 ns | 58.4 to 62.1 ns              | 211 ns  | 198 to 220 ns                |
+| Activate 32 watchpoints                    | 4.63 us | 4.47 to 4.80 us              | 15.8 us | 14.9 to 20.3 us              |
+| Deactivate + reactivate 1 WP               | 117 ns  | 116 to 122 ns                | 499 ns  | 434 to 686 ns                |
 
 ### Memory Footprint
 
@@ -274,8 +339,8 @@ callgrind, and perf. Two optimization passes applied.
 
 | Directory | Type              | Tests | Runs with `make test` |
 | --------- | ----------------- | ----- | --------------------- |
-| `utst/`   | Unit tests        | 275   | Yes                   |
-| `ptst/`   | Performance tests | 17    | No (manual)           |
+| `utst/`   | Unit tests        | 319   | Yes                   |
+| `ptst/`   | Performance tests | 21    | No (manual)           |
 
 ### Test Targets
 

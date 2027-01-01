@@ -9,9 +9,14 @@
  * constructed when the queue is, so a push assigns into a live object and a
  * pop moves out of one, and an over-aligned slot type gets the alignment it
  * declares.
+ *
+ * Construction either completes or throws with nothing left behind: a count
+ * the storage cannot be sized for, a failed allocation and a slot
+ * constructor that throws all leave as exceptions.
  */
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <new>
 
@@ -31,6 +36,7 @@ public:
   /**
    * @brief Allocate `count` slots and value-construct each.
    * @param count Number of slots.
+   * @throws As the constructor below.
    */
   explicit RingStorage(std::size_t count)
       : RingStorage(count, [](void* where, std::size_t) { ::new (where) Slot(); }) {}
@@ -39,11 +45,14 @@ public:
    * @brief Allocate `count` slots and construct slot i with `construct(where, i)`.
    * @param count Number of slots.
    * @param construct Callable that constructs a Slot in place at `where` for index `i`.
+   * @throws std::bad_array_new_length when `count` is zero or its size in bytes does not fit
+   *         std::size_t; std::bad_alloc when the allocation fails; whatever `construct` throws,
+   *         after the slots already built are destroyed and the storage is released.
    */
   template <class Construct>
   RingStorage(std::size_t count, Construct construct)
-      : slots_(static_cast<Slot*>(
-            ::operator new[](count * sizeof(Slot), std::align_val_t{alignof(Slot)}))),
+      : slots_(
+            static_cast<Slot*>(::operator new[](byteSize(count), std::align_val_t{alignof(Slot)}))),
         count_(count) {
     std::size_t built = 0;
     try {
@@ -74,6 +83,16 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
 private:
+  /// The storage's size in bytes. A count of zero is what a slot count that wrapped looks like,
+  /// and a product that wraps would allocate less than the ring then writes: both are refused
+  /// the way an array new-expression refuses them.
+  [[nodiscard]] static std::size_t byteSize(std::size_t count) {
+    if (count == 0 || count > std::numeric_limits<std::size_t>::max() / sizeof(Slot)) {
+      throw std::bad_array_new_length();
+    }
+    return count * sizeof(Slot);
+  }
+
   /// Destroy the first `built` slots in reverse order and release the storage.
   void destroyAndRelease(std::size_t built) noexcept {
     for (std::size_t i = built; i-- > 0;) {

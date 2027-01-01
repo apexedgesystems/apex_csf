@@ -44,14 +44,14 @@ name = "monitoredCoreCount"
 type = "uint"
 size = 1
 default = 0
-doc = "Number of valid entries in coreLoad[]."
+doc = "Entries of coreLoad[] in use: the configured cores, in order."
 
 [[fields.SysMonHealthTlm]]
-name = "pad0"
+name = "sampleValid"
 type = "uint"
 size = 1
 default = 0
-doc = "Alignment padding."
+doc = "1 when the values below come from a reading taken under the parameters in force; 0 before the first and after a parameter reload."
 
 [[fields.SysMonHealthTlm]]
 name = "cpuTempC"
@@ -65,20 +65,28 @@ name = "coreLoad"
 type = "float"
 size = 4
 count = 16
+doc = "Load of each monitored core (percent, 0-100). -1 = that core was not read. 0 past monitoredCoreCount."
 
 [[fields.SysMonHealthTlm]]
 name = "ramUsedPercent"
 type = "float"
 size = 4
 default = 0.0
-doc = "RAM utilization (percent, 0-100)."
+doc = "RAM utilization (percent, 0-100). 0 = memory domain not read."
 
 [[fields.SysMonHealthTlm]]
 name = "fdCount"
 type = "uint"
 size = 4
 default = 0
-doc = "Open file descriptor count."
+doc = "Open file descriptor count. 0 = memory domain not read."
+
+[[fields.SysMonHealthTlm]]
+name = "sampleAgeMs"
+type = "uint"
+size = 4
+default = 4294967295
+doc = "Time from the end of the reading to this pass (ms). 4294967295 while sampleValid is 0."
 
 [[fields.SystemMonitorTunableParams]]
 name = "sampleRateHz"

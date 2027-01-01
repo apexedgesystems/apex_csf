@@ -35,6 +35,7 @@
 #include "src/utilities/math/vecmat/inc/Mat3Ops.hpp"
 
 #include <cmath>
+#include <limits>
 
 namespace sim::dynamics::rigid_body {
 
@@ -90,10 +91,13 @@ struct InertiaTensor {
 
   /**
    * Solve I * omega_dot = b for omega_dot (adjugate inverse; det > 0 for
-   * any physical, positive-definite inertia tensor).
+   * any physical, positive-definite inertia tensor). A tensor the inverse
+   * refuses as singular has no solution: every component of the result is
+   * NaN, so the state derivative carries the failure and not a number.
    */
   [[nodiscard]] Vec3 solve(const Vec3& b) const {
-    double m[9], bv[3] = {b.x, b.y, b.z}, o[3];
+    constexpr double NONE = std::numeric_limits<double>::quiet_NaN();
+    double m[9], bv[3] = {b.x, b.y, b.z}, o[3] = {NONE, NONE, NONE};
     matrixInto(m);
     (void)apex::math::vecmat::solveInto(m, bv, o);
     return {o[0], o[1], o[2]};

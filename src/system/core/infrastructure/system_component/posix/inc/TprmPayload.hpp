@@ -166,7 +166,17 @@ extern "C" {
 [[gnu::weak]] const TprmConstraintTable* apexTprmConstraintLookup(std::uint32_t fullUid) noexcept;
 }
 
-/// Read one field value from the payload body as a double.
+/// Whether an entry's size is one its kind has: 4 or 8 bytes for a
+/// float, 1 to 8 for an integer. The reader takes only these.
+[[nodiscard]] inline bool tprmFieldSizeValid(const TprmConstraintEntry& e) noexcept {
+  if (e.kind == TprmFieldKind::FLOAT) {
+    return e.size == 4 || e.size == 8;
+  }
+  return e.size >= 1 && e.size <= sizeof(std::uint64_t);
+}
+
+/// Read one field value from the payload body as a double. The entry's
+/// size is one tprmFieldSizeValid() accepts.
 [[nodiscard]] inline double tprmFieldValue(const std::uint8_t* body,
                                            const TprmConstraintEntry& e) noexcept {
   std::uint64_t raw = 0;
@@ -185,23 +195,25 @@ extern "C" {
       std::memcpy(&f, body + e.offset, 4);
       return static_cast<double>(f);
     }
-    {
+    if (e.size == 8) {
       double d = 0.0;
       std::memcpy(&d, body + e.offset, 8);
       return d;
     }
+    break;
   }
   return 0.0;
 }
 
 /// Walk a constraint table against a payload body: the on-board rail
 /// for payloads that bypassed ground tooling. Entries whose field lies
-/// outside the body are violations (the table and the layout disagree).
+/// outside the body, or whose size their kind cannot have, are
+/// violations (the table and the layout disagree).
 [[nodiscard]] inline bool tprmConstraintsHold(const std::uint8_t* body, std::size_t bodySize,
                                               const TprmConstraintTable& table) noexcept {
   for (std::size_t i = 0; i < table.count; ++i) {
     const TprmConstraintEntry& E = table.entries[i];
-    if (static_cast<std::size_t>(E.offset) + E.size > bodySize) {
+    if (!tprmFieldSizeValid(E) || static_cast<std::size_t>(E.offset) + E.size > bodySize) {
       return false;
     }
     const double V = tprmFieldValue(body, E);

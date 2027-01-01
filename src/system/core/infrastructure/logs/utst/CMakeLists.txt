@@ -15,6 +15,7 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/LogBase_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/SystemLog_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/AsyncLogBackend_uTest.cpp"
+    "${CMAKE_SOURCE_DIR}/src/utilities/concurrency/utst/support/ThreadStartFault.cpp"
 )
 
 # ------------------------------------------------------------------------------
@@ -29,6 +30,7 @@ apex_add_gtest(
   LINK
   system_core_logs
   fmt::fmt
+  ${CMAKE_DL_LIBS}
   LABELS
   system
   core

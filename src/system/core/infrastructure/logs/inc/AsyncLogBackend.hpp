@@ -267,15 +267,6 @@ private:
   void completeOne() noexcept;
 
   /**
-   * @brief Block process signals in I/O thread (keeps them on shutdown thread).
-   *
-   * Called by I/O thread during startup to ensure signals like SIGINT/SIGTERM
-   * are only delivered to the main shutdown thread, not the async logging thread.
-   * Mirrors ThreadPool signal masking strategy.
-   */
-  void blockSignals() noexcept;
-
-  /**
    * @brief I/O thread main loop.
    *
    * Drains queue and writes to disk. Can block on write().

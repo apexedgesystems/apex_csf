@@ -8,6 +8,8 @@
  *    violation (the attribution the field FATALs rely on).
  *  - GET_TASK_STATS returns a populated snapshot row for the task.
  *  - inFlightSummary names an in-flight task and reads "none" idle.
+ *  - Tasks that return a failure code are reported by a later tick, in its
+ *    status and in the log, however many fail at once.
  */
 
 #include "src/system/core/components/scheduler/posix/inc/SchedulerMultiThread.hpp"
@@ -21,8 +23,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <memory>
+#include <regex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +46,8 @@ namespace {
 std::atomic<bool> gHold{false};
 
 std::uint8_t quickTask(void*) noexcept { return 0; }
+
+std::uint8_t failingTask(void*) noexcept { return 7; }
 
 std::uint8_t holdTask(void*) noexcept {
   while (gHold.load(std::memory_order_acquire)) {
@@ -139,4 +147,65 @@ TEST(SchedulerTaskStatsTest, InFlightSummaryIdleReadsNone) {
   ASSERT_EQ(sched.init(), 0);
   EXPECT_EQ(sched.inFlightSummary(4), "none");
   sched.shutdown();
+}
+
+/**
+ * @test Tasks that return a failure code are reported by a later tick.
+ *
+ * Twenty tasks fail at tick 0, more than a pool records by name between two
+ * collections. A later tick returns WARN_TASK_NON_SUCCESS_RET, and the log
+ * accounts for all twenty: a line for each failure recorded by name and a
+ * count of the rest. A worker records a failure after the task has returned,
+ * so the ticks that collect go on for a while after the tasks are done.
+ */
+TEST(SchedulerTaskStatsTest, FailedTasksAreReportedByALaterTick) {
+  constexpr std::size_t TASKS = 20;
+  const std::filesystem::path DIR = testLogDir() / "failed_tasks";
+  std::filesystem::remove_all(DIR);
+  std::filesystem::create_directories(DIR);
+
+  std::size_t warned = 0;
+  {
+    SchedulerMultiThread sched(100, DIR);
+    ASSERT_EQ(sched.init(), 0);
+
+    DelegateU8 del{&failingTask, nullptr};
+    std::vector<std::unique_ptr<SchedulableTask>> tasks;
+    for (std::size_t i = 0; i < TASKS; ++i) {
+      tasks.push_back(std::make_unique<SchedulableTask>(del, "failing"));
+      ASSERT_EQ(sched.addTask(*tasks.back(), TaskConfig(1, 1, 0)), Status::SUCCESS);
+    }
+
+    EXPECT_EQ(sched.executeTasksOnTickMulti(0), Status::SUCCESS);
+    ASSERT_TRUE(sched.waitForInFlightTasks(5'000'000'000ULL));
+    for (std::uint16_t tick = 1; tick < 100; ++tick) {
+      if (sched.executeTasksOnTickMulti(tick) == Status::WARN_TASK_NON_SUCCESS_RET) {
+        ++warned;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    sched.shutdown();
+  }
+  EXPECT_GE(warned, 1U) << "no tick reported the failures";
+
+  std::size_t named = 0;
+  std::size_t counted = 0;
+  const std::regex REST("([0-9]+) more task failures since the last tick");
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(DIR)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    std::ifstream log(entry.path());
+    for (std::string line; std::getline(log, line);) {
+      if (line.find("Task 'failing' returned error code 7") != std::string::npos) {
+        ++named;
+      }
+      std::smatch rest;
+      if (std::regex_search(line, rest, REST)) {
+        counted += std::stoul(rest[1].str());
+      }
+    }
+  }
+  EXPECT_GE(named, 1U);
+  EXPECT_EQ(named + counted, TASKS) << named << " by name, " << counted << " by count";
 }

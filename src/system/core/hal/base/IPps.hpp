@@ -137,7 +137,10 @@ struct PpsStats {
  *
  * RT-Safety:
  *  - init() / deinit():  NOT RT-safe (opens/closes hardware or kernel device).
- *  - readCapture():      RT-safe. Non-blocking read of the latched value.
+ *  - readCapture():      a read of the latched value that does not wait. Whether it is
+ *                        RT-safe is the implementation's to say: a source that reads a
+ *                        value its own interrupt latched makes no system call, and a
+ *                        source that asks the kernel for the latch makes one.
  *  - pulseCount() / stats() / resetStats() / isInitialized(): RT-safe.
  *
  * Timestamp domain:
@@ -181,7 +184,8 @@ public:
    *         NO_NEW_EDGE if no new edge has occurred;
    *         ERROR_NOT_INIT if init() has not succeeded;
    *         ERROR_DEVICE on underlying device failure.
-   * @note RT-safe: non-blocking, single-shot consume of the latched value.
+   * @note Does not wait; a single-shot consume of the latched value. RT-safe where the
+   *       implementation makes no system call (see the class note).
    * @note Each successful return consumes the latch; back-to-back calls
    *       without a new edge return NO_NEW_EDGE.
    */

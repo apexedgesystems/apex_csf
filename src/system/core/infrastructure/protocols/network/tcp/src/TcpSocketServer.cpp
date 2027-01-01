@@ -7,6 +7,7 @@
 
 #include "src/utilities/helpers/inc/Net.hpp" // FD + socket option helpers
 
+#include <algorithm>
 #include <array>
 #include <arpa/inet.h>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace std::chrono;
 
@@ -192,7 +194,7 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
       stats_.lastActivityNs = nowNs();
       invokeTrace(TraceDirection::TX, bytes.data(), static_cast<std::size_t>(n));
     }
-    // If kernel couldn't take all, ask for EPOLLOUT so app can continue on writable notification
+    // The kernel took part: ask for EPOLLOUT so the caller hears when the socket has room.
     if (static_cast<size_t>(n) < bytes.size()) {
       (void)apex::helpers::net::epollMod(epfd_.get(), clientfd,
                                          EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET);
@@ -201,7 +203,7 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
   }
 
   if (apex::helpers::net::isWouldBlock(errno)) {
-    // Request EPOLLOUT; app will get onClientWritable and can try again
+    // Nothing taken: ask for EPOLLOUT so the caller hears when the socket has room.
     (void)apex::helpers::net::epollMod(epfd_.get(), clientfd,
                                        EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET);
     return 0;
@@ -213,29 +215,137 @@ ssize_t TcpSocketServer::write(int clientfd, apex::compat::bytes_span bytes,
   return -1;
 }
 
-void TcpSocketServer::writeAll(apex::compat::bytes_span bytes) {
-  std::unordered_set<int> copy;
+std::size_t TcpSocketServer::writeAll(apex::compat::bytes_span bytes,
+                                      IncompleteWrite onIncomplete) {
+  // The clients are listed under the mutex and sent to without it. The list
+  // is on the stack, so the call allocates nothing; a set too large for it
+  // is listed in a vector for that call.
+  std::array<int, WRITE_ALL_STACK_CLIENTS> onStack;
+  std::vector<int> spilled;
+  const int* fds = onStack.data();
+  std::size_t count = 0;
   {
     std::lock_guard<std::mutex> lock(clientsMutex_);
-    copy = clientsSockfds_;
+    count = clientsSockfds_.size();
+    if (count > onStack.size()) {
+      spilled.assign(clientsSockfds_.begin(), clientsSockfds_.end());
+      fds = spilled.data();
+    } else {
+      std::copy(clientsSockfds_.begin(), clientsSockfds_.end(), onStack.begin());
+    }
   }
-  for (int fd : copy) {
+  std::size_t incomplete = 0;
+  for (std::size_t i = 0; i < count; ++i) {
     std::optional<std::reference_wrapper<std::string>> errOpt = std::nullopt;
-    (void)write(fd, bytes, errOpt); // nonblocking; may request EPOLLOUT
+    const ssize_t TAKEN = write(fds[i], bytes, errOpt); // nonblocking; may request EPOLLOUT
+    if (TAKEN < 0 || static_cast<std::size_t>(TAKEN) < bytes.size()) {
+      ++incomplete;
+      onIncomplete(fds[i], TAKEN); // May close the client: the list is this call's own copy.
+    }
   }
+  return incomplete;
+}
+
+/// One batch of events being told. A callback may enter processEvents() again, so the
+/// batches form a stack, each on the frame of its call.
+struct TcpSocketServer::Pass {
+  epoll_event* const events;
+  const int count;
+  Pass* const outer;
+};
+
+/// A client whose closed callback is running, on the frame of the close that called it.
+struct TcpSocketServer::Closing {
+  const int fd;
+  Closing* const outer;
+};
+
+namespace {
+
+/// Keeps a node at the head of one of the server's stacks for a scope. The head goes back
+/// to the node beneath when the scope ends, by a return or by a callback's exception.
+template <typename Node> class Pushed {
+public:
+  Pushed(Node*& head, Node& node) : head_(head), outer_(node.outer) { head = &node; }
+  Pushed(const Pushed&) = delete;
+  Pushed& operator=(const Pushed&) = delete;
+  ~Pushed() { head_ = outer_; }
+
+private:
+  Node*& head_;
+  Node* const outer_;
+};
+
+} // namespace
+
+bool TcpSocketServer::closing(int clientfd) const noexcept {
+  for (const Closing* under = closing_; under != nullptr; under = under->outer) {
+    if (under->fd == clientfd) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void TcpSocketServer::closeConnection(int clientfd) {
-  // Invoke callback before cleanup (allows final reads/state inspection)
+  // A number that is no client is not this server's to close: it may be a client closed
+  // before, whose number is another descriptor by now.
+  {
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    if (clientsSockfds_.find(clientfd) == clientsSockfds_.end()) {
+      return;
+    }
+  }
+  // The client stays in the set while its callback runs, so a close asked from inside the
+  // callback finds it there. That close is this one: it is neither told nor done twice.
+  if (closing(clientfd)) {
+    return;
+  }
+  // The callback runs before the cleanup, for final reads and inspection, and without the
+  // mutex.
   if (onConnectionClosed_) {
+    Closing underWay{clientfd, closing_};
+    const Pushed<Closing> PUSHED(closing_, underWay);
     onConnectionClosed_(clientfd);
   }
   {
     std::lock_guard<std::mutex> lock(clientsMutex_);
     clientsSockfds_.erase(clientfd);
   }
+  // The number is free once the descriptor is closed, and an accept may give it to a new
+  // client. What any pass on the stack still holds for this client is withdrawn first.
+  for (const Pass* pass = pass_; pass != nullptr; pass = pass->outer) {
+    for (int i = 0; i < pass->count; ++i) {
+      if (pass->events[i].data.fd == clientfd) {
+        pass->events[i].data.fd = WITHDRAWN;
+      }
+    }
+  }
   (void)apex::helpers::net::epollDel(epfd_.get(), clientfd);
   ::close(clientfd);
+}
+
+void TcpSocketServer::closeAllConnections() {
+  // One client is chosen under the lock and closed without it, and the next is chosen from
+  // the set as the close and its callback left it: no list of the clients is kept, so nothing
+  // is allocated, and no iterator is held across a callback. A client whose close is under
+  // way further up the stack is passed over; that close removes it.
+  for (;;) {
+    int next = -1;
+    {
+      std::lock_guard<std::mutex> lock(clientsMutex_);
+      for (const int CLIENT : clientsSockfds_) {
+        if (!closing(CLIENT)) {
+          next = CLIENT;
+          break;
+        }
+      }
+    }
+    if (next < 0) {
+      return;
+    }
+    closeConnection(next);
+  }
 }
 
 void TcpSocketServer::enableLogging(bool enable) { loggingEnabled_ = enable; }
@@ -257,9 +367,19 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
   if (nfds <= 0)
     return;
 
+  // closeConnection() reaches the events of this pass through this for as long as the pass
+  // lasts.
+  Pass pass{events.data(), nfds, pass_};
+  const Pushed<Pass> PUSHED(pass_, pass);
+
   for (int i = 0; i < nfds; ++i) {
     const int FD = events[i].data.fd;
     const uint32_t EV = events[i].events;
+
+    // The event of a client that a callback closed earlier in this pass.
+    if (FD == WITHDRAWN) {
+      continue;
+    }
 
     // Stop signal
     if (stopfd_ && FD == stopfd_.get()) {
@@ -378,13 +498,16 @@ void TcpSocketServer::processEvents(int timeoutMilliSecs) {
       // Edge-triggered: callback should drain; nothing to do here
     }
 
-    if (EV & EPOLLOUT) {
+    // A readable callback may have closed the client; then there is nobody to tell.
+    if ((EV & EPOLLOUT) && events[i].data.fd == FD) {
+      // One writable event answers the client's interest, however many short writes asked for
+      // it. The interest is dropped before the callback, not after it: a write the callback makes
+      // and the socket takes part of asks for the next event, and a callback that closes the client
+      // leaves no descriptor to change.
+      (void)apex::helpers::net::epollMod(epfd_.get(), FD, EPOLLIN | EPOLLRDHUP | EPOLLET);
       if (onClientWritable_) {
         onClientWritable_(FD);
       }
-      // After giving writable chance, drop EPOLLOUT to avoid busy loops.
-      // Caller write() will re-enable if still needed.
-      (void)apex::helpers::net::epollMod(epfd_.get(), FD, EPOLLIN | EPOLLRDHUP | EPOLLET);
     }
   }
 }

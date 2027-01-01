@@ -129,7 +129,7 @@ Container for per-run results and execution metadata.
 | `completedRuns`   | Runs that succeeded                    |
 | `failedRuns`      | Runs that threw exceptions             |
 | `wallTimeSeconds` | Execution wall-clock time              |
-| `threadCount`     | Worker threads used                    |
+| `threadCount`     | Worker tasks the pool took             |
 | `runsPerSecond()` | Computed throughput                    |
 
 ### ScalarStats

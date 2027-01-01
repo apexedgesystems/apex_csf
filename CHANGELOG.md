@@ -13,6 +13,28 @@ entry that begins with **Breaking:**.
 
 ### Added
 
+- `TcpSocketServer::closeAllConnections()` closes every connected client,
+  telling the closed callback once for each, and allocates no list of them.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `apex_add_gtest()` takes `TEST_SUFFIX`, which is appended to a target's test
+  names so that one test source can be built into several targets, and
+  `CXX_STANDARD`, the C++ dialect that target is compiled as.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `InterfaceBase::clientClosed()`, a hook told each TCP client whose connection
+  has closed, and `rxClientsRefused()`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `LockFreeQueue` can close its producers' side (`close()`, `closed()`), tell
+  when every accepted element has been taken (`drained()`), pop for a single
+  consumer (`tryPopSoleConsumer()`) and publish in sequentially consistent
+  order (`tryPushOrdered()`).
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `COMPAT_ALWAYS_INLINE` (`compat_attributes.hpp`) builds a function into each
+  of its callers with GCC and Clang; with another compiler it is `inline`, a
+  request only. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `apex::compat::atom::parkIfEq()` blocks while a 32-bit atomic holds an
+  expected value, with `unparkOne()` and `unparkAll()` as its wakes. It can
+  return early, and where there is no futex it is `waitEq()`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - `MnaSystemSparse` assembles through declared matrix entries and from held
   stamps and can leave the pivot-growth measurement to the solution that is
   relied on, and `CompanionSet` stamps through declared entries.
@@ -308,6 +330,49 @@ entry that begins with **Breaking:**.
 
 ### Changed
 
+- **Breaking:** `TcpSocketServer::writeAll()` returns `std::size_t`, the number
+  of clients that did not take the whole buffer, where it returned nothing, and
+  takes an optional callback that is told each of them. Code that names the
+  function's type, such as a `void (TcpSocketServer::*)(bytes_span)` member
+  pointer, takes the new type or deduces it; rebuild dependents.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `InterfaceBase::processBytesRx()` is told which client its
+  bytes came from and returns `bool`, where false closes that client. An
+  override becomes `bool processBytesRx(serverId, client, rxData)`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `ApexInterface` permits at most eight TCP command senders
+  (`RX_STREAMS_MAX`), each holding its receive stream until it disconnects; a
+  ninth sender is closed and counted by `rxClientsRefused()`, and clients that
+  only listen take none. Disconnect idle command clients, or keep at most eight
+  senders connected.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `TcpSocketServer`, `TcpSocketClient`, `InterfaceBase` and
+  `ApexInterface` changed layouts, and `InterfaceBase` gained a virtual.
+  Rebuild native TCP callers and interface consumers.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `SystemMonitor` reads procfs, sysfs and NVML on a thread of
+  its own, and `telemetry()` checks and posts the last finished reading with
+  its age (`sampleValid()`, `sampleAgeMs()`, `lateCount()`); a parameter
+  reload withdraws the values until the first reading under the new
+  parameters. `SysMonHealthTlm` is 92 bytes where it was 88: `pad0` is
+  `sampleValid` and `sampleAgeMs` is appended, and a core that was not read
+  has load -1, as the first CPU reading's cores do. Update decoders of
+  opcode `0x0100` and rebuild the monitor's dependents.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** Each component queue that `ApexInterface::getQueues()` gives
+  out has one consumer, the interface's own drain. Post through the pointer and
+  read its state; do not pop from it.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `system_core::data::detail::extractDouble()`
+  (`DataWatchpoint.hpp`) takes the number of bytes readable at `data` as its
+  second argument and gives 0.0 for a datum shorter than the type. Change
+  `extractDouble(data, type)` to `extractDouble(data, dataLen, type)`.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** The constructors of `LockFreeQueue`, `SPSCQueue` and
+  `RingBuffer` throw for a capacity whose ring cannot be built
+  (`std::bad_array_new_length`, `std::bad_alloc` or the element's own
+  exception). Handle the exception where a capacity is not a constant.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
   effect from the next step, and the layout and exported symbols of
@@ -328,11 +393,17 @@ entry that begins with **Breaking:**.
   payloads. ([#136](https://github.com/apexedgesystems/apex_csf/pull/136),
   [#142](https://github.com/apexedgesystems/apex_csf/pull/142),
   [#192](https://github.com/apexedgesystems/apex_csf/pull/192))
-- **Breaking:** Thread pool, ring-queue and `BufferPool` layouts and the pools'
-  `collectErrors()` and `threadsRunning()` symbols changed, and
-  `MessageBuffer::acquireTimestamp` is gone. Remove any use of it and rebuild
-  everything that uses the concurrency and interface libraries together.
-  ([#191](https://github.com/apexedgesystems/apex_csf/pull/191))
+- **Breaking:** Thread pool, ring-queue, `BufferPool` and `MessageBuffer`
+  layouts and the pools' `threadsRunning()` symbol changed; `collectErrors()`
+  returns `TaskErrors`, the first sixteen failures and a count of the rest;
+  `BufferPool::release()` returns whether the reference was given up;
+  `MessageBuffer::acquireTimestamp` and `decRef()` are gone; and a
+  `ThreadPoolLockFree` must outlive every `tryEnqueue()` call. Read `errors`,
+  `count` and `dropped` in place of the queue, release the reference in place of
+  `decRef()`, remove uses of the timestamp, and rebuild everything that uses the
+  concurrency and interface libraries.
+  ([#191](https://github.com/apexedgesystems/apex_csf/pull/191),
+  [#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** `SystemLog::flush` takes a timeout, `flush(timeoutMs)`. Adapt
   typed callbacks and rebuild C++ consumers of the logs library.
   ([#188](https://github.com/apexedgesystems/apex_csf/pull/188))
@@ -420,6 +491,32 @@ entry that begins with **Breaking:**.
   `c2-sdk` are `make ops-artifacts`, `ops-deck` and `ops-sdk`, and
   `c2_sdk_package.sh` is `ops_sdk_package.sh`. Update scripts that call the old
   names. ([#1](https://github.com/apexedgesystems/apex_csf/pull/1))
+- `Concurrency_PTEST` case names changed, so a `--gtest_filter` on an old one
+  matches nothing. Use `Latch.Round` for `Latch.CountdownLatency`,
+  `SpinLock.StdMutexReference` beside `Contended` for `SpinLock.VsMutex`, the
+  two `SingleThreadThroughput` cases for `RingBuffer.VsSPSCQueue`, and
+  `ThreadPoolLockFree.RefusedEnqueue`, which times a refused enqueue and
+  reports no rejection rate, for `BoundedQueueRejection`; both
+  `EnqueueToLiveWorkers` cases and `Barrier.GenerationQuery` are removed with
+  no replacement.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- Real-time labels are corrected in headers and READMEs:
+  `Semaphore::release()`, `SpinLock::lock()` and `tryLock()`, the interface's
+  component-queue posts, its three drains, `popRxMessage()` and
+  `TimeServer::tick()` are RT-DEPENDS, and `Latch::countDown()`,
+  `Barrier::arriveAndDrop()`, `InterfaceBase::pollSockets()`,
+  `SystemMonitor::telemetry()`, `LinuxPps::readCapture()` and
+  `TcpSocketServer`'s `read()`, `write()` and `stop()` are NOT RT-safe.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- The performance sections of the concurrency, interface and action READMEs
+  give figures for a Jetson AGX Thor and a Raspberry Pi 4.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- Performance tests allocate with the C library's allocator, as the shipped
+  executables do; `-DAPEX_PTEST_TCMALLOC=ON` links gperftools' tcmalloc.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- At C++17, `apex::compat::atom::waitEq()` on an atomic narrower than 32 bits
+  spins instead of sleeping.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - CI scopes a tools change to its own role and rebuilds an image only for what
   the change bakes into it; lint runs in its own image, `apex.lint`;
   `make test-rust` and `make clippy` take `ROLES=`.
@@ -519,10 +616,16 @@ entry that begins with **Breaking:**.
 
 ### Removed
 
-- **Breaking:** `PoolStatus::EXCEPTION_STD` and
-  `PoolStatus::EXCEPTION_UNKNOWN`. Pool tasks are `noexcept` delegates and
-  report failure through their return code.
-  ([#191](https://github.com/apexedgesystems/apex_csf/pull/191))
+- **Breaking:** `InterfaceBase::TX_BURST_MAX`, with the send it bounded (see
+  Fixed). Delete uses of the constant.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- **Breaking:** `PoolStatus::EXCEPTION_STD`, `EXCEPTION_UNKNOWN` and
+  `TASK_FAILED`, `TaskError::status` and `applyPoolConfig()`; `PoolConfig` is an
+  alias of `ThreadConfig`. Pool tasks are `noexcept` delegates that report
+  failure through their return code: delete uses of the field and the statuses,
+  and call `applyThreadConfig()`.
+  ([#191](https://github.com/apexedgesystems/apex_csf/pull/191),
+  [#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** `SystemLog::setNonBlocking`, which had no effect. Delete the
   call. ([#190](https://github.com/apexedgesystems/apex_csf/pull/190))
 - **Breaking:** The public factorial helpers (`Factorials.hpp`:
@@ -540,17 +643,94 @@ entry that begins with **Breaking:**.
 ### Fixed
 
 - **Breaking:** Concurrency primitives keep their contracts: pool start-up,
-  shutdown and signal handling, `Barrier` and `Latch` semantics,
-  `LockFreeQueue` cell alignment and `SpinLock::isLocked`. A pool no longer
-  throws when a worker cannot start: check `isValid()` after constructing one
+  shutdown and signal handling, `Barrier` and `Latch` semantics, timed waits
+  given a timeout too long for the clock, `LockFreeQueue` cell alignment and
+  `SpinLock::isLocked`. A pool no longer throws when a worker cannot start and
+  refuses tasks when it has no workers, and a second `shutdown()` made during
+  another returns without waiting for the workers: check `isValid()` after
+  constructing one, do not use a second `shutdown()` as a completion barrier,
   and rebuild dependents.
-  ([#182](https://github.com/apexedgesystems/apex_csf/pull/182))
+  ([#182](https://github.com/apexedgesystems/apex_csf/pull/182),
+  [#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - **Breaking:** The executive's action phase waits for the cycle's in-flight
   tasks, and one thread frames both pushed telemetry and command replies.
   `TaskEntry::isRunning` becomes an in-flight count, copies of
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
+- `BufferPool::release()` refuses a pointer that is not one of its buffers in
+  release builds as it does in debug builds.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `MonteCarloDriver::execute()` returns when its pool refuses a worker task,
+  throws when the pool takes none, and lets an exception from the progress
+  callback out only once the runs in progress have ended. Calls from several
+  threads may overlap; the run function must not call `execute()` on its own
+  driver.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- The log I/O threads start with the process signals blocked.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- More than one task can post telemetry for the same component at once.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `apex_add_gtest()` stops the configure when a `TIMING_TESTS` name is not a
+  test of its target.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- Idle `ThreadPoolLockFree` workers and threads blocked in
+  `Semaphore::acquire()` sleep without `sched_yield` calls.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `TcpSocketServer::writeAll()` allocates only above 64 clients.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- The interface closes a TCP client whose socket took part of a frame, where
+  it wrote the next frame after the part and the client read the two as one;
+  `InterfaceBase::txPartialFrameCloses()` counts them. Such a client sees its
+  connection end and connects again.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A frame waiting when one TCP client sends something goes to every client,
+  where up to four went to that client alone, and `InterfaceBase::pollSocket()`
+  sends what waits as `pollSockets()` does.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A write that `TcpSocketServer`'s writable callback makes and the socket takes
+  in part is answered with the next call of the callback; the request was
+  dropped and the callback did not run again.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `TcpSocketServer` tells no client an event gathered for a client that was
+  closed while a `processEvents()` call still held it and whose descriptor
+  number the new client was accepted on; such an event could close the new
+  client. `closeConnection()` does nothing for a number that is not a client,
+  tells and closes a client once when its closed callback closes it again, and
+  is called on the event-loop thread. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `TcpSocketClient::write()` waits for room in a full socket; it waited for
+  incoming data, and timed out unless some arrived.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A CONNECTED `UdpSocketClient` no longer sets `SO_REUSEADDR`. Two such
+  clients of one server could be given the same local port, and one of them
+  then received no reply. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `ApexInterface` keeps the unfinished frame of each TCP client apart. The part
+  a client left when it disconnected, or when the interface shut down, was read
+  into the next client's first frame, and the frames of two clients that sent
+  at once were mixed.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `ApexInterface` answers a `PING` whose payload is over six bytes without
+  copying between overlapping buffers.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A frame that a TCP client's socket has no room for is counted in
+  `InterfaceBase::txDropCount()` and in the interface's statistics summary; it
+  was lost without a count.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- `InertiaTensor::solve()` returns NaN in every component for a tensor its
+  inverse refuses as singular, where it returned uninitialized values.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A typed comparison or a watch function on a watchpoint or step wait condition
+  whose data type is wider than its target reads nothing past it and fires
+  nothing. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- A datum a watchpoint cannot read is no longer kept as the value its next
+  `STALE` or `CHANGED` evaluation compares against, and a byte predicate or
+  `STALE` on a target longer than its datum reads nothing and is false. On a
+  whole-block target, a datum whose length, counted up to eight bytes, differs
+  from the last one's is a change for both. Rebuild code that constructs a
+  watchpoint. ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
+- The on-board parameter constraint check refuses a constraint entry whose size
+  its kind cannot have, where it read or wrote past the field.
+  ([#223](https://github.com/apexedgesystems/apex_csf/pull/223))
 - The gitleaks binary in the lint and dev images is owned by root.
   ([#202](https://github.com/apexedgesystems/apex_csf/pull/202))
 - Firmware releases fail when the build produces no firmware image.

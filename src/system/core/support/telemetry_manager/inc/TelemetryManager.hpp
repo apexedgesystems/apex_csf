@@ -25,7 +25,10 @@
  *   - collect (configurable Hz): Iterate subscriptions, read data, push
  *   - telemetry (1 Hz): Log status counters
  *
- * @note collect task is RT-safe: registry reads are O(1), bus push is lock-free.
+ * @note collect task is RT-DEPENDS: its own work is bounded (O(1) registry reads over a fixed
+ *       table, no lock, no allocation); each post is the bus's, and with ApexInterface that is
+ *       a buffer pool acquire and a queue push whose time depends on contention from other
+ *       threads (ApexInterface.hpp, postInternalTelemetry()).
  * @note telemetry task is NOT RT-safe (fmt::format).
  */
 
@@ -106,7 +109,11 @@ public:
    * the registry and pushes via postInternalTelemetry().
    *
    * @return 0 on success.
-   * @note RT-safe: registry reads O(1), bus push lock-free, no allocation.
+   * @note RT-DEPENDS: on the bus. The iteration and the registry reads are bounded and take
+   *       no lock and no allocation; each due subscription posts through
+   *       postInternalTelemetry(), which with ApexInterface acquires a pool buffer and pushes
+   *       to a queue other threads contend for, and returns the buffer when the push is
+   *       refused. A refused post is counted in sendFailures.
    */
   std::uint8_t collect() noexcept {
     auto* bus = internalBus();

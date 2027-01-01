@@ -16,6 +16,8 @@
  *  - Signal completion of parallel tasks.
  */
 
+#include "src/utilities/concurrency/inc/Deadline.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -41,7 +43,9 @@ public:
   /**
    * @brief Construct a latch with initial count.
    * @param count Initial countdown value.
-   * @note NOT RT-safe: May allocate internally (mutex, CV).
+   * @note RT-DEPENDS: member initialisation only, with no allocation or
+   *       system call, where the standard library builds its mutex and
+   *       condition variable in place, as libstdc++ does on glibc.
    */
   explicit Latch(std::size_t count) noexcept;
 
@@ -61,7 +65,9 @@ public:
   /**
    * @brief Decrement the counter by n.
    * @param n Amount to decrement (default 1).
-   * @note RT-safe when uncontended: Single mutex lock.
+   * @note NOT RT-safe: takes the mutex the waiters and every other caller
+   *       share, which has no priority inheritance, and the count-down that
+   *       reaches zero wakes the waiters: a system call when one is parked.
    */
   void countDown(std::size_t n = 1);
 
@@ -75,8 +81,8 @@ public:
    * acquisition may block for as long as any holder is scheduled out.
    *
    * @return True if count is zero.
-   * @note RT-safe only while the count is nonzero (one atomic load); a true
-   *       result may block on the mutex.
+   * @note RT-DEPENDS: one atomic load while the count is nonzero; a true
+   *       result takes the mutex and may block.
    */
   [[nodiscard]] bool tryWait() const noexcept;
 
@@ -88,7 +94,8 @@ public:
 
   /**
    * @brief Block until counter reaches zero or timeout.
-   * @param timeout Maximum time to wait.
+   * @param timeout Maximum time to wait. One too long to add to the clock waits until the
+   *        clock's last instant (Deadline.hpp).
    * @return True if latch triggered, false if timeout.
    * @note NOT RT-safe: May block up to timeout.
    */
@@ -123,8 +130,8 @@ bool Latch::waitFor(const std::chrono::duration<Rep, Period>& timeout) {
   // when the count is already zero, and a waiter cannot return and destroy
   // the latch while the final countDown() still holds the mutex to notify.
   std::unique_lock<std::mutex> lk(mutex_);
-  return cv_.wait_for(lk, timeout,
-                      [this]() { return count_.load(std::memory_order_relaxed) == 0; });
+  return cv_.wait_until(lk, deadlineAfter(timeout),
+                        [this]() { return count_.load(std::memory_order_relaxed) == 0; });
 }
 
 } // namespace concurrency

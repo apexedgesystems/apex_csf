@@ -28,22 +28,22 @@ current UTC by interpolating against the most recent TNT.
 
 ## 1. Quick Reference
 
-| Module                    | Purpose                                                 | RT-Safe |
-| ------------------------- | ------------------------------------------------------- | ------- |
-| `TimeServer`              | Core component owning correlation, drift, state machine | Yes     |
-| `TimeAtNextTone`          | 40-byte broadcast message (1 Hz on PPS edge)            | N/A     |
-| `SetReferenceTime`        | GPS / ground / sim -> TimeServer command (16 bytes)     | N/A     |
-| `SetTimeManual`           | No-PPS UTC fallback command (8 bytes)                   | N/A     |
-| `TimeServerTunableParams` | TPRM configuration block (16 bytes)                     | N/A     |
-| `TimeServerOutput`        | Registry OUTPUT block (56 bytes)                        | N/A     |
-| `IPps` (HAL)              | Abstract PPS edge capture interface                     | Yes     |
-| `LinuxPps`                | `/dev/pps[N]` PPS_FETCH ioctl                           | Yes     |
-| `Stm32Pps`                | EXTI + DWT cycle counter                                | Yes     |
-| `PicoPps`                 | RP2040 GPIO IRQ + `time_us_64()`                        | Yes     |
-| `Esp32Pps`                | ESP32-S3 GPIO ISR + `esp_timer_get_time()`              | Yes     |
-| `AvrPps`                  | ATmega328P Timer1 ICP1 input capture                    | Yes     |
-| `C2000Pps`                | TI F28004x eCAP module                                  | Yes     |
-| `MockPps`                 | Software-injected edges for tests                       | Yes     |
+| Module                    | Purpose                                                 | RT-Safe                                                                                                            |
+| ------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TimeServer`              | Core component owning correlation, drift, state machine | RT-DEPENDS: on the PPS source, the delegates wired in and, when it publishes, the bus ([4.2](#42-per-frame-entry)) |
+| `TimeAtNextTone`          | 40-byte broadcast message (1 Hz on PPS edge)            | N/A                                                                                                                |
+| `SetReferenceTime`        | GPS / ground / sim -> TimeServer command (16 bytes)     | N/A                                                                                                                |
+| `SetTimeManual`           | No-PPS UTC fallback command (8 bytes)                   | N/A                                                                                                                |
+| `TimeServerTunableParams` | TPRM configuration block (16 bytes)                     | N/A                                                                                                                |
+| `TimeServerOutput`        | Registry OUTPUT block (56 bytes)                        | N/A                                                                                                                |
+| `IPps` (HAL)              | Abstract PPS edge capture interface                     | The implementation's: a read that does not wait                                                                    |
+| `LinuxPps`                | `/dev/pps[N]` PPS_FETCH ioctl                           | No: one ioctl system call for each read, which does not wait                                                       |
+| `Stm32Pps`                | EXTI + DWT cycle counter                                | Yes                                                                                                                |
+| `PicoPps`                 | RP2040 GPIO IRQ + `time_us_64()`                        | Yes                                                                                                                |
+| `Esp32Pps`                | ESP32-S3 GPIO ISR + `esp_timer_get_time()`              | Yes                                                                                                                |
+| `AvrPps`                  | ATmega328P Timer1 ICP1 input capture                    | Yes                                                                                                                |
+| `C2000Pps`                | TI F28004x eCAP module                                  | Yes                                                                                                                |
+| `MockPps`                 | Software-injected edges for tests                       | Yes                                                                                                                |
 
 ### Question-to-Answer
 
@@ -158,6 +158,24 @@ Polls `IPps`, processes edges, advances the state machine, broadcasts
 TNT. Mode-gated: `PRIMARY` / `SECONDARY` poll IPps; `PTP_SYNC` reads the
 wall clock; `CAN_SYNC` polls the CAN delegate; `RELAY` does no per-frame
 work.
+
+TimeServer's own work in a tick is bounded, with no lock and no
+allocation. The rest runs inline on the calling thread and is work it was
+given, so `tick()` is RT-DEPENDS on it:
+
+- **The PPS source.** In the PPS modes every tick calls `readCapture()`.
+  The microcontroller sources and `MockPps` read a value their interrupt
+  latched. `LinuxPps` makes a `PPS_FETCH` ioctl each time: a system call,
+  which does not wait.
+- **The delegates.** The steady clock, the wall clock and the CAN-sync
+  delegate are called in the modes that use them, and the broadcast
+  delegate at each publish. The defaults read a clock. One an application
+  supplies must not allocate, block or wait.
+- **The bus.** A publish (the first tick, each edge, each state
+  transition, and `SET_TIME_MANUAL` and `ACCEPT_REMOTE_TNT`) is one
+  broadcast through the internal bus: with `ApexInterface`, one buffer
+  pool acquire and one queue push for each recipient, both of which
+  depend on contention from other threads.
 
 ### 4.3 Bus opcodes
 

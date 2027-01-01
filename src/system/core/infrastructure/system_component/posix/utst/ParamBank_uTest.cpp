@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -257,6 +258,23 @@ TEST(TprmConstraintTest, WalkerRejectsOutOfBodyEntry) {
   };
   const TprmConstraintTable TABLE{ENTRIES, 1};
   EXPECT_FALSE(tprmConstraintsHold(body, sizeof(body), TABLE));
+}
+
+/** @test An entry whose size its kind cannot have is a violation. */
+TEST(TprmConstraintTest, WalkerRejectsEntrySizeItsKindCannotHave) {
+  const std::array<std::uint8_t, 16> BODY{};
+  const auto HOLDS = [&BODY](std::uint16_t offset, std::uint8_t size, TprmFieldKind kind) {
+    TprmConstraintEntry entry{};
+    entry.offset = offset;
+    entry.size = size;
+    entry.kind = kind;
+    return tprmConstraintsHold(BODY.data(), BODY.size(), TprmConstraintTable{&entry, 1});
+  };
+  EXPECT_FALSE(HOLDS(0, 2, TprmFieldKind::FLOAT));
+  EXPECT_FALSE(HOLDS(0, 0, TprmFieldKind::INT));
+  EXPECT_FALSE(HOLDS(0, 9, TprmFieldKind::UINT));
+  EXPECT_TRUE(HOLDS(8, 8, TprmFieldKind::FLOAT));
+  EXPECT_TRUE(HOLDS(0, 8, TprmFieldKind::UINT));
 }
 
 /** @test Step granularity holds from min. */

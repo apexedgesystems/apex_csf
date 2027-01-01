@@ -76,7 +76,6 @@ uint8_t UdpSocketClient::init(UdpSocketMode mode,
       continue;
 
     // Common policy
-    (void)apex::helpers::net::setReuseAddr(SOCK, true);
 #if defined(SO_REUSEPORT)
     if (reusePort_) {
       int on = 1;
@@ -134,9 +133,14 @@ uint8_t UdpSocketClient::init(UdpSocketMode mode,
 
     bool ok = false;
     if (mode_ == UdpSocketMode::CONNECTED) {
+      // No address reuse here. connect() chooses the local port, and Linux may
+      // give two UDP sockets that both allow reuse the same one: the replies to
+      // both then reach only one of them.
       if (::connect(SOCK, info->ai_addr, info->ai_addrlen) == 0)
         ok = true;
     } else { // UNCONNECTED
+      // A bound address can be bound again at once.
+      (void)apex::helpers::net::setReuseAddr(SOCK, true);
       if (::bind(SOCK, info->ai_addr, info->ai_addrlen) == 0)
         ok = true;
     }

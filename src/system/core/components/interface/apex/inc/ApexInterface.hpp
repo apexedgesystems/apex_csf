@@ -70,6 +70,12 @@ public:
   /// + CRC (4). With default 4096-byte chunks this is 4124 bytes; 8192 gives headroom.
   static constexpr std::size_t FRAME_BUFFER_MAX = 8192;
 
+  /// How many clients the interface reads commands from at a time. Each has a frame of its
+  /// own in the making, from its first byte until its connection ends; a client that sends
+  /// while this many others have one is closed (rxClientsRefused()). Clients that only
+  /// receive are not counted.
+  static constexpr std::size_t RX_STREAMS_MAX = 8;
+
   ApexInterface() noexcept = default;
 
   ~ApexInterface() override = default;
@@ -146,6 +152,8 @@ public:
    * @param fullUid Component's fullUid.
    * @return Pointer to queues, or nullptr if not found.
    * @note RT-safe.
+   * @note The pointer is for posting and for reading the queues' state. Each queue has one
+   *       consumer, the drain that pops it; nothing else may pop it (ComponentQueues).
    */
   [[nodiscard]] ComponentQueues* getQueues(std::uint32_t fullUid) noexcept {
     return queueMgr_.get(fullUid);
@@ -159,7 +167,13 @@ public:
 
   /**
    * @brief Drain telemetry from all component outboxes and transmit.
-   * @note RT-safe. Call periodically (e.g., during pollSockets).
+   * @note Call from the external-I/O thread only, where pollSockets() runs. The drain is
+   *       the outboxes' one consumer and uses that thread's encode scratch and its frame
+   *       counter; no other thread may pop an outbox while it can run.
+   * @note RT-DEPENDS: no lock and no allocation. It runs until every outbox is empty, so
+   *       the outboxes' capacity bounds its work only while no producer refills one. Each
+   *       message is a pop, an encode into fixed scratch, enqueueTxMessage() and a
+   *       BufferPool::release() (BufferPool.hpp, RT-Safety).
    */
   void drainTelemetryOutboxes() noexcept;
 
@@ -171,6 +185,8 @@ public:
    * production side of the TX pipe). Executed commands cross back on
    * a pool-buffer outbox: this drain pops, emits, and releases.
    * @note Call from the external-I/O cycle (pollSockets path).
+   * @note RT-DEPENDS: no lock and no allocation; per completed command a queue pop, a frame
+   *       encode, enqueueTxMessage() and a BufferPool::release() (BufferPool.hpp, RT-Safety).
    */
   void drainCompletionFrames() noexcept;
 
@@ -178,8 +194,15 @@ public:
    * @brief Process pending commands for all registered components.
    * @param maxPerComponent Maximum commands to process per component (0 = unlimited).
    * @return Total number of commands processed across all components.
-   * @note RT-safe. Call at start of scheduler tick before task execution.
-   * @note Each component's processCommandQueue() is called via registry iteration.
+   * @note Call from the thread that owns component dispatch only: at the start of the
+   *       scheduler tick, before task execution, and in the startup flush before the first
+   *       tick. The drain is the inboxes' one consumer; no other thread may pop an inbox
+   *       while it can run.
+   * @note RT-DEPENDS: on the components. Each command runs its component's handleCommand()
+   *       here, with a response vector the handler may grow on the heap. The drain's own
+   *       work per command is a pop, at most one completion push and one
+   *       BufferPool::release() (BufferPool.hpp, RT-Safety). With maxPerComponent 0 an inbox
+   *       is drained until it is empty, however long its producers keep it filled.
    */
   std::size_t drainCommandsToComponents(std::size_t maxPerComponent = 0) noexcept;
 
@@ -192,7 +215,8 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload.
    * @return true if queued successfully, false if queue full or component not found.
-   * @note RT-safe: Lock-free queue push, no allocation.
+   * @note RT-DEPENDS: a buffer pool acquire and a queue push; no lock, no allocation
+   *       (BufferPool.hpp, RT-Safety).
    * @note Sets internalOrigin=1 flag to distinguish from external commands.
    * @note Implements IInternalBus interface.
    */
@@ -205,7 +229,8 @@ public:
    * @param opcode Telemetry opcode.
    * @param payload Telemetry payload.
    * @return true if queued successfully.
-   * @note RT-safe: Lock-free queue push, no allocation.
+   * @note RT-DEPENDS: a buffer pool acquire and a queue push; no lock, no allocation
+   *       (BufferPool.hpp, RT-Safety).
    * @note Sets internalOrigin=1 flag.
    * @note Implements IInternalBus interface.
    */
@@ -219,7 +244,8 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload (shared read-only by all recipients).
    * @return Number of components successfully queued.
-   * @note RT-safe: Lock-free operations, zero-copy (single buffer, refcounted).
+   * @note RT-DEPENDS: one buffer pool acquire and a queue push per recipient, who share the
+   *       one buffer by reference count; no lock, no allocation (BufferPool.hpp, RT-Safety).
    * @note Implements IInternalBus interface.
    */
   std::size_t postMulticastCommand(std::uint32_t srcFullUid,
@@ -233,7 +259,7 @@ public:
    * @param opcode Command opcode.
    * @param payload Command payload (shared read-only by all recipients).
    * @return Number of components successfully queued.
-   * @note RT-safe: Lock-free operations, zero-copy.
+   * @note RT-DEPENDS: as postMulticastCommand().
    * @note Excludes source component from recipients.
    * @note Implements IInternalBus interface.
    */
@@ -241,8 +267,12 @@ public:
                                    apex::compat::rospan<std::uint8_t> payload) noexcept override;
 
 protected:
-  // Decode inbound bytes using configured framing.
-  void processBytesRx(std::uint8_t serverId, apex::compat::rospan<std::uint8_t> rxData) override;
+  // Decode one client's inbound bytes using configured framing.
+  [[nodiscard]] bool processBytesRx(std::uint8_t serverId, int client,
+                                    apex::compat::rospan<std::uint8_t> rxData) override;
+
+  // Free the receive stream of a client whose connection ended.
+  void clientClosed(std::uint8_t serverId, int client) noexcept override;
 
   // Produce encoded bytes using configured framing.
   std::size_t processBytesTx(std::uint8_t serverId,
@@ -304,7 +334,7 @@ private:
   // Component resolver for lookup (not owned, must be set before polling).
   system_component::IComponentResolver* componentResolver_{nullptr};
 
-  // RT-safe buffer pool for zero-copy messaging.
+  // Buffer pool for zero-copy messaging.
   BufferPool bufferPool_;
 
   // Per-component queue pairs for async routing.
@@ -317,28 +347,45 @@ private:
   // Active tunables.
   ApexInterfaceTunables tunables_{};
 
-  // Streaming decoder state (one active based on framing selection).
-  struct SlipState {
-    apex::protocols::slip::DecodeState st{};
-    apex::protocols::slip::DecodeConfig cfg{};
-  } slip_{};
+  // Decoder limits, the same for every client (one framing is active by selection).
+  apex::protocols::slip::DecodeConfig slipCfg_{};
+  apex::protocols::cobs::DecodeConfig cobsCfg_{};
 
-  struct CobsState {
-    apex::protocols::cobs::DecodeState st{};
-    apex::protocols::cobs::DecodeConfig cfg{};
-  } cobs_{};
+  // What is read of one client's stream so far: the decoder's state and the frame it is
+  // decoding into. Sized to FRAME_BUFFER_MAX (not GLOBAL_BUFFER_MAX) so decoded APROTO
+  // packets with large payloads (e.g. 4096-byte file chunks + 14-byte header + CRC) fit
+  // without truncation.
+  struct RxStream {
+    bool used{false};
+    int client{0};
+    apex::protocols::slip::DecodeState slip{};
+    apex::protocols::cobs::DecodeState cobs{};
+    alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> frame{};
+  };
 
-  // Reusable scratch buffers for RX and TX paths.
-  // Sized to FRAME_BUFFER_MAX (not GLOBAL_BUFFER_MAX) so decoded APROTO packets with large
-  // payloads (e.g. 4096-byte file chunks + 14-byte header + CRC) fit without truncation.
-  alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> frameBuf_{};
+  /// The stream of a client: its own, or a free one taken for it. Null when every stream
+  /// is another client's.
+  [[nodiscard]] RxStream* rxStreamOf(int client) noexcept;
+
+  std::array<RxStream, RX_STREAMS_MAX> rxStreams_{};
+
+  // Scratch for a response: its payload is put together in the first, the packet encoded
+  // into the second. Neither holds a request, so a response may carry bytes of the request
+  // it answers.
+  alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> responsePayloadBuf_{};
   alignas(64) std::array<std::uint8_t, FRAME_BUFFER_MAX> responseBuf_{};
 
   // Dropped frame tracking for framing error reporting.
   std::uint32_t droppedFrameCount_{0};
 
-  // Internal messaging sequence counter.
-  std::uint16_t internalSeq_{0};
+  // Internal command sequence counter. Tasks on different workers post at once, so each
+  // command takes its number in one atomic step.
+  std::atomic<std::uint16_t> internalSeq_{0};
+
+  // Telemetry frame sequence counter. A frame takes its number where it is framed, on the one
+  // thread that drains the outboxes, so the numbers follow the order on the wire and cost the
+  // posting tasks nothing.
+  std::uint16_t telemetrySeq_{0};
 
   // File transfer handler for chunked file delivery over APROTO.
   FileTransferHandler fileTransfer_;

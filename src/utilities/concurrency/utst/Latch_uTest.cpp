@@ -42,13 +42,6 @@ TEST_F(LatchTest, PositiveCountNotTriggered) {
   EXPECT_EQ(latch.count(), 3U);
 }
 
-/** @test countDown decrements the counter */
-TEST_F(LatchTest, CountDownDecrements) {
-  Latch latch(3);
-  latch.countDown();
-  EXPECT_EQ(latch.count(), 2U);
-}
-
 /** @test countDown with value decrements by that amount */
 TEST_F(LatchTest, CountDownWithValue) {
   Latch latch(5);
@@ -86,15 +79,15 @@ TEST_F(LatchTest, CountDownOnTriggeredIsSafe) {
 
 /* ----------------------------- Wait Tests ----------------------------- */
 
-/** @test wait on already-triggered latch returns immediately */
-TEST_F(LatchTest, WaitOnTriggeredReturnsImmediately) {
-  Latch latch(0);
-
-  const auto START = std::chrono::steady_clock::now();
-  latch.wait();
-  const auto ELAPSED = std::chrono::steady_clock::now() - START;
-
-  EXPECT_LT(ELAPSED, std::chrono::milliseconds(50));
+/** @test wait() on a latch that has already triggered returns. It runs on a thread the case
+ * waits for with a bound, so a wait that does not look at the count first fails the case. */
+TEST_F(LatchTest, WaitOnTriggeredReturns) {
+  struct Triggered : CrewState {
+    Latch latch{0};
+  };
+  Crew<Triggered> crew;
+  crew.start([](Triggered& state) { state.latch.wait(); });
+  ASSERT_TRUE(crew.finish()) << "wait() did not return on a triggered latch";
 }
 
 /** @test wait() blocks while the count is above zero and returns once it reaches zero. */
@@ -138,23 +131,55 @@ TEST_F(LatchTest, WaitForTimesOut) {
   EXPECT_GE(ELAPSED, std::chrono::milliseconds(40));
 }
 
-/** @test waitFor succeeds when triggered during wait */
-TEST_F(LatchTest, WaitForSucceedsOnTrigger) {
-  Latch latch(1);
+/** @test A timeout too long to add to the clock waits for the countdown instead of giving up at
+ * once: the largest nanosecond and hour counts, and three centuries. */
+TEST_F(LatchTest, WaitForWithATimeoutBeyondTheClockWaitsForTheCountdown) {
+  struct Shared : CrewState {
+    Latch latch{1};
+    std::atomic<int> triggered{0};
+    std::atomic<int> returned{0};
+  };
+  const auto AWAIT = [](auto timeout) {
+    return [timeout](Shared& shared) {
+      shared.triggered.fetch_add(shared.latch.waitFor(timeout) ? 1 : 0);
+      shared.returned.fetch_add(1);
+    };
+  };
+  Crew<Shared> crew;
+  crew.start(AWAIT(std::chrono::nanoseconds::max()));
+  crew.start(AWAIT(std::chrono::hours::max()));
+  crew.start(AWAIT(std::chrono::hours(24 * 365 * 300)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(crew->returned.load(), 0) << "a timed wait gave up with its timeout far off";
+  crew->latch.countDown();
+  ASSERT_TRUE(crew.finish());
+  EXPECT_EQ(crew->triggered.load(), 3);
+}
 
-  std::thread trigger([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    latch.countDown();
+/** @test waitFor() blocks while the count is above zero and returns true as soon as it reaches
+ * zero, long before its timeout: the timeout is a minute and the case's bound is seconds, so a
+ * wait that only returns at its deadline fails the case. */
+TEST_F(LatchTest, WaitForReturnsTrueWhenTriggeredBeforeItsTimeout) {
+  struct Waiting : CrewState {
+    Latch latch{1};
+    std::atomic<bool> waiting{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> result{false};
+  };
+  Crew<Waiting> crew;
+  crew.start([](Waiting& state) {
+    state.waiting.store(true, std::memory_order_release);
+    state.result.store(state.latch.waitFor(std::chrono::minutes(1)), std::memory_order_release);
+    state.done.store(true, std::memory_order_release);
   });
 
-  const auto START = std::chrono::steady_clock::now();
-  const bool RESULT = latch.waitFor(std::chrono::seconds(1));
-  const auto ELAPSED = std::chrono::steady_clock::now() - START;
+  ASSERT_TRUE(settles([&]() { return crew->waiting.load(); }));
+  EXPECT_FALSE(escapesWithin([&]() { return crew->done.load(); }))
+      << "waitFor() returned with the count at one";
 
-  trigger.join();
-
-  EXPECT_TRUE(RESULT);
-  EXPECT_LT(ELAPSED, std::chrono::milliseconds(500));
+  crew->latch.countDown();
+  ASSERT_TRUE(crew.finish()) << "waitFor() did not return when the count reached zero";
+  EXPECT_TRUE(crew->result.load());
 }
 
 /* ----------------------------- arriveAndWait Tests ----------------------------- */
@@ -188,6 +213,31 @@ TEST_F(LatchTest, ArriveAndWaitBlocksUntilTheLastArrival) {
   EXPECT_TRUE(crew->latch.tryWait());
 }
 
+/** @test arriveAndWait(n) takes n off the count, and no more than is there: an arrival of two on
+ * a latch of five leaves three and waits; an arrival of seven takes the rest and both return. */
+TEST_F(LatchTest, ArriveAndWaitTakesItsWholeCountOff) {
+  struct Arrivals : CrewState {
+    Latch latch{5};
+    std::atomic<int> returned{0};
+  };
+  Crew<Arrivals> crew;
+  crew.start([](Arrivals& state) {
+    state.latch.arriveAndWait(2);
+    state.returned.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(settles([&]() { return crew->latch.count() == 3U; }))
+      << "an arrival of two left " << crew->latch.count() << " of five";
+  EXPECT_FALSE(escapesWithin([&]() { return crew->returned.load() > 0; }))
+      << "the arrival returned with the count at three";
+
+  crew.start([](Arrivals& state) {
+    state.latch.arriveAndWait(7);
+    state.returned.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(crew.finish()) << crew->returned.load() << " of 2 arrivals returned";
+  EXPECT_EQ(crew->latch.count(), 0U);
+}
+
 /** @test arriveAndWait on a latch that is already triggered returns at once and leaves it
  * triggered. */
 TEST_F(LatchTest, ArriveAndWaitOnTriggeredLatchReturns) {
@@ -207,20 +257,34 @@ TEST_F(LatchTest, ArriveAndWaitOnTriggeredLatchReturns) {
 
 /* ----------------------------- Concurrent Tests ----------------------------- */
 
-/** @test Ten threads counting down once each trigger a latch of ten. */
-TEST_F(LatchTest, MultipleThreadsCountDown) {
-  constexpr int THREAD_COUNT = 10;
+/** @test Count-downs from several threads at once are all counted: eight threads each take a
+ * thousand off a latch of eight thousand, released together so their count-downs overlap, and
+ * the count ends at exactly zero. A count-down that reads and writes the count without the lock
+ * loses some and leaves the latch untriggered. */
+TEST_F(LatchTest, ConcurrentCountDownsAreAllCounted) {
+  constexpr int THREAD_COUNT = 8;
+  constexpr int EACH = 1000;
   struct Counting : CrewState {
-    Latch latch{THREAD_COUNT};
+    Latch latch{static_cast<std::size_t>(THREAD_COUNT) * EACH};
+    std::atomic<bool> go{false};
   };
   Crew<Counting> crew;
   for (int i = 0; i < THREAD_COUNT; ++i) {
-    crew.start([](Counting& state) { state.latch.countDown(); });
+    crew.start([](Counting& state) {
+      while (!state.go.load(std::memory_order_acquire) &&
+             !state.abandoned.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int n = 0; n < EACH; ++n) {
+        state.latch.countDown();
+      }
+    });
   }
+  crew->go.store(true, std::memory_order_release);
   ASSERT_TRUE(crew.finish()) << "a countDown() did not return";
 
-  EXPECT_TRUE(crew->latch.tryWait());
   EXPECT_EQ(crew->latch.count(), 0U);
+  EXPECT_TRUE(crew->latch.tryWait());
 }
 
 /** @test One countDown() to zero releases every waiter: five threads in wait() stay there while
@@ -300,6 +364,8 @@ template <class Wait> void destroyAfterWait(Wait wait) {
       Latch* latch = slot.exchange(nullptr, std::memory_order_acq_rel);
       if (latch != nullptr) {
         latch->countDown();
+      } else {
+        std::this_thread::yield(); // Nothing to count down yet: let the waiter run.
       }
     }
   });
@@ -328,6 +394,7 @@ template <class Wait> bool destroyAfterWaitFinishes(Wait wait) {
 TEST(LatchLifetimeTest, WaiterDestroysAfterTryWait) {
   EXPECT_TRUE(destroyAfterWaitFinishes([](Latch& latch) {
     while (!latch.tryWait()) {
+      std::this_thread::yield();
     }
   }));
 }
@@ -336,6 +403,7 @@ TEST(LatchLifetimeTest, WaiterDestroysAfterTryWait) {
 TEST(LatchLifetimeTest, WaiterDestroysAfterWaitFor) {
   EXPECT_TRUE(destroyAfterWaitFinishes([](Latch& latch) {
     while (!latch.waitFor(std::chrono::microseconds(0))) {
+      std::this_thread::yield();
     }
   }));
 }

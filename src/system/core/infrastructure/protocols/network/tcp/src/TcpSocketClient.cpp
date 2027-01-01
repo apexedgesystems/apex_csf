@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -191,23 +192,16 @@ ssize_t TcpSocketClient::write(apex::compat::span<const uint8_t> bytes, int time
       return -1;
     }
 
-    epoll_event ev{};
-    ev.events = EPOLLOUT;
-    ev.data.fd = sockfd_.get();
-    // Temporarily wait on writability using the same epoll fd.
-    int retval = ::epoll_wait(epfd_.get(), &ev, 1, remaining);
-    if (retval == 0) {
+    // Wait on the socket itself for room: the client's epoll set watches for
+    // input only. Whatever ends the wait, the loop sends again and judges the
+    // time left.
+    pollfd room{sockfd_.get(), POLLOUT, 0};
+    if (::poll(&room, 1, remaining) < 0 && errno != EINTR) {
       ++stats_.errorsTx;
       if (error)
-        error->get() = "write timeout: socket not ready for writing.";
-      return -1;
-    } else if (retval < 0) {
-      ++stats_.errorsTx;
-      if (error)
-        error->get() = std::string("epoll_wait failed during write: ") + std::strerror(errno);
+        error->get() = std::string("poll failed during write: ") + std::strerror(errno);
       return -1;
     }
-    // Loop and try send again.
   }
 
   // Update stats on success

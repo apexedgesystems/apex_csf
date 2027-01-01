@@ -12,7 +12,7 @@
  * RT-safety:
  *  - init(): NOT RT-safe (syscalls, memory allocation)
  *  - processEvents(): NOT RT-safe (epoll_wait syscall)
- *  - read/write: RT-safe (nonblocking syscalls, no allocation)
+ *  - read/write: NOT RT-safe (wait up to their timeout, in epoll_wait and in poll)
  *  - Callbacks use Delegate (no heap allocation)
  */
 
@@ -34,7 +34,6 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <vector>
 
 namespace apex {
 namespace protocols {
@@ -151,14 +150,14 @@ public:
   /**
    * @brief Writes bytes to the TCP socket.
    *
-   * Sends the complete payload from the provided span. If the socket is temporarily not ready,
-   * epoll_wait is used to wait (taking the overall timeout into account) until write readiness.
+   * Sends the complete payload from the provided span. When the socket has no room, the call
+   * waits for room on the socket, for as long as the overall timeout leaves.
    *
    * @param bytes Span containing the data to write.
    * @param timeoutMilliSecs Overall timeout in milliseconds for the write operation.
    * @param error Optional output parameter for an error message.
    * @return ssize_t Total number of bytes written, or -1 on error or if timed out.
-   * @note NOT RT-safe: Blocks on epoll_wait with timeout.
+   * @note NOT RT-safe: Blocks in poll() up to the timeout.
    */
   ssize_t write(apex::compat::span<const uint8_t> bytes, int timeoutMilliSecs,
                 std::optional<std::reference_wrapper<std::string>> error = std::nullopt);
@@ -182,9 +181,11 @@ public:
   void setOnReadable(apex::concurrency::Delegate<void> callback);
 
   /**
-   * @brief Registers a callback invoked when the socket is write-ready.
+   * @brief Registers a callback for a writable event of the socket.
    * @param callback RT-safe delegate: void(void* ctx) noexcept.
    * @note RT-safe: No heap allocation.
+   * @note The client asks the kernel for readable events only, so processEvents() has no
+   *       writable event to pass on and does not call this.
    */
   void setOnWritable(apex::concurrency::Delegate<void> callback);
 
@@ -229,9 +230,6 @@ private:
 
   // Statistics
   ConnectionStats stats_{};
-
-  // Optional: a write buffer for pending data in asynchronous writes.
-  std::vector<uint8_t> writeBuffer_;
 };
 
 } // namespace tcp

@@ -8,11 +8,10 @@
 #if defined(__linux__)
 
 #include "src/system/core/infrastructure/logs/inc/AsyncLogBackend.hpp"
+#include "src/utilities/concurrency/inc/ThreadConfig.hpp"
 
 #include <chrono>
 
-#include <pthread.h>
-#include <csignal>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -22,16 +21,6 @@ namespace {
 
 /// Entries drained from one backend before moving to the next (fairness).
 constexpr std::size_t SWEEP_BATCH = 64;
-
-void blockSignalsInThread() noexcept {
-  sigset_t set;
-  sigemptyset(&set);
-  sigaddset(&set, SIGINT);
-  sigaddset(&set, SIGTERM);
-  sigaddset(&set, SIGQUIT);
-  sigaddset(&set, SIGHUP);
-  pthread_sigmask(SIG_BLOCK, &set, nullptr);
-}
 
 } // namespace
 
@@ -67,10 +56,9 @@ bool LogDrainService::registerBackend(AsyncLogBackend* backend) noexcept {
   if (!running_.load(std::memory_order_acquire)) {
     running_.store(true, std::memory_order_release);
     try {
-      drainThread_ = std::thread([this]() {
-        blockSignalsInThread();
-        drainLoop();
-      });
+      // The drain thread inherits the blocked process signals from this scope.
+      const apex::concurrency::WorkerSignalScope SIGNALS;
+      drainThread_ = std::thread([this]() { drainLoop(); });
     } catch (...) {
       running_.store(false, std::memory_order_release);
       return false;

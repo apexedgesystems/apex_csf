@@ -22,8 +22,7 @@ namespace o = compat::ossl;
 template <typename Derived>
 inline typename CipherBase<Derived>::Status
 CipherBase<Derived>::encrypt(bytes_span message, std::vector<std::uint8_t>& out) noexcept {
-  out.clear();
-  out.resize(message.size() + Derived::BLOCK_SIZE);
+  out.assign(message.size() + Derived::BLOCK_SIZE, std::uint8_t{0});
   std::size_t len = out.size();
 
   const Status st = encrypt(message, out.data(), len);
@@ -35,8 +34,7 @@ CipherBase<Derived>::encrypt(bytes_span message, std::vector<std::uint8_t>& out)
 template <typename Derived>
 inline typename CipherBase<Derived>::Status
 CipherBase<Derived>::decrypt(bytes_span message, std::vector<std::uint8_t>& out) noexcept {
-  out.clear();
-  out.resize(message.size());
+  out.assign(message.size(), std::uint8_t{0});
   std::size_t len = out.size();
 
   const Status st = decrypt(message, out.data(), len);

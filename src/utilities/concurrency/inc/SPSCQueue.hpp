@@ -13,7 +13,8 @@
  *
  * Requirements:
  *  - Capacity >= 2 (rounded up to power-of-two internally).
- *  - T must be move-constructible and move-assignable.
+ *  - T must be default-constructible and move-assignable: every slot holds a T from
+ *    construction, and a push assigns into it.
  *  - Only ONE thread may call tryPush, only ONE thread may call tryPop.
  */
 
@@ -47,16 +48,18 @@ namespace concurrency {
  * @note Thread safety: Exactly one producer thread and one consumer thread.
  */
 template <class T> class SPSCQueue {
-  static_assert(std::is_move_constructible_v<T>, "T must be move-constructible");
   static_assert(std::is_move_assignable_v<T>, "T must be move-assignable");
 
 public:
   /**
    * @brief Construct a queue with fixed capacity.
    * @param capacity Minimum queue size (rounded up to power-of-two, minimum 2).
+   * @throws std::bad_array_new_length when the ring cannot be sized for `capacity`,
+   *         std::bad_alloc when its allocation fails, and whatever T's default constructor
+   *         throws; nothing is left allocated.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  explicit SPSCQueue(std::size_t capacity) noexcept : SPSCQueue(capacity, 0) {}
+  explicit SPSCQueue(std::size_t capacity) : SPSCQueue(capacity, 0) {}
 
   /**
    * @brief Destructor releases internal storage.
@@ -74,8 +77,9 @@ public:
    * @brief Try to push a copy of value (producer only).
    * @param value Value to copy into the queue.
    * @return True if pushed, false if queue is full.
-   * @note RT-safe: No locks. One atomic load and store, one more load when
-   *       the queue looks full.
+   * @note RT-safe when T's copy assignment is: no lock, no loop and no
+   *       atomic read-modify-write. One atomic load and store, one more load
+   *       when the queue looks full.
    */
   [[nodiscard]] bool tryPush(const T& value) noexcept { return push(value); }
 
@@ -83,7 +87,7 @@ public:
    * @brief Try to push a moved value (producer only).
    * @param value Value to move into the queue.
    * @return True if pushed, false if queue is full.
-   * @note RT-safe: As the copying overload.
+   * @note RT-safe when T's move assignment is: as the copying overload.
    */
   [[nodiscard]] bool tryPush(T&& value) noexcept { return push(std::move(value)); }
 
@@ -91,15 +95,16 @@ public:
    * @brief Try to pop a value from the queue (consumer only).
    * @param out Output parameter receiving the popped value.
    * @return True if popped, false if queue is empty.
-   * @note RT-safe: No locks. One atomic load and store, one more load when
-   *       the queue looks empty.
+   * @note RT-safe when T's move assignment is: no lock, no loop and no
+   *       atomic read-modify-write. One atomic load and store, one more load
+   *       when the queue looks empty.
    */
   [[nodiscard]] bool tryPop(T& out) noexcept;
 
   /**
    * @brief Check if queue is empty (consumer only, approximate).
    * @return True if queue appears empty.
-   * @note RT-safe: Single atomic load.
+   * @note RT-safe: Two atomic loads.
    */
   [[nodiscard]] bool empty() const noexcept;
 
@@ -130,7 +135,7 @@ protected:
    * width reaches the wrap within a few operations, which is how the index arithmetic is tested.
    * @note NOT RT-safe: Allocates buffer storage.
    */
-  SPSCQueue(std::size_t capacity, std::size_t firstIndex) noexcept;
+  SPSCQueue(std::size_t capacity, std::size_t firstIndex);
 
 private:
   /// The one push: assigns `value` into the slot as the value category it arrived with.

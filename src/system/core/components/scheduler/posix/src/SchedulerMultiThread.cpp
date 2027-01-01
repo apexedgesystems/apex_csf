@@ -308,14 +308,17 @@ Status SchedulerMultiThread::executeTasksOnCycleMulti(std::uint64_t cycle) noexc
 
   for (auto& pool : pools_) {
     if (pool->hasErrors()) {
-      auto errors = pool->collectErrors();
-      while (!errors.empty()) {
-        hadErrors = true;
-        auto err = errors.front();
-        errors.pop();
-        if (lg && static_cast<int>(logs::SystemLog::Level::WARNING) >= LOG_LEVEL) {
+      const apex::concurrency::TaskErrors ERRORS = pool->collectErrors();
+      hadErrors = hadErrors || ERRORS.count != 0;
+      if (lg && static_cast<int>(logs::SystemLog::Level::WARNING) >= LOG_LEVEL) {
+        for (std::size_t i = 0; i < ERRORS.count; ++i) {
+          const apex::concurrency::TaskError& err = ERRORS.errors[i];
           lg->warning(label(), static_cast<std::uint8_t>(Status::WARN_TASK_NON_SUCCESS_RET),
                       fmt::format("Task '{}' returned error code {}", err.label, err.errorCode));
+        }
+        if (ERRORS.dropped != 0) {
+          lg->warning(label(), static_cast<std::uint8_t>(Status::WARN_TASK_NON_SUCCESS_RET),
+                      fmt::format("{} more task failures since the last tick", ERRORS.dropped));
         }
       }
     }
