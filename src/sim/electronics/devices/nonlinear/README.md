@@ -18,7 +18,7 @@ suitable for Newton-Raphson stamping.
 4. [Module Reference](#4-module-reference)
    - [Diode family](#diode-family) - Shockley, SPICE, Schottky, Zener
    - [JFET family](#jfet-family) - Shichman, Level 2
-   - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 3
+   - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 2, Level 3
    - [BJT family](#bjt-family) - Ebers-Moll
 5. [Common Patterns](#5-common-patterns)
 6. [Real-Time Considerations](#6-real-time-considerations)
@@ -39,7 +39,9 @@ suitable for Newton-Raphson stamping.
 | How do I model a JFET?                                       | `JfetShichman` (3-region) or `JfetLevel2` (adds gate leakage) |
 | How do I model a digital MOSFET switch?                      | `MosfetBinarySwitch`                                          |
 | How do I model an analog MOSFET?                             | `MosfetLevel1` (Shichman-Hodges)                              |
-| How do I capture short-channel effects?                      | `MosfetLevel3`                                                |
+| How do I run a SPICE `LEVEL=2` model card?                   | `MosfetLevel2`                                                |
+| How do I run a SPICE `LEVEL=3` model card?                   | `MosfetLevel3`                                                |
+| How do I capture short-channel effects?                      | `MosfetLevel2` or `MosfetLevel3`                              |
 | How do I model a bipolar transistor?                         | `BjtEbersMoll`                                                |
 
 ### Selection by Circuit Type
@@ -141,19 +143,403 @@ static void stamp(MnaSystem& mna, NetID drain, NetID gate, NetID source,
 
 ### MOSFET family
 
-**Headers:** `MosfetBinarySwitch.hpp`, `MosfetLevel1.hpp`, `MosfetLevel3.hpp`
+**Headers:** `MosfetBinarySwitch.hpp`, `MosfetLevel1.hpp`, `MosfetLevel2.hpp`,
+`MosfetLevel3.hpp`, `MosfetOperatingPoint.hpp`, `MosfetLevel2Model.hpp`,
+`MosfetLevel3Model.hpp`, `MosfetBsim3Model.hpp`, `MosfetChargeModel.hpp`,
+`MosfetCharge.hpp`, `MosfetSpiceCard.hpp`
 
-| Model                | Captures                    | When to use                |
-| -------------------- | --------------------------- | -------------------------- |
-| `MosfetBinarySwitch` | ON / OFF resistor only      | Fastest digital simulation |
-| `MosfetLevel1`       | Shichman-Hodges 3-region    | Default analog model       |
-| `MosfetLevel3`       | DIBL, short-channel effects | Submicron / low-voltage    |
+| Model                | Captures                                                             | When to use                         |
+| -------------------- | -------------------------------------------------------------------- | ----------------------------------- |
+| `MosfetBinarySwitch` | ON / OFF resistor only                                               | Fastest digital simulation          |
+| `MosfetLevel1`       | Shichman-Hodges 3-region                                             | Default analog model                |
+| `MosfetLevel2`       | SPICE level 2: bulk charge, short and narrow channel, weak inversion | A SPICE `LEVEL=2` card as it stands |
+| `MosfetLevel3`       | SPICE level 3: semi-empirical short-channel model, static feedback   | A SPICE `LEVEL=3` card as it stands |
 
-`MosfetLevel1` and `MosfetLevel3` provide `current`, `transconductance` and
-`outputConductance` (`MosfetLevel3` adds `bulkTransconductance`), and every
-model has a `stamp` entry point that writes the linearized stamp into a dense
-`MnaSystem`. `MosfetLevel1BatchCuda.cuh` exposes a CUDA batch evaluator for
+Each header says what the model computes.
+
+`MosfetLevel1`'s expressions hold for `Vds >= 0`. `stampNmos()` and
+`stampPmos()` exchange the ends of a device biased the other way; `current()`,
+`stampValues()`, `transconductance()`, `outputConductance()`, `region()` and
+`stamp()` leave that to the caller.
+
+`MosfetBinarySwitch` provides `resistance`, `isOn` and `stamp`.
+`MosfetLevel1` provides `current`, `transconductance`, `outputConductance`,
+`stampValues` and the `stamp` entry points, which write the linearized stamp
+into a dense `MnaSystem`. `MosfetLevel2` and `MosfetLevel3` share one
+shape, described below: a card, `prepare()`, `evaluate()` and `stamp()`. `MosfetLevel1BatchCuda.cuh` exposes a CUDA batch evaluator for
 large device arrays.
+
+#### MosfetLevel2
+
+SPICE's level 2 MOSFET: the static currents of the channel and of the two
+bulk junctions, with their derivatives, from a `.model` card of `LEVEL=2` by
+its own parameter names and units. Parameters extracted for a SPICE
+`LEVEL=2` device carry over as they are.
+
+```cpp
+MosfetLevel2Model card;            // the .model card
+card.vto = 0.8;                    // given: VTO, KP, GAMMA, PHI ...
+card.tox = 40e-9;                  // ... or derived from TOX, NSUB, NSS, TPG, U0
+card.nsub = 2e16;
+
+MosfetLevel2Device device;         // one transistor of that card, prepared once
+if (!MosfetLevel2::prepare(card, {.w = 10e-6, .l = 2e-6}, device)) {
+  // the card and geometry are not a device: nothing was written
+}
+
+// Each Newton iteration: the operating point at the terminal voltages, then its stamp.
+const auto AT = MosfetLevel2::evaluate(vd, vg, vs, vb, device);
+MosfetLevel2::stamp(mna, drain, gate, source, bulk, vd, vg, vs, vb, AT);
+```
+
+`prepare()` does everything that does not depend on the terminal voltages:
+the parameters a card leaves out, their change with temperature and the
+geometry. It refuses a card, geometry or temperature that is not a device
+and leaves the device untouched:
+
+- `TOX`, `W`, `M` or the channel length `L - 2 LD` not positive, `PHI` not
+  positive, `NSUB` given at or below the intrinsic concentration;
+- the device temperature or `TNOM` not a finite number of kelvins above
+  zero;
+- `PHI` or `PB` not positive at the device temperature (the model takes the
+  root of both, and both fall as the device heats: a `PHI` of 0.65 V is
+  0.32 V at 450 K and below zero at 600 K);
+- any quantity the prepared device keeps not a finite number: `KP` at the
+  device temperature, each junction's saturation current as the device
+  takes it (`IS`, or `JS` times the junction's area where `JS` and both areas
+  are given) at the device temperature and times `M`, a card value the
+  device keeps as it is, such as `VMAX`, or a product of card values past
+  the range of a `double`. A card value the device does not take is not
+  examined: `JS` where an area is zero, `IS` where `JS` and both areas are
+  given.
+
+The temperature laws are SPICE's, fitted to silicon around room temperature;
+a device far from it is taken as long as those quantities exist. `evaluate()`
+takes the four terminal voltages of an N- or P-channel device, with either
+channel end acting as the drain. `channel()` is the channel alone, for
+`vds >= 0` in the N-channel frame.
+
+What the card's parameters do:
+
+| Parameters                        | Effect                                                                             |
+| --------------------------------- | ---------------------------------------------------------------------------------- |
+| `VTO`, `KP`, `GAMMA`, `PHI`       | Threshold, gain, body factor, surface potential; derived when left out             |
+| `TOX`, `NSUB`, `NSS`, `TPG`, `UO` | The process parameters the four above are derived from                             |
+| `LAMBDA`                          | Channel-length modulation; computed from `NSUB` when zero                          |
+| `XJ`, `LD`                        | Short channel: threshold moved by the junction depletion widths; channel shortened |
+| `DELTA`                           | Narrow channel: threshold raised with falling width                                |
+| `UCRIT`, `UEXP`                   | Mobility falling with the gate's drive                                             |
+| `VMAX`, `NEFF`                    | Saturation voltage set by the carriers' limiting velocity                          |
+| `NFS`                             | Weak inversion: current below the turn-on voltage                                  |
+| `IS`, `JS`, `PB`                  | The bulk junctions                                                                 |
+| `TNOM`, and the instance's `temp` | Temperature the card was extracted at, and the device's own                        |
+
+`evaluate()` is the static device. The charge it stores is beside it, in
+the prepared device's `charge` (see "Charge storage of levels 2 and 3"
+below). Not in the model: the series resistances `RD`, `RS` and `RSH`, and
+noise. A circuit that needs them adds resistors around the device. The
+model limits no voltage step: a solver applies its own drain and junction
+limiting between iterations, as `MosfetLevel1::limvds()` does for a drain.
+
+**Checked against ngspice 42.** `MosfetLevel2Verification_dTest.cpp` (in
+`algorithms/spice/ngspice/dtst`) runs 17 cards over a grid of 320 biases
+each, 5,440 operating points, with ngspice's convergence tolerances
+tightened (`reltol=1e-12 abstol=1e-20 vntol=1e-14`). The cards cover the
+electrical and the process parameters, each effect alone, the effects
+together, a channel shortened past the punch-through width, both channel
+types and three temperatures (-40, 27 and 85 C). The
+grid crosses body bias from -3 V to 0.3 V, gate voltage from 0 to 5 V and
+drain voltage from -2 to 5 V. At every point the drain current, `gm`, `gds`,
+`gmbs`, the turn-on and saturation voltages and both junction currents agree
+with ngspice's device to 1e-9 of the value and 1e-18 A or S besides (1e-12 V
+for the two voltages), which is what the test allows. What is compared is
+the result of `evaluate()` as it returns it, at the terminal voltages
+ngspice holds the device at. The largest differences measured, relative to
+the larger value and to at least 1 pA or 1 pS:
+
+| Cards                          | Drain current | `gm`, `gds`, `gmbs` |
+| ------------------------------ | ------------- | ------------------- |
+| 14 without a limiting velocity | 7.9e-12       | 7.9e-12             |
+| 2 with `VMAX` and `NFS`        | 2.8e-12       | 2.7e-11             |
+| 1 with `VMAX` and no `NFS`     | 1.4e-08       | 3.3e-08             |
+
+The last row is on a drain current below 0.1 nA and a `gmbs` below 0.1 nS.
+The two models differ there by no more than 1.1e-18 A and S, which is within
+the absolute allowance.
+
+ngspice's step limiter takes the drain voltage as `vgs - (vgs - vds)` in
+floating point, and for a channel that runs the other way takes the bulk
+voltage from that. At 99 of the 320 biases one or both of the voltages it
+holds differ from the grid's by that rounding: the drain's alone at 81, the
+bulk's alone at 15 and both at 3. A held drain voltage is between 1 and 123
+representable values off the grid's (123 at `vgs = 5 V`, `vds = 10 mV`).
+There the comparison also holds `evaluate()` at the grid's own voltages, to
+the same tolerance, with one exception, at one bias of three cards. At
+`vgs = 0.8 V`, `vds = -2 V`, `vbs = 0` the channel runs the other way with
+the bulk at its drain end's voltage, and ngspice holds the bulk 2.2e-16 V
+above it. The level's body-bias expression at the drain end is one at zero
+and below and another above, and `gmbs` differs between the two: by 1.2e-4 to
+1.6e-4 of its value on the three cards that combine the short-channel and
+narrow-channel effects, and within the tolerance on the others. Every other
+quantity is the same on both sides. `evaluate()` at the terminal voltages
+themselves gives the value at zero, which is what ngspice reports where it
+holds the bulk at the drain end exactly (`vgs = 1.0 V` at the same drain and
+bulk voltages). For those three cards the comparison allows `gmbs` at the
+grid's own voltages 1e-3 of its value at that one bias; the largest
+difference it finds there is 1.6e-4. Every other card, and every other bias
+and quantity of those three, is held to the ordinary tolerance.
+`MosfetLevel2_uTest.cpp` holds both sides against ngspice's values.
+
+**Behaviour shared with ngspice's device.** The model reproduces these, so
+a result here is the result ngspice gives:
+
+- Without `NFS` the current is zero from cut-off up to the turn-on voltage,
+  and `gm` and `gmbs` are not zero just below it.
+- With `VMAX` and without `NFS` the saturation voltage can come out negative
+  below the threshold, and the device then carries current there: 35.7 uA at
+  `vgs = 0`, `vds = 2 V` on the comparison's card of `VTO = 0.8 V` and
+  `VMAX = 5e4`.
+- With `DELTA` the narrow-channel factor is taken against the oxide
+  capacitance of all `M` devices together. The threshold of a device with
+  `M` above 1 is raised less than that of one device of its width, and it
+  carries more than `M` times that device's current. The comparison's card
+  with every effect has an `M` of 2.
+- `gm`, `gds` and `gmbs` are the level's own expressions, and are the slopes
+  of the current only in part of the bias range. Against slopes taken
+  numerically at random biases:
+
+  | Where                                                       | Derivative against slope                                           |
+  | ----------------------------------------------------------- | ------------------------------------------------------------------ |
+  | Strong inversion, reverse body bias, a card with one effect | Equal to 2e-7 relative                                             |
+  | The same with the effects combined                          | `gds` off by up to 5%, `gmbs` by 1%                                |
+  | Linear region with `VMAX` and a computed `LAMBDA`           | Off by up to half                                                  |
+  | Below the turn-on voltage                                   | `gds`, `gmbs`, and with `VMAX` `gm`, off by up to the value itself |
+  | Forward body bias                                           | Off by up to the value itself                                      |
+
+  The stamp carries the model's current at each iterate, so a Newton solve
+  that converges has converged to the current's own operating point. The
+  derivatives decide whether and how fast it does: where they are not the
+  current's slopes a solve takes more iterations and may not converge. A
+  small-signal result is made of the derivatives as they are.
+
+#### MosfetLevel3
+
+SPICE's level 3 MOSFET, in the same shape as `MosfetLevel2`: a `.model` card
+of `LEVEL=3` by its own parameter names and units, prepared once for each
+transistor, then evaluated and stamped at each Newton iteration. Parameters
+extracted for a SPICE `LEVEL=3` device carry over as they are.
+
+```cpp
+MosfetLevel3Model card;
+card.vto = 0.8;
+card.tox = 20e-9;
+card.nsub = 5e16;
+card.theta = 0.08;
+card.eta = 0.03;
+
+MosfetLevel3Device device;
+if (!MosfetLevel3::prepare(card, {.w = 10e-6, .l = 1e-6}, device)) {
+  // the card and geometry are not a device: nothing was written
+}
+
+const auto AT = MosfetLevel3::evaluate(vd, vg, vs, vb, device);
+MosfetLevel3::stamp(mna, drain, gate, source, bulk, vd, vg, vs, vb, AT);
+```
+
+Level 3 is semi-empirical. Where level 2 integrates the bulk charge along
+the channel, level 3 expands it to first order in the drain voltage and fits
+the rest, which makes it the cheaper of the two and the one usually
+extracted for channels near a micron. `prepare()` refuses a card or geometry
+that is not a device (`TOX`, `M`, the channel length `L - 2 LD + XL` or the
+channel width `W - 2 WD + XW` not positive, `PHI` not positive, `NSUB` given
+at or below the intrinsic concentration at `TNOM`) and a temperature that is
+not one, as level 2 does: the device temperature or `TNOM` not a finite
+number of kelvins above zero, `PHI` not positive at the device temperature,
+or any quantity the prepared device keeps not a finite number, the
+saturation currents being the ones the device takes, as in level 2 (at
+4.2 K the intrinsic concentration is zero in a `double`, and a surface
+potential derived from `NSUB` is not finite). Both levels evaluate to the same
+`MosfetOperatingPoint` and stamp through the same function
+(`MosfetOperatingPoint.hpp`).
+
+`stampMosfetOperatingPoint` has two forms. Into a dense `MnaSystem` it
+stamps by net. Into an `MnaSystemSparse` it stamps through a
+`MosfetEntries`, the twelve matrix entries `declareMosfetEntries` declares
+once for a device's four nets, with one indexed add per term and no sorting
+at assembly. Both carry the same currents, and both hold with terminals on
+one net or on ground. A branch whose two ends are one net carries nothing,
+and a term controlled by the voltage between two terminals on one net is
+zero: the channel with the drain on the source, what the gate or the bulk
+controls from the acting source's net, the substrate current with the bulk
+on the acting drain, a junction or a capacitance between tied terminals.
+None of these is written, so a device adds to an entry what it carries and
+never two values that only cancel, which beside a small entry would leave
+the rounding of the large ones. `declareMosfetEntries` records the ties
+(`MosfetEntries::ties`, a `MosfetTies`), and a device on four nets of its
+own stamps by the path compiled without them.
+
+A `MosfetFoldedStamp` is everything one device adds to a sparse system at
+an iterate, summed: a value for each of the sixteen entries of its four
+rows and a current into each of its four nets. `stampMosfetOperatingPoint`
+and `stampMosfetCharge` each have a form that adds to one in place of a
+system, given the device's ties so that the same terms are left out, and
+`stampMosfetFolded()` adds the sums to a system through the device's
+declared entries. A device whose linearization
+and charge step hold over several iterates is summed once and added at
+each, twenty adds an iterate. The system solves to the same voltages
+either way, to rounding: the sums are the same terms added in another
+order.
+
+**Charge storage of levels 2 and 3.** The two levels store charge the same
+way (`MosfetCharge.hpp`), from the part of the card they share
+(`MosfetChargeModel`, the card's `charge`):
+
+| Card or instance                            | What it gives                                                               |
+| ------------------------------------------- | --------------------------------------------------------------------------- |
+| `TOX`, and the channel's area               | The oxide capacitance, divided between source, drain and bulk by state      |
+| `CGSO`, `CGDO` (F/m of width)               | Fixed gate-source and gate-drain overlap capacitances                       |
+| `CGBO` (F/m of length)                      | Fixed gate-bulk overlap capacitance                                         |
+| `CBD`, `CBS` (F)                            | A bulk junction's bottom capacitance at zero bias, when given               |
+| `CJ` (F/m^2) with the instance's `ad`, `as` | That capacitance from the junction's area, when `CBD` or `CBS` is not given |
+| `CJSW` (F/m) with the instance's `pd`, `ps` | The junction's sidewall capacitance at zero bias                            |
+| `MJ`, `MJSW`, `PB`, `FC`                    | How a junction's capacitance falls in reverse and continues forward         |
+
+`prepare()` of either level fills the device's `charge` (a
+`MosfetChargeDevice`) and refuses a card whose capacitances, areas or
+perimeters are negative or not finite, or come to a capacitance that is not
+finite at the device's size, and, where a junction has a capacitance, an
+`MJ`, `MJSW` or `FC` outside 0 to 1 or a junction potential that is not
+positive. At one bias:
+
+- `gateCapacitancesAt(at, vd, vg, vs, phi, oxide)` is Meyer's model: the
+  oxide capacitance to the bulk while the device is off, two thirds of it to
+  the source while it is saturated, divided between the ends while it
+  conducts from end to end, with straight passages between. It reads the
+  turn-on and saturation voltages of the operating point `at`, so it costs
+  no evaluation of its own.
+- `depletionCharge(v, junction, charge)` is a junction's charge and its
+  capacitance, the charge's slope: `C0 (1 - v / PB)^-M` for the bottom and
+  the sidewall up to `FC PB`, and the straight line that leaves that law
+  there above it.
+
+Over a step in time, `mosfetChargeStep()` gives the five capacitances'
+currents from a `MosfetChargeState` (what the device stored at the step's
+start, `mosfetChargeStateAt()` of the voltages there), and
+`stampMosfetCharge()` stamps them through the device's `MosfetEntries` and
+the four entries of its gate row (`declareMosfetGateEntries`). A gate
+capacitance over a step is the overlap and the mean of Meyer's at the
+step's two ends, as SPICE takes it, and a junction's current is the
+linearization of its charge.
+
+That step is backward Euler's: the charge the step moves, divided by the
+step. A `MosfetChargeRule` says how another integration turns charges into
+currents. With dq the charge the step moves through a capacitance, dq1 the
+charge the step before moved and i1 the current at the step's start, the
+current at the end is `now dq - before dq1 - current i1`:
+
+| Integration, step h    | `now` | `before` | `current` |
+| ---------------------- | ----- | -------- | --------- |
+| Backward Euler         | 1/h   | 0        | 0         |
+| Trapezoidal            | 2/h   | 0        | 1         |
+| Gear 2, weights a0, a2 | a0/h  | a2/h     | 0         |
+
+A `MosfetChargeCarried` is what a solved step leaves for such a rule: the
+charge it moved through each capacitance and the current through each at
+its end, nothing of either at rest. `mosfetChargeHistory()` makes of it
+the part of the next step's currents that the step's start decides,
+`-(before dq1 + current i1)`, one value for every Newton iterate of the
+step; `mosfetChargeStep()` with a weight and that history is the step by
+the rule, and `mosfetChargeCarryOn()` takes the state and what is carried
+on to the end of a solved step.
+
+**The junctions and overlaps, checked against ngspice 42.**
+`MosfetChargeVerification_dTest.cpp` (in `algorithms/spice/ngspice/dtst`)
+holds a device off and moves one channel end through a megohm, 3 V into
+reverse and then 0.55 V forward, where it comes to rest past `FC PB`. What
+the end does in time is set by its junction's charge and its overlap. The
+same equation integrated with `depletionCharge()` of the prepared device
+stays within 0.001 mV of ngspice's waveform over 1.5 us, at either end, for
+each level and each of five cases: junctions by area and perimeter at 27 C
+and at 85 C, a card measured at 50 C on a device at -20 C, bottoms given as
+`CBD` and `CBS` with an `FC` of 0.3, and a P-channel device at 85 C. Every
+device there has an `M` of 2. The test requires 0.01 mV.
+
+A card is plain data in a header of its own (`MosfetLevel2Model.hpp`,
+`MosfetLevel3Model.hpp`), which the model's header includes, so code that
+holds or passes cards does not compile the model. `MosfetBsim3Model.hpp` is
+the card of a BSIM3v3.3 model as data; this library has no model that
+evaluates it.
+Cards compare with `==`, parameter by parameter. `spiceCardText(card)`
+(`MosfetSpiceCard.hpp`) gives a card as the parameter list of a SPICE
+`.model` line, for running the same card in an external simulator: the level
+(`LEVEL=2`, `LEVEL=3`, or `LEVEL=8 VERSION=3.3.0` for BSIM3), then every
+parameter that is not at its default, numbers with the fewest digits that
+read back as the same value and `TNOM` in degrees Celsius. The polarity is
+the `NMOS` or `PMOS` before the list on the line. The comparison with ngspice
+described below runs every card through it.
+
+What the card's parameters do:
+
+| Parameters                        | Effect                                                                       |
+| --------------------------------- | ---------------------------------------------------------------------------- |
+| `VTO`, `KP`, `GAMMA`, `PHI`       | Threshold, gain, body factor, surface potential; derived when left out       |
+| `TOX`, `NSUB`, `NSS`, `TPG`, `UO` | The process parameters the four above are derived from                       |
+| `DELVTO`                          | Added to the threshold                                                       |
+| `XJ`, `LD`                        | Short channel: the body factor reduced by the junctions' share of the charge |
+| `XL`, `WD`, `XW`                  | Channel length `L - 2 LD + XL` and width `W - 2 WD + XW`                     |
+| `DELTA`                           | Narrow channel: threshold raised with falling width                          |
+| `ETA`                             | Static feedback: threshold lowered in proportion to the drain voltage        |
+| `THETA`                           | Mobility falling with the gate's drive                                       |
+| `VMAX`                            | Saturation voltage and current set by the carriers' limiting velocity        |
+| `KAPPA`                           | Channel-length modulation; default 0.2                                       |
+| `NFS`                             | Weak inversion: current below the turn-on voltage                            |
+| `IS`, `JS`, `PB`                  | The bulk junctions                                                           |
+| `TNOM`, and the instance's `temp` | Temperature the card was extracted at, and the device's own                  |
+
+Not in the model, as for level 2: the series resistances `RD`, `RS` and
+`RSH`, noise, and voltage-step limiting. The charge it stores is level 2's.
+
+**Checked against ngspice 42.** `MosfetLevel3Verification_dTest.cpp` runs 20
+cards over the same grid of 320 biases, 6,400 operating points, with the
+same tightened tolerances. The cards cover the electrical and the process
+parameters, each effect alone, the effects together, a channel shortened
+past half its length, both channel types and three temperatures. At every
+point the drain current, `gm`, `gds`, `gmbs`, the turn-on and saturation
+voltages and both junction currents agree with ngspice's device to 1e-9 of
+the value and 1e-18 A or S besides (1e-12 V for the two voltages), which is
+what the test allows: of `evaluate()` as it returns it, at the terminal
+voltages ngspice holds the device at and, at the 99 biases where one or
+both of those differ from the grid's, at the grid's own as well, with no
+bias excepted. The largest differences measured, relative to the larger
+value and to at least 1 pA, 1 pS or 1 mV:
+
+| Quantity                        | Largest difference |
+| ------------------------------- | ------------------ |
+| Drain current                   | 5.3e-14            |
+| `gm`, `gds`, `gmbs`             | 6.5e-12            |
+| Turn-on and saturation voltages | 2.7e-14            |
+| Junction currents               | 1.3e-13            |
+
+**Behaviour shared with ngspice's device.** The model reproduces these, so
+a result here is the result ngspice gives:
+
+- The short-channel factor (`XJ`) and the channel-length modulation
+  (`KAPPA`) are both built on the depletion width that `NSUB` gives. A card
+  without `NSUB` has neither, whatever its `XJ` and `KAPPA`.
+- A bulk junction more than three thermal voltages in reverse does not
+  carry the diode's exponential but a cubic in the reciprocal of its
+  voltage, which meets the exponential there in value and slope and tends to
+  the saturation current.
+- `gm`, `gds` and `gmbs` are the level's own expressions, and are the slopes
+  of the current only on part of the cards. Against slopes taken numerically
+  over a grid of biases:
+
+  | Where                                                       | Derivative against slope                                                           |
+  | ----------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+  | No channel-length modulation and no `VMAX`, any region      | Equal to 3e-9 relative                                                             |
+  | Channel-length modulation on (`NSUB`, and `KAPPA` not zero) | `gds` equal; `gm`, `gmbs` off by up to 1%, 5% with the short-channel effects on    |
+  | Saturation with `VMAX`                                      | `gm`, `gmbs` off by up to 8%; with every effect on, `gm` 14%, `gmbs` 12%, `gds` 5% |
+  | Forward body bias with `DELTA`                              | `gmbs` off by up to 31%, 60% with the effects combined                             |
 
 ### BJT family
 
@@ -237,16 +623,53 @@ ZenerDiode::stamp(mna, anode, cathode, /*vDiode=*/-5.5, params);
 - Every `current`, `conductance`, `transconductance`, `outputConductance`,
   and `stamp` entry point. All take POD parameter structs and do no
   allocation.
+- `prepare()`, `channel()`, `evaluate()` and `stamp()` of `MosfetLevel2`
+  and `MosfetLevel3`.
+- `stampMosfetOperatingPoint` in its forms, and `stampMosfetFolded`, through
+  entries declared beforehand.
+- `prepareMosfetCharge`, `meyerCapacitances`, `gateCapacitancesAt`,
+  `depletionCharge`, `mosfetChargeStateAt`, `mosfetChargeStep` and
+  `stampMosfetCharge`.
 
 ### NOT RT-Safe Functions
 
+- `declareMosfetEntries` and `declareMosfetGateEntries` declare matrix
+  entries, which may allocate and changes the system's pattern.
+- `spiceCardText`, `spiceChargeText` and `spiceNumber` build strings.
 - The CUDA batch path (`MosfetLevel1BatchCuda`) performs device allocation
   and host-device transfers.
+
+### Evaluation Cost
+
+One evaluation is one device at one bias. For `MosfetLevel2` and
+`MosfetLevel3` it is `channel()`: the drain current and its derivatives with
+the three voltages. Figures are for one performance core of an Intel Core
+Ultra 7 165H, x86-64 release build, biases spread at random from cutoff to
+saturation. Each is the median of five runs of `Nonlinear_PTEST`, whose runs
+lie within 4.3 % of one another for every row.
+
+| Model           | Card or call               | Time per evaluation | Evaluations per second |
+| --------------- | -------------------------- | ------------------- | ---------------------- |
+| `MosfetLevel1`  | `current()`                | 0.76 ns             | 1320 M                 |
+| `MosfetLevel1`  | `stampValues()`            | 1.40 ns             | 710 M                  |
+| `MosfetLevel2`  | Electrical parameters only | 21.7 ns             | 46 M                   |
+| `MosfetLevel2`  | Every effect of the model  | 122 ns              | 8.2 M                  |
+| `MosfetLevel3`  | Electrical parameters only | 13.3 ns             | 75 M                   |
+| `MosfetLevel3`  | Every effect of the model  | 50.6 ns             | 19.7 M                 |
+| `DiodeShockley` | `current()`                | 3.77 ns             | 265 M                  |
+| `BjtEbersMoll`  | `collectorCurrent()`       | 7.91 ns             | 126 M                  |
+
+The cost of `channel()` follows the effects a card turns on.
 
 ### Recommended Configuration
 
 - Build parameter structs once during configuration and pass them by
-  const reference through the RT loop.
+  const reference through the RT loop. For `MosfetLevel2` and
+  `MosfetLevel3`, call `prepare()` there, once for each transistor and again
+  when its temperature changes.
+- For circuits that depend on conduction below the threshold (dynamic logic,
+  a latch near its trip point), use a model with weak inversion:
+  `MosfetLevel2` or `MosfetLevel3` with `NFS`.
 
 ---
 

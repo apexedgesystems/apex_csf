@@ -127,6 +127,17 @@ public:
   }
 
   /**
+   * @brief Add a current into one net: what addCurrent() adds at its first net.
+   * @param net Net the current flows into.
+   * @param i Current (A).
+   * @note RT-safe: stamps into pre-allocated vector.
+   */
+  void addCurrentInto(NetID net, double i) noexcept {
+    assert(net < netCount_);
+    I_[net] += i;
+  }
+
+  /**
    * @brief Stamp a single matrix entry G[row][col] += value.
    *
    * Unlike addConductance (which enforces symmetric stamps for resistors),

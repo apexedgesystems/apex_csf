@@ -201,11 +201,11 @@ stop-time check each catch it alone.
 
 #### Tests
 
-| Target                                           | What it covers                                                                       |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| `sim_electronics_algorithms_spice_ngspice_uTest` | Loading, both analyses, reported failures, results, one circuit among wrappers       |
-| `NgspiceVerification_Dev`                        | The Level 1 MOSFET model against ngspice (built by the dev-test target, run by hand) |
-| `Ngspice_PTEST`                                  | The cost of making a wrapper, and of loading, solving and reading a divider          |
+| Target                                           | What it covers                                                                                                                                                |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sim_electronics_algorithms_spice_ngspice_uTest` | Loading, both analyses, reported failures, results, one circuit among wrappers                                                                                |
+| `NgspiceVerification_Dev`                        | The Level 1, Level 2 and Level 3 MOSFET models, and the charge Level 2 and Level 3 devices store, against ngspice (built by the dev-test target, run by hand) |
+| `Ngspice_PTEST`                                  | The cost of making a wrapper, and of loading, solving and reading a divider                                                                                   |
 
 #### Data Sources
 

@@ -141,6 +141,42 @@ TEST(MnaSystemSparseTest, CurrentSource_ComputesVoltage) {
   EXPECT_NEAR(result.nodeVoltages[1], -10.0, TOL);
 }
 
+/**
+ * @test A current added into each of two nets one at a time solves to the voltages of the
+ *       same currents added as two sources from ground: 2 mA into net 1, in two parts
+ *       that add, and 3 mA out of net 2 of three 1 kilohm resistors, which is 1/3 V and
+ *       -4/3 V.
+ */
+TEST(MnaSystemSparseTest, CurrentIntoOneNetIsACurrentSourceFromGround) {
+  const auto LOAD = [](MnaSystemSparse& mna) {
+    mna.addConductance(1, 0, 1.0e-3);
+    mna.addConductance(1, 2, 1.0e-3);
+    mna.addConductance(2, 0, 1.0e-3);
+  };
+  MnaSystemSparse sources(3);
+  LOAD(sources);
+  sources.addCurrent(1, 0, 2.0e-3);
+  sources.addCurrent(2, 0, -3.0e-3);
+  ASSERT_TRUE(sources.factorize());
+  const auto SOURCES = sources.solve();
+  ASSERT_TRUE(SOURCES.success);
+
+  MnaSystemSparse into(3);
+  LOAD(into);
+  into.addCurrentInto(1, 0.5e-3);
+  into.addCurrentInto(1, 1.5e-3);
+  into.addCurrentInto(2, -3.0e-3);
+  ASSERT_TRUE(into.factorize());
+  const auto INTO = into.solve();
+  ASSERT_TRUE(INTO.success);
+
+  // Net 1: (2 * 2 mA - 3 mA) / 3 mS; net 2: (2 mA - 2 * 3 mA) / 3 mS.
+  EXPECT_NEAR(INTO.nodeVoltages[1], 1.0 / 3.0, TOL);
+  EXPECT_NEAR(INTO.nodeVoltages[2], -4.0 / 3.0, TOL);
+  EXPECT_NEAR(INTO.nodeVoltages[1], SOURCES.nodeVoltages[1], TOL);
+  EXPECT_NEAR(INTO.nodeVoltages[2], SOURCES.nodeVoltages[2], TOL);
+}
+
 /* ----------------------------- Comparison with Dense ----------------------------- */
 
 /**

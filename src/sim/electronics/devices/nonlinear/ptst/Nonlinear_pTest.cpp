@@ -15,22 +15,47 @@
 #include "src/bench/inc/Perf.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/BjtEbersMoll.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeShockley.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/MosfetCharge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel1.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel2.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/MosfetLevel3.hpp"
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <random>
 #include <vector>
 
 namespace ub = vernier::bench;
+using sim::electronics::algorithms::mna::MnaSystem;
+using sim::electronics::algorithms::mna::MnaSystemSparse;
+using sim::electronics::algorithms::mna::NetID;
 using sim::electronics::devices::nonlinear::BjtEbersMoll;
 using sim::electronics::devices::nonlinear::BjtEbersMollParams;
+using sim::electronics::devices::nonlinear::declareMosfetEntries;
+using sim::electronics::devices::nonlinear::declareMosfetGateEntries;
 using sim::electronics::devices::nonlinear::DiodeShockley;
 using sim::electronics::devices::nonlinear::DiodeShockleyParams;
+using sim::electronics::devices::nonlinear::MosfetChargeStep;
+using sim::electronics::devices::nonlinear::MosfetEntries;
+using sim::electronics::devices::nonlinear::MosfetFoldedStamp;
+using sim::electronics::devices::nonlinear::MosfetGateEntries;
 using sim::electronics::devices::nonlinear::MosfetLevel1;
 using sim::electronics::devices::nonlinear::MosfetLevel1Params;
+using sim::electronics::devices::nonlinear::MosfetLevel2;
+using sim::electronics::devices::nonlinear::MosfetLevel2Device;
+using sim::electronics::devices::nonlinear::MosfetLevel2Instance;
+using sim::electronics::devices::nonlinear::MosfetLevel2Model;
+using sim::electronics::devices::nonlinear::MosfetLevel3;
+using sim::electronics::devices::nonlinear::MosfetLevel3Device;
+using sim::electronics::devices::nonlinear::MosfetLevel3Instance;
+using sim::electronics::devices::nonlinear::MosfetLevel3Model;
+using sim::electronics::devices::nonlinear::MosfetOperatingPoint;
+using sim::electronics::devices::nonlinear::stampMosfetCharge;
+using sim::electronics::devices::nonlinear::stampMosfetFolded;
+using sim::electronics::devices::nonlinear::stampMosfetOperatingPoint;
 
 /* ----------------------------- Test Data ----------------------------- */
 
@@ -89,9 +114,9 @@ PERF_TEST(NonlinearPerf, MosfetLevel1Current_2242) {
       },
       "mosfet_current_2242");
 
-  double perDevice = result.stats.median * 1000.0 / COUNT;
-  std::printf("  %zu devices: %8.0f batches/s  (%.1f ns/device)\n", COUNT, result.callsPerSecond,
-              perDevice);
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
 }
 
 /**
@@ -138,9 +163,9 @@ PERF_TEST(NonlinearPerf, MosfetLevel1FullStamp_2242) {
       },
       "mosfet_full_stamp_2242");
 
-  double perDevice = result.stats.median * 1000.0 / COUNT;
-  std::printf("  %zu devices: %8.0f batches/s  (%.1f ns/device)\n", COUNT, result.callsPerSecond,
-              perDevice);
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
 }
 
 /**
@@ -182,9 +207,291 @@ PERF_TEST(NonlinearPerf, MosfetLevel1StampValues_2242) {
       },
       "mosfet_stampvalues_2242");
 
-  double perDevice = result.stats.median * 1000.0 / COUNT;
-  std::printf("  %zu devices: %8.0f batches/s  (%.1f ns/device)\n", COUNT, result.callsPerSecond,
-              perDevice);
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+}
+
+/* ----------------------------- SPICE Levels ----------------------------- */
+
+/**
+ * @brief Channel evaluations (current and its three derivatives) of one
+ *        prepared device of a SPICE model over 2242 biases, with reverse body
+ *        bias or with the bulk at the source's voltage.
+ *
+ * @tparam Level The model: MosfetLevel2 or MosfetLevel3.
+ * @tparam Device Its prepared device.
+ */
+template <typename Level, typename Device, typename Perf, typename Model, typename Instance>
+static void levelChannel(Perf& perf, const Model& card, const Instance& instance, const char* level,
+                         const char* what, const char* label, bool bulkAtSource = false) {
+  const std::size_t COUNT = 2242;
+  const auto BIASES = generateMosfetBias(COUNT);
+  std::vector<double> vbs(COUNT, 0.0);
+  if (!bulkAtSource) {
+    std::mt19937 gen(43);
+    std::uniform_real_distribution<double> vbsDist(-3.0, 0.0);
+    for (double& v : vbs) {
+      v = vbsDist(gen);
+    }
+  }
+  Device device;
+  ASSERT_TRUE(Level::prepare(card, instance, device));
+  volatile double sink = 0.0;
+
+  std::printf("\n=== %s::channel(), %s (%zu evaluations) ===\n", level, what, COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (std::size_t k = 0; k < COUNT; ++k) {
+      const auto AT = Level::channel(BIASES[k].vgs, BIASES[k].vds, vbs[k], device);
+      sum += AT.id - AT.gm * BIASES[k].vgs - AT.gds * BIASES[k].vds - AT.gmbs * vbs[k];
+    }
+    sink = sum;
+  };
+
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+
+  auto result = perf.throughputLoop(BATCH, label);
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+  EXPECT_TRUE(std::isfinite(sink));
+}
+
+/**
+ * @brief MosfetLevel2 with electrical parameters only: the bulk-charge
+ *        current with a given channel-length modulation.
+ */
+PERF_TEST(NonlinearPerf, MosfetLevel2ChannelElectrical_2242) {
+  UB_PERF_GUARD(perf);
+
+  MosfetLevel2Model card;
+  card.vto = 0.8;
+  card.kp = 60e-6;
+  card.gamma = 0.5;
+  card.phi = 0.65;
+  card.lambda = 0.02;
+  levelChannel<MosfetLevel2, MosfetLevel2Device>(
+      perf, card, MosfetLevel2Instance{.w = 10e-6, .l = 2e-6}, "MosfetLevel2",
+      "electrical parameters", "mosfet_level2_electrical_2242");
+}
+
+/**
+ * @brief MosfetLevel2 with every effect of the model on: short and narrow
+ *        channel, mobility degradation, weak inversion, a limiting velocity
+ *        and a computed channel-length modulation.
+ */
+PERF_TEST(NonlinearPerf, MosfetLevel2ChannelEveryEffect_2242) {
+  UB_PERF_GUARD(perf);
+
+  MosfetLevel2Model card;
+  card.vto = 0.75;
+  card.tox = 35e-9;
+  card.nsub = 3e16;
+  card.nfs = 2e11;
+  card.xj = 0.25e-6;
+  card.ld = 0.15e-6;
+  card.ucrit = 6e4;
+  card.uexp = 0.12;
+  card.vmax = 6e4;
+  card.neff = 2.5;
+  card.delta = 0.8;
+  levelChannel<MosfetLevel2, MosfetLevel2Device>(
+      perf, card, MosfetLevel2Instance{.w = 8e-6, .l = 1.5e-6}, "MosfetLevel2", "every effect",
+      "mosfet_level2_every_effect_2242");
+}
+
+/**
+ * @brief MosfetLevel3 with electrical parameters only: the first-order
+ *        bulk-charge current, no channel-length modulation.
+ */
+PERF_TEST(NonlinearPerf, MosfetLevel3ChannelElectrical_2242) {
+  UB_PERF_GUARD(perf);
+
+  MosfetLevel3Model card;
+  card.vto = 0.8;
+  card.kp = 110e-6;
+  card.gamma = 0.5;
+  card.phi = 0.7;
+  levelChannel<MosfetLevel3, MosfetLevel3Device>(
+      perf, card, MosfetLevel3Instance{.w = 10e-6, .l = 2e-6}, "MosfetLevel3",
+      "electrical parameters", "mosfet_level3_electrical_2242");
+}
+
+/**
+ * @brief MosfetLevel3 with every effect of the model on: short and narrow
+ *        channel, static feedback, mobility modulation, weak inversion, a
+ *        limiting velocity and channel-length modulation.
+ */
+PERF_TEST(NonlinearPerf, MosfetLevel3ChannelEveryEffect_2242) {
+  UB_PERF_GUARD(perf);
+
+  MosfetLevel3Model card;
+  card.vto = 0.75;
+  card.tox = 18e-9;
+  card.nsub = 6e16;
+  card.nfs = 3e11;
+  card.xj = 0.2e-6;
+  card.ld = 0.1e-6;
+  card.vmax = 1.2e5;
+  card.delta = 0.9;
+  card.theta = 0.09;
+  card.eta = 0.04;
+  card.kappa = 0.6;
+  levelChannel<MosfetLevel3, MosfetLevel3Device>(
+      perf, card, MosfetLevel3Instance{.w = 8e-6, .l = 1e-6}, "MosfetLevel3", "every effect",
+      "mosfet_level3_every_effect_2242");
+}
+
+/* ----------------------------- Stamps ----------------------------- */
+
+/// How a benchmark adds a device to a system.
+enum class StampRoute {
+  DENSE,   ///< The linearization, into a dense system by its nets.
+  ENTRIES, ///< The linearization and the five capacitance branches, through declared entries.
+  FOLDED   ///< The same, summed into a folded stamp and added from it.
+};
+
+/**
+ * @brief The stamps of 2242 evaluated LEVEL=2 devices into one system.
+ *
+ * Each device is on four nets of its own, or on three with its bulk on its
+ * source's, as most transistors are wired. The devices are evaluated once,
+ * outside the measurement: a batch is the stamps alone.
+ */
+template <typename Perf>
+static void levelStamps(Perf& perf, StampRoute route, bool bulkOnSource, const char* what,
+                        const char* label) {
+  const std::size_t COUNT = 2242;
+  const std::size_t NET_COUNT = 64;
+  struct Stamped {
+    NetID drain;
+    NetID gate;
+    NetID source;
+    NetID bulk;
+    double vd;
+    double vg;
+    double vs;
+    double vb;
+    MosfetOperatingPoint at;
+    MosfetEntries entries;
+    MosfetGateEntries gateRow;
+  };
+
+  MosfetLevel2Model card;
+  card.vto = 0.8;
+  card.kp = 60e-6;
+  card.gamma = 0.5;
+  card.phi = 0.65;
+  card.lambda = 0.02;
+  MosfetLevel2Device device;
+  ASSERT_TRUE(MosfetLevel2::prepare(card, MosfetLevel2Instance{.w = 10e-6, .l = 2e-6}, device));
+  MosfetChargeStep step;
+  step.gateSource = {1.0e-3, 2.0e-5};
+  step.gateDrain = {3.0e-4, -5.0e-6};
+  step.gateBulk = {7.0e-5, 1.1e-6};
+  step.bulkDrain = {1.3e-4, -1.7e-6};
+  step.bulkSource = {1.9e-4, 2.3e-6};
+
+  MnaSystem dense(NET_COUNT);
+  MnaSystemSparse sparse(NET_COUNT);
+  std::vector<Stamped> devices(COUNT);
+  std::mt19937 gen(44);
+  std::uniform_real_distribution<double> volts(0.0, 5.0);
+  std::uniform_real_distribution<double> below(0.0, 3.0);
+  for (std::size_t k = 0; k < COUNT; ++k) {
+    Stamped& d = devices[k];
+    const auto FIRST = static_cast<NetID>(1 + 4 * (k % 15));
+    d.drain = FIRST;
+    d.gate = FIRST + 1;
+    d.source = FIRST + 2;
+    d.bulk = bulkOnSource ? d.source : FIRST + 3;
+    d.vd = volts(gen);
+    d.vg = volts(gen);
+    d.vs = volts(gen);
+    d.vb = bulkOnSource ? d.vs : d.vs - below(gen);
+    d.at = MosfetLevel2::evaluate(d.vd, d.vg, d.vs, d.vb, device);
+    d.entries = declareMosfetEntries(sparse, d.drain, d.gate, d.source, d.bulk);
+    d.gateRow = declareMosfetGateEntries(sparse, d.drain, d.gate, d.source, d.bulk);
+  }
+
+  std::printf("\n=== MOSFET stamps, %s (%zu devices) ===\n", what, COUNT);
+
+  const auto BATCH = [&] {
+    for (const Stamped& d : devices) {
+      if (route == StampRoute::DENSE) {
+        stampMosfetOperatingPoint(dense, d.drain, d.gate, d.source, d.bulk, d.vd, d.vg, d.vs, d.vb,
+                                  d.at);
+      } else if (route == StampRoute::ENTRIES) {
+        stampMosfetOperatingPoint(sparse, d.entries, d.drain, d.source, d.bulk, d.vd, d.vg, d.vs,
+                                  d.vb, d.at);
+        stampMosfetCharge(sparse, d.entries, d.gateRow, d.drain, d.gate, d.source, d.bulk, step);
+      } else {
+        MosfetFoldedStamp folded;
+        stampMosfetOperatingPoint(folded, d.entries.ties, d.vd, d.vg, d.vs, d.vb, d.at);
+        stampMosfetCharge(folded, d.entries.ties, step);
+        stampMosfetFolded(sparse, d.entries, d.gateRow, d.drain, d.gate, d.source, d.bulk, folded);
+      }
+    }
+  };
+
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+
+  auto result = perf.throughputLoop(BATCH, label);
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu devices: %8.0f batches/s  (%.2f ns/device)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
+}
+
+/** @brief The dense stamp of a linearization, each device on four nets. */
+PERF_TEST(NonlinearPerf, MosfetStampDense_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::DENSE, false, "dense, four nets", "mosfet_stamp_dense_2242");
+}
+
+/** @brief The dense stamp of a linearization, each device's bulk on its source. */
+PERF_TEST(NonlinearPerf, MosfetStampDenseBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::DENSE, true, "dense, bulk on source",
+              "mosfet_stamp_dense_bulk_on_source_2242");
+}
+
+/** @brief Linearization and capacitance branches through declared entries, four nets. */
+PERF_TEST(NonlinearPerf, MosfetStampEntries_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::ENTRIES, false, "declared entries, four nets",
+              "mosfet_stamp_entries_2242");
+}
+
+/** @brief Linearization and capacitance branches through declared entries, bulk on source. */
+PERF_TEST(NonlinearPerf, MosfetStampEntriesBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::ENTRIES, true, "declared entries, bulk on source",
+              "mosfet_stamp_entries_bulk_on_source_2242");
+}
+
+/** @brief Linearization and capacitance branches folded and added, four nets. */
+PERF_TEST(NonlinearPerf, MosfetStampFolded_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::FOLDED, false, "folded, four nets", "mosfet_stamp_folded_2242");
+}
+
+/** @brief Linearization and capacitance branches folded and added, bulk on source. */
+PERF_TEST(NonlinearPerf, MosfetStampFoldedBulkOnSource_2242) {
+  UB_PERF_GUARD(perf);
+  levelStamps(perf, StampRoute::FOLDED, true, "folded, bulk on source",
+              "mosfet_stamp_folded_bulk_on_source_2242");
 }
 
 /* ----------------------------- DiodeShockley ----------------------------- */
@@ -227,9 +534,9 @@ PERF_TEST(NonlinearPerf, DiodeShockleyEval_1000) {
       },
       "diode_1000");
 
-  double perDevice = result.stats.median * 1000.0 / COUNT;
-  std::printf("  %zu diodes: %8.0f batches/s  (%.1f ns/diode)\n", COUNT, result.callsPerSecond,
-              perDevice);
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu diodes: %8.0f batches/s  (%.2f ns/diode)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
 }
 
 /* ----------------------------- BjtEbersMoll ----------------------------- */
@@ -280,9 +587,9 @@ PERF_TEST(NonlinearPerf, BjtEbersMollEval_500) {
       },
       "bjt_500");
 
-  double perDevice = result.stats.median * 1000.0 / COUNT;
-  std::printf("  %zu BJTs: %8.0f batches/s  (%.1f ns/BJT)\n", COUNT, result.callsPerSecond,
-              perDevice);
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu BJTs: %8.0f batches/s  (%.2f ns/BJT)\n", COUNT, result.callsPerSecond,
+              PER_DEVICE);
 }
 
 PERF_MAIN()
