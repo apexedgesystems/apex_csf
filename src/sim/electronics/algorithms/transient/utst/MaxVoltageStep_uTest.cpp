@@ -437,10 +437,11 @@ struct AtRest {
 } // namespace
 
 /**
- * @test A step has a length above zero that moves time: zero, a negative length, one that
- * is not a number or not finite, and one lost in the rounding of time() + dt are refused
- * with nothing stamped, the state and the time as they were, and the step counted and
- * reported as failed. The shortest length that does move time is a step.
+ * @test A step has a length above zero that moves time to a finite time: zero, a negative
+ * length, one that is not a number or not finite, one lost in the rounding of time() + dt
+ * and one that ends past the largest double are refused with nothing stamped, the state
+ * and the time as they were, and the step counted and reported as failed. The shortest
+ * length that does move time is a step, and so is one that ends on the largest double.
  */
 TEST(MaxVoltageStepTest, StepOfNoLengthIsRefusedWithNothingSolved) {
   for (const double LENGTH : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
@@ -467,6 +468,21 @@ TEST(MaxVoltageStepTest, StepOfNoLengthIsRefusedWithNothingSolved) {
   EXPECT_EQ(rig.solver.time(), 0x1p20);
   ASSERT_EQ(rig.solver.step(0x1p-32, rig.state), TransientStatus::SUCCESS);
   EXPECT_EQ(rig.solver.time(), 0x1p20 + 0x1p-32);
+
+  // From 1e308 s another 1e308 s ends past every double; what is left up to the largest
+  // one does not.
+  const double LARGEST = std::numeric_limits<double>::max();
+  AtRest far(true);
+  ASSERT_EQ(far.solver.step(1.0e308, far.state), TransientStatus::SUCCESS);
+  const int FAR_STAMPS = far.stamps;
+  far.state.nodeVoltages[1] = 0.25;
+  EXPECT_EQ(far.solver.step(1.0e308, far.state), TransientStatus::ERROR_INVALID_CONFIG);
+  EXPECT_EQ(far.stamps, FAR_STAMPS);
+  EXPECT_EQ(far.solver.time(), 1.0e308);
+  EXPECT_DOUBLE_EQ(far.state.nodeVoltages[1], 0.25);
+  EXPECT_EQ(far.solver.failedStepCount(), 1U);
+  ASSERT_EQ(far.solver.step(LARGEST - 1.0e308, far.state), TransientStatus::SUCCESS);
+  EXPECT_EQ(far.solver.time(), LARGEST);
 
   // A step that is one linear solve is refused the same way.
   TransientSolver linear(2);
@@ -592,9 +608,16 @@ TEST(MaxVoltageStepTest, AttemptsAreNoShorterThanTimeResolves) {
 /**
  * @test A step ends on its end, whatever its attempts' lengths add up to.
  *
- * A step of 1 s and 2^-41 s more, capped at 1 s: what the cap would leave is under a
- * million-millionth of the step and is taken with the attempt, so the step is one attempt
- * of its whole length. A step of 1 s capped at 10 us lengthens attempt by attempt, and one
+ * A step of 1 s and 2^-41 s more, capped at 1 s: the first attempt is the cap's second, and
+ * what it leaves, under a million-millionth of the step, is an attempt of its own. A step
+ * of 1 s capped at the double below 1 s, nearer the end than time resolves there: the
+ * first attempt ends 2^-51 s short of the end and the second is that length. At 1 s, a
+ * step of three spacings of time capped at two and a half cannot be divided into two
+ * attempts time resolves and is refused with nothing attempted; uncapped it is one
+ * attempt. A step of 1 s capped at 1 s is one attempt: a cap as long as the step changes
+ * nothing. A step of 1 s and 2^-45 s more capped at half a second: the second attempt
+ * has no cap, and what it would leave is taken with it. A step of 1 s capped at 10 us
+ * lengthens attempt by attempt, and one
  * capped at 0.3 s takes three of those and what is left: each ends at 1 s exactly, with
  * attempts that add up to it and time later at every one. From 0.3 s, a step of 0.9 s
  * capped at 0.15 s is attempts of 0.15 s, 0.3 s and the rest. Their lengths added to 0.3 s
@@ -607,9 +630,42 @@ TEST(MaxVoltageStepTest, StepEndsOnItsEndWhateverItsAttemptsAddUpTo) {
   AtRest tail(true);
   tail.solver.setFirstAttempt(1.0);
   ASSERT_EQ(tail.solver.step(WITH_TAIL, tail.state), TransientStatus::SUCCESS);
-  EXPECT_EQ(tail.attempted, std::vector<double>{WITH_TAIL});
+  EXPECT_EQ(tail.attempted, (std::vector<double>{1.0, 0x1p-41}));
+  EXPECT_TRUE(tail.timeMovedAtEveryAttempt());
   EXPECT_EQ(tail.solver.time(), WITH_TAIL);
   EXPECT_EQ(tail.state.time, WITH_TAIL);
+
+  AtRest near(true);
+  near.solver.setFirstAttempt(std::nextafter(1.0, 0.0));
+  ASSERT_EQ(near.solver.step(1.0, near.state), TransientStatus::SUCCESS);
+  EXPECT_EQ(near.attempted, (std::vector<double>{1.0 - 0x1p-51, 0x1p-51}));
+  EXPECT_TRUE(near.timeMovedAtEveryAttempt());
+  EXPECT_EQ(near.solver.time(), 1.0);
+
+  for (const bool CAPPED : {true, false}) {
+    AtRest late(true);
+    ASSERT_EQ(late.solver.step(1.0, late.state), TransientStatus::SUCCESS) << CAPPED;
+    late.attempted.clear();
+    if (CAPPED) {
+      late.solver.setFirstAttempt(0x1.4p-51);
+    }
+    EXPECT_EQ(late.solver.step(0x1.8p-51, late.state),
+              CAPPED ? TransientStatus::ERROR_INVALID_CONFIG : TransientStatus::SUCCESS);
+    EXPECT_EQ(late.attempted, CAPPED ? std::vector<double>{} : std::vector<double>{0x1.8p-51});
+    EXPECT_EQ(late.solver.time(), CAPPED ? 1.0 : 1.0 + 0x1.8p-51);
+  }
+
+  AtRest whole(true);
+  whole.solver.setFirstAttempt(1.0);
+  ASSERT_EQ(whole.solver.step(1.0, whole.state), TransientStatus::SUCCESS);
+  EXPECT_EQ(whole.attempted, std::vector<double>{1.0});
+  EXPECT_EQ(whole.solver.time(), 1.0);
+
+  AtRest halves;
+  halves.solver.setFirstAttempt(0.5);
+  ASSERT_EQ(halves.solver.step(1.0 + 0x1p-45, halves.state), TransientStatus::SUCCESS);
+  EXPECT_EQ(halves.attempted, (std::vector<double>{0.5, 0.5 + 0x1p-45}));
+  EXPECT_EQ(halves.solver.time(), 1.0 + 0x1p-45);
 
   for (const bool EASY : {true, false}) {
     AtRest rig(EASY);
@@ -686,4 +742,205 @@ TEST(MaxVoltageStepTest, LengthTooShortToDivideIsNeverCutToNothing) {
   EXPECT_EQ(rig.attempted, (std::vector<double>{8.0 * SMALLEST, SMALLEST}));
   EXPECT_EQ(rig.solver.time(), 0.0);
   EXPECT_TRUE(rig.accepted.empty());
+}
+
+/**
+ * @test An attempt that is discarded for not converging is followed by a shorter one or
+ * ends the step.
+ *
+ * At 1 s time is spaced 2^-52 s apart and no attempt is shorter than the resolution, a
+ * little over two spacings. No solve converges. A step of two spacings is under the
+ * resolution and is one attempt. A step of three or of four has no shorter attempt: one at
+ * the resolution would leave less than the resolution. Each is one attempt, not cut, and
+ * the step is refused for convergence. A step of five is cut once, to the resolution, and
+ * refused there. Time and the state are as they were. Past sixteen attempts the rig lets a
+ * solve converge, so a step that repeated an attempt would return SUCCESS.
+ *
+ * A cut that leaves the resolution exactly is made: a step of 2^-30 s that ends on 2^20 s,
+ * where the resolution is 2^-31 s, is cut once to 2^-31 s and refused there.
+ */
+TEST(MaxVoltageStepTest, AttemptNotConvergingIsFollowedByAShorterOneOrEndsTheStep) {
+  const double SPACING = 0x1p-52;
+  for (const double SPACINGS : {2.0, 3.0, 4.0, 5.0}) {
+    const double LENGTH = SPACINGS * SPACING;
+    const double RESOLUTION = 2.0 * (1.0 + LENGTH) * std::numeric_limits<double>::epsilon();
+    AtRest rig(true);
+    ASSERT_EQ(rig.solver.step(1.0, rig.state), TransientStatus::SUCCESS) << SPACINGS;
+    rig.attempted.clear();
+    rig.accepted.clear();
+    rig.unsettled = true;
+    rig.solver.setNrPreBatchCallback([&rig](double h) {
+      rig.attempted.push_back(h);
+      rig.unsettled = rig.attempted.size() <= 16;
+    });
+    rig.state.nodeVoltages[1] = 0.25;
+    EXPECT_EQ(rig.solver.step(LENGTH, rig.state), TransientStatus::ERROR_CONVERGENCE) << SPACINGS;
+    const bool CUT = SPACINGS == 5.0;
+    EXPECT_EQ(rig.attempted,
+              CUT ? (std::vector<double>{LENGTH, RESOLUTION}) : std::vector<double>{LENGTH})
+        << SPACINGS;
+    EXPECT_EQ(rig.solver.rejectedAttemptCount(), CUT ? 1U : 0U) << SPACINGS;
+    EXPECT_TRUE(rig.accepted.empty()) << SPACINGS;
+    EXPECT_EQ(rig.solver.time(), 1.0) << SPACINGS;
+    EXPECT_EQ(rig.state.time, 1.0) << SPACINGS;
+  }
+
+  const double FROM = 0x1p20 - 0x1p-30;
+  AtRest rig(true);
+  ASSERT_EQ(rig.solver.step(FROM, rig.state), TransientStatus::SUCCESS);
+  ASSERT_EQ(rig.solver.time(), FROM);
+  rig.attempted.clear();
+  rig.unsettled = true;
+  rig.solver.setNrPreBatchCallback([&rig](double h) {
+    rig.attempted.push_back(h);
+    rig.unsettled = rig.attempted.size() <= 16;
+  });
+  EXPECT_EQ(rig.solver.step(0x1p-30, rig.state), TransientStatus::ERROR_CONVERGENCE);
+  EXPECT_EQ(rig.attempted, (std::vector<double>{0x1p-30, 0x1p-31}));
+  EXPECT_EQ(rig.solver.rejectedAttemptCount(), 1U);
+  EXPECT_EQ(rig.solver.time(), FROM);
+}
+
+/**
+ * @test An attempt that moves a net past the bound is followed by a shorter one or is
+ * accepted over the bound.
+ *
+ * At 1 s, a source that steps a net by 1 V under a bound of 0.1 V, in a step of two, three,
+ * four and five spacings of time. Up to four there is no shorter attempt and the step is
+ * one attempt, accepted over the bound. At five the attempt is cut once, to the
+ * resolution, accepted there over the bound, and the rest of the step is one attempt more.
+ * Each step ends on its end with the net at the source's volt. Past sixteen attempts the
+ * bound is taken off, so a step that repeated an attempt would show it in their number.
+ */
+TEST(MaxVoltageStepTest, AttemptOverTheBoundIsFollowedByAShorterOneOrAccepted) {
+  const double SPACING = 0x1p-52;
+  for (const double SPACINGS : {2.0, 3.0, 4.0, 5.0}) {
+    const double LENGTH = SPACINGS * SPACING;
+    const double RESOLUTION = 2.0 * (1.0 + LENGTH) * std::numeric_limits<double>::epsilon();
+    TransientSolver solver(2);
+    solver.setSparse(true);
+    solver.setAlwaysReanalyze(true);
+    solver.setStepCutting(true);
+    double volts = 0.0;
+    std::vector<double> attempted;
+    solver.setStatefulStampCallbackSparse(
+        [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+          mna.addVoltageSource(1, 0, volts);
+        });
+    solver.setNrPreBatchCallback([&](double h) {
+      attempted.push_back(h);
+      if (attempted.size() > 16) {
+        solver.setMaxVoltageStep(0.0);
+      }
+    });
+    TransientState state;
+    ASSERT_EQ(solver.step(1.0, state), TransientStatus::SUCCESS) << SPACINGS;
+    attempted.clear();
+    solver.setMaxVoltageStep(0.1);
+    volts = 1.0;
+    ASSERT_EQ(solver.step(LENGTH, state), TransientStatus::SUCCESS) << SPACINGS;
+    const bool CUT = SPACINGS == 5.0;
+    if (CUT) {
+      ASSERT_EQ(attempted.size(), 3U);
+      EXPECT_EQ(attempted[0], LENGTH);
+      EXPECT_EQ(attempted[1], RESOLUTION);
+      EXPECT_EQ(attempted[2], LENGTH - RESOLUTION);
+    } else {
+      EXPECT_EQ(attempted, std::vector<double>{LENGTH}) << SPACINGS;
+    }
+    EXPECT_EQ(solver.voltageStepRejectionCount(), CUT ? 1U : 0U) << SPACINGS;
+    EXPECT_EQ(solver.time(), 1.0 + LENGTH) << SPACINGS;
+    EXPECT_DOUBLE_EQ(state.nodeVoltages[1], 1.0) << SPACINGS;
+  }
+}
+
+/**
+ * @test A retry is the shorter length it was cut to, and is not lengthened by what it
+ * would leave.
+ *
+ * A step of 1 s whose first attempt leaves one floor and a little more, and whose second
+ * attempt, of all that is left, does not converge. With the little more at half a
+ * million-millionth of a second, the second attempt is cut to the floor, the retry is the
+ * floor's length and converges, and what it leaves is the last attempt: four attempts, and
+ * the step ends on 1 s. With the little more under what time resolves, a retry at the
+ * floor would leave no attempt: the second attempt is not cut and the step is refused for
+ * convergence at the end of the first. Past sixteen attempts every solve converges.
+ *
+ * The bound's retry is held the same way: with a source that steps the net by 1 V after
+ * the first attempt, under a bound of 0.1 V, the second attempt is cut to the floor, the
+ * retry is accepted there over the bound, and what it leaves is the last attempt. Past
+ * sixteen attempts the bound is taken off.
+ */
+TEST(MaxVoltageStepTest, RetryIsNotLengthenedByWhatItWouldLeave) {
+  const double RESOLUTION = 2.0 * std::numeric_limits<double>::epsilon();
+  for (const double MORE : {5.0e-13, 2.0e-16}) {
+    const double FIRST = (1.0 - MORE) * 262144.0 / 262145.0;
+    const double FLOOR = FIRST / 262144.0;
+    const double REST = 1.0 - FIRST;
+    const double GAP = REST - FLOOR;
+    const bool RESOLVED = MORE > 1.0e-13;
+    ASSERT_GT(GAP, 0.0) << MORE;
+    ASSERT_EQ(GAP >= RESOLUTION, RESOLVED) << MORE;
+    ASSERT_LT(GAP, 1.0e-12) << MORE;
+
+    AtRest rig(true);
+    rig.solver.setNrPreBatchCallback([&rig, REST](double h) {
+      rig.attempted.push_back(h);
+      rig.unsettled = h == REST && rig.attempted.size() <= 16;
+    });
+    rig.solver.setFirstAttempt(FIRST);
+    const TransientStatus STATUS = rig.solver.step(1.0, rig.state);
+    if (RESOLVED) {
+      EXPECT_EQ(STATUS, TransientStatus::SUCCESS);
+      ASSERT_EQ(rig.attempted.size(), 4U);
+      EXPECT_EQ(rig.attempted[0], FIRST);
+      EXPECT_EQ(rig.attempted[1], REST);
+      EXPECT_EQ(rig.attempted[2], FLOOR);
+      EXPECT_GT(rig.attempted[3], 0.0);
+      EXPECT_LT(rig.attempted[3], 1.0e-12);
+      EXPECT_EQ(rig.solver.rejectedAttemptCount(), 1U);
+      EXPECT_EQ(rig.accepted.size(), 3U);
+      EXPECT_EQ(rig.solver.time(), 1.0);
+    } else {
+      EXPECT_EQ(STATUS, TransientStatus::ERROR_CONVERGENCE);
+      EXPECT_EQ(rig.attempted, (std::vector<double>{FIRST, REST}));
+      EXPECT_EQ(rig.solver.rejectedAttemptCount(), 0U);
+      EXPECT_EQ(rig.accepted.size(), 1U);
+      EXPECT_EQ(rig.solver.time(), FIRST);
+    }
+  }
+
+  const double FIRST = (1.0 - 5.0e-13) * 262144.0 / 262145.0;
+  const double FLOOR = FIRST / 262144.0;
+  const double REST = 1.0 - FIRST;
+  TransientSolver solver(2);
+  solver.setSparse(true);
+  solver.setAlwaysReanalyze(true);
+  solver.setStepCutting(true);
+  solver.setMaxVoltageStep(0.1);
+  double volts = 0.0;
+  std::vector<double> attempted;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        mna.addVoltageSource(1, 0, volts);
+      });
+  solver.setNrPreBatchCallback([&](double h) {
+    attempted.push_back(h);
+    if (attempted.size() > 16) {
+      solver.setMaxVoltageStep(0.0);
+    }
+  });
+  solver.setAttemptAcceptedCallback([&](double /*h*/) { volts = 1.0; });
+  solver.setFirstAttempt(FIRST);
+  TransientState state;
+  ASSERT_EQ(solver.step(1.0, state), TransientStatus::SUCCESS);
+  ASSERT_EQ(attempted.size(), 4U);
+  EXPECT_EQ(attempted[0], FIRST);
+  EXPECT_EQ(attempted[1], REST);
+  EXPECT_EQ(attempted[2], FLOOR);
+  EXPECT_GT(attempted[3], 0.0);
+  EXPECT_LT(attempted[3], 1.0e-12);
+  EXPECT_EQ(solver.voltageStepRejectionCount(), 1U);
+  EXPECT_EQ(solver.time(), 1.0);
+  EXPECT_DOUBLE_EQ(state.nodeVoltages[1], 1.0);
 }

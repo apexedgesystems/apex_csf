@@ -1307,6 +1307,58 @@ TEST(NonlinearOperatingPointTest, NoStampOrNoFloorIsAConfigurationError) {
 }
 
 /**
+ * @test The operating point starts a net it has no voltage for from 0 V, and refuses more
+ * starting voltages than the circuit has nets.
+ *
+ * Ground and two nets, 5 V across two equal resistors. With no starting voltage, one, two
+ * and three, the first stamp is given the voltages there were and 0 V for the rest, the
+ * operating point is found and prevVoltages() holds one voltage for each net. With five the
+ * call is a configuration error: nothing is stamped and the five are as they were.
+ */
+TEST(NonlinearOperatingPointTest, StartingVoltagesAreFilledToTheCircuitAndNoMoreAreTaken) {
+  for (const std::size_t GIVEN : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+    TransientSolver solver(3);
+    solver.setSparse(true);
+    std::vector<double> first;
+    int stamps = 0;
+    solver.setStatefulStampCallbackSparse(
+        [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& v) {
+          if (stamps++ == 0) {
+            first = v;
+          }
+          stampDivider(mna, 5.0);
+        });
+    solver.prevVoltages().assign(GIVEN, 0.75);
+    TransientState state;
+    ASSERT_EQ(solver.computeOperatingPoint(state), TransientStatus::SUCCESS) << GIVEN;
+    std::vector<double> started(3, 0.0);
+    std::fill_n(started.begin(), GIVEN, 0.75);
+    EXPECT_EQ(first, started) << GIVEN;
+    ASSERT_EQ(state.nodeVoltages.size(), 3U) << GIVEN;
+    EXPECT_NEAR(state.nodeVoltages[2], 2.5, 1e-9) << GIVEN;
+    ASSERT_EQ(solver.prevVoltages().size(), 3U) << GIVEN;
+    EXPECT_NEAR(solver.prevVoltages()[2], 2.5, 1e-9) << GIVEN;
+  }
+
+  TransientSolver solver(3);
+  solver.setSparse(true);
+  int stamps = 0;
+  solver.setStatefulStampCallbackSparse(
+      [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        ++stamps;
+        stampDivider(mna, 5.0);
+      });
+  solver.prevVoltages().assign(5, 0.75);
+  TransientState state;
+  state.nodeVoltages = {0.0, 0.25, 0.5};
+  EXPECT_EQ(solver.computeOperatingPoint(state), TransientStatus::ERROR_INVALID_CONFIG);
+  EXPECT_EQ(stamps, 0);
+  EXPECT_EQ(solver.prevVoltages(), std::vector<double>(5, 0.75));
+  EXPECT_EQ(state.nodeVoltages, (std::vector<double>{0.0, 0.25, 0.5}));
+  EXPECT_EQ(solver.newtonIterationCount(), 0U);
+}
+
+/**
  * @test An operating point that is found is written to the state, source currents with it,
  * and is where the reactive elements start from: a step taken from it stays on it.
  *
@@ -2017,16 +2069,19 @@ TEST(NonlinearStepTest, EveryCutStopsAtTheFloor) {
 /* ----------------------------- Sizes ----------------------------- */
 
 /**
- * @test A state or a set of previous voltages longer than the circuit has nets is cut to
- * the nets, and a shorter one filled, before a Newton step reads either.
+ * @test A state or a set of previous voltages shorter than the circuit has nets is filled
+ * before a Newton step reads either, and a longer one of either is refused as it came.
  *
  * Ground and one net, a volt on a siemens, and a step covered in two attempts. The state
- * comes with five voltages, with none, and with its two; the previous voltages with five.
- * Each time the step is the same and both are left with one voltage per net. A step that
- * is refused leaves them at that length too.
+ * comes with no voltage, with one and with its two, the previous voltages with one: each
+ * time the step is the same and both are left with one voltage per net. A state of five
+ * voltages, and previous voltages of five, is a configuration error: nothing is stamped,
+ * both are as they came, time has not moved and the step is counted as failed. A step that
+ * is refused for want of convergence leaves a state and previous voltages it filled at one
+ * voltage per net. A step that is one linear solve takes a longer state as it is.
  */
-TEST(NonlinearStepTest, StateOfAnotherLengthIsBroughtToTheCircuitsNets) {
-  for (const std::size_t LENGTH : {std::size_t{5}, std::size_t{0}, std::size_t{2}}) {
+TEST(NonlinearStepTest, ShorterStateIsFilledAndALongerOneRefused) {
+  for (const std::size_t LENGTH : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
     OneNet rig(true);
     int asked = 0;
     rig.solver.setStatefulStampCallbackSparse(
@@ -2036,8 +2091,8 @@ TEST(NonlinearStepTest, StateOfAnotherLengthIsBroughtToTheCircuitsNets) {
     // Agreeing at every fifth ask keeps the second attempt as long as the first.
     rig.solver.setAcceptCallback([&](const std::vector<double>&) { return ++asked % 5 == 0; });
     rig.solver.setFirstAttempt(0.5);
-    rig.state.nodeVoltages.assign(LENGTH, 0.25);
-    rig.solver.prevVoltages().assign(5, 0.0);
+    rig.state.nodeVoltages.assign(LENGTH, 0.0);
+    rig.solver.prevVoltages().assign(1, 0.0);
     ASSERT_EQ(rig.solver.step(1.0, rig.state), TransientStatus::SUCCESS) << LENGTH;
     EXPECT_EQ(asked, 10) << LENGTH;
     ASSERT_EQ(rig.state.nodeVoltages.size(), 2U) << LENGTH;
@@ -2050,6 +2105,34 @@ TEST(NonlinearStepTest, StateOfAnotherLengthIsBroughtToTheCircuitsNets) {
     EXPECT_EQ(rig.state.nodeVoltages.size(), 2U) << LENGTH;
   }
 
+  for (const bool LONG_STATE : {true, false}) {
+    for (const bool CUTTING : {true, false}) {
+      OneNet rig(CUTTING);
+      int stamps = 0;
+      rig.solver.setStatefulStampCallbackSparse(
+          [&](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+            ++stamps;
+            stampVoltAndSiemens(mna, 1.0);
+          });
+      const std::vector<double> FIVE(5, 0.25);
+      const std::vector<double> TWO = {0.0, 0.5};
+      rig.state.nodeVoltages = LONG_STATE ? FIVE : TWO;
+      rig.solver.prevVoltages() = LONG_STATE ? TWO : FIVE;
+      EXPECT_EQ(rig.solver.step(1.0, rig.state), TransientStatus::ERROR_INVALID_CONFIG);
+      EXPECT_EQ(stamps, 0);
+      EXPECT_EQ(rig.state.nodeVoltages, LONG_STATE ? FIVE : TWO);
+      EXPECT_EQ(rig.solver.prevVoltages(), LONG_STATE ? TWO : FIVE);
+      EXPECT_EQ(rig.solver.time(), 0.0);
+      EXPECT_EQ(rig.solver.failedStepCount(), 1U);
+
+      // At the circuit's length the same step is taken.
+      rig.state.nodeVoltages = TWO;
+      rig.solver.prevVoltages() = TWO;
+      ASSERT_EQ(rig.solver.step(1.0, rig.state), TransientStatus::SUCCESS);
+      EXPECT_DOUBLE_EQ(rig.state.nodeVoltages[1], 1.0);
+    }
+  }
+
   OneNet rig(false);
   rig.solver.setRequireConvergence(true);
   rig.solver.setStatefulStampCallbackSparse(
@@ -2057,8 +2140,184 @@ TEST(NonlinearStepTest, StateOfAnotherLengthIsBroughtToTheCircuitsNets) {
         stampVoltAndSiemens(mna, 1.0);
       });
   rig.solver.setAcceptCallback([](const std::vector<double>&) { return false; });
-  rig.state.nodeVoltages.assign(5, 0.25);
+  rig.state.nodeVoltages.clear();
+  rig.solver.prevVoltages().assign(1, 0.0);
   EXPECT_EQ(rig.solver.step(1.0, rig.state), TransientStatus::ERROR_CONVERGENCE);
   ASSERT_EQ(rig.state.nodeVoltages.size(), 2U);
   EXPECT_DOUBLE_EQ(rig.state.nodeVoltages[1], 0.0);
+  EXPECT_EQ(rig.solver.prevVoltages(), (std::vector<double>{0.0, 0.0}));
+
+  TransientSolver linear(2);
+  linear.setSparse(true);
+  linear.setStatefulStampCallbackSparse(
+      [](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+        stampVoltAndSiemens(mna, 1.0);
+      });
+  TransientState longer;
+  longer.nodeVoltages.assign(5, 0.25);
+  ASSERT_EQ(linear.step(1.0, longer), TransientStatus::SUCCESS);
+  ASSERT_EQ(longer.nodeVoltages.size(), 5U);
+  EXPECT_DOUBLE_EQ(longer.nodeVoltages[1], 1.0);
+  EXPECT_DOUBLE_EQ(longer.nodeVoltages[4], 0.25);
+}
+
+/* ----------------------------- Iterates That Are Not Finite ----------------------------- */
+
+/**
+ * @test An iterate the limiting callback leaves at no finite voltage is not a solve.
+ *
+ * A 1 V source on a siemens, and a limiting callback that puts the net at a voltage that is
+ * not a number, or at either infinity. Without step cutting the step is one attempt and is
+ * refused as unsolvable. With it the attempt is cut six times, to the floor, and the step
+ * is refused there. Neither the accept callback nor the attempt-accepted callback is
+ * called, the state, the previous voltages and time are as they were, and the step is not
+ * counted as unconverged. A callback that leaves the net where the solve put it is the
+ * control: one attempt, accepted at 1 V.
+ */
+TEST(NonlinearStepTest, IterateTheLimitCallbackLeavesNotFiniteIsNotASolve) {
+  const double INFINITE = std::numeric_limits<double>::infinity();
+  for (const bool CUTTING : {false, true}) {
+    for (const double LEFT_AT :
+         {std::numeric_limits<double>::quiet_NaN(), INFINITE, -INFINITE, 1.0}) {
+      const bool FINITE = std::isfinite(LEFT_AT);
+      OneNet rig(CUTTING);
+      int asked = 0;
+      int accepted = 0;
+      int limited = 0;
+      rig.solver.setStatefulStampCallbackSparse(
+          [](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+            stampVoltAndSiemens(mna, 1.0);
+          });
+      rig.solver.setAcceptCallback([&](const std::vector<double>&) {
+        ++asked;
+        return true;
+      });
+      rig.solver.setAttemptAcceptedCallback([&](double /*h*/) { ++accepted; });
+      rig.solver.setNrLimitCallback(
+          [&](std::vector<double>& solved, const std::vector<double>& /*last*/) {
+            ++limited;
+            solved[1] = LEFT_AT;
+          });
+      const std::vector<double> BEFORE = {0.0, 0.25};
+      rig.state.nodeVoltages = BEFORE;
+      rig.state.branchCurrents = {0.125};
+      rig.solver.prevVoltages() = BEFORE;
+      const TransientStatus STATUS = rig.solver.step(1.0, rig.state);
+      if (FINITE) {
+        EXPECT_EQ(STATUS, TransientStatus::SUCCESS) << CUTTING;
+        EXPECT_EQ(accepted, 1) << CUTTING;
+        EXPECT_DOUBLE_EQ(rig.state.nodeVoltages[1], 1.0) << CUTTING;
+        EXPECT_EQ(rig.solver.time(), 1.0) << CUTTING;
+        EXPECT_EQ(rig.solver.failedStepCount(), 0U) << CUTTING;
+        continue;
+      }
+      EXPECT_EQ(STATUS, TransientStatus::ERROR_STEP_FAILED) << LEFT_AT << CUTTING;
+      EXPECT_EQ(asked, 0) << LEFT_AT << CUTTING;
+      EXPECT_EQ(accepted, 0) << LEFT_AT << CUTTING;
+      EXPECT_EQ(limited, CUTTING ? 7 : 1) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.solver.rejectedAttemptCount(), CUTTING ? 6U : 0U) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.state.nodeVoltages, BEFORE) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.state.branchCurrents, std::vector<double>{0.125}) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.solver.prevVoltages(), BEFORE) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.solver.time(), 0.0) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.state.time, 0.0) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.solver.failedStepCount(), 1U) << LEFT_AT << CUTTING;
+      EXPECT_EQ(rig.solver.unconvergedStepCount(), 0U) << LEFT_AT << CUTTING;
+    }
+  }
+}
+
+/**
+ * @test A damped move that no double holds is not a solve.
+ *
+ * A net at -1e308 V whose source is at +1e308 V, with a damping voltage of 1 V: the move
+ * is past the largest double, and a fraction of it is not a number. With one, two or three
+ * iterations allowed, with step cutting and without, the step is refused as unsolvable
+ * with the state, the previous voltages and time as they were, the accept callback not
+ * asked and the step not counted as unconverged. At 1e100 V the move is a number: without
+ * step cutting the last iterate is accepted as it stands, finite, and counted as
+ * unconverged, and with it the step is refused for want of convergence.
+ */
+TEST(NonlinearStepTest, DampedMoveNoDoubleHoldsIsNotASolve) {
+  for (const std::size_t LIMIT : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+    for (const bool CUTTING : {false, true}) {
+      for (const double FAR : {1.0e308, 1.0e100}) {
+        const bool HELD = FAR < 1.0e200;
+        OneNet rig(CUTTING);
+        int asked = 0;
+        rig.solver.setStatefulStampCallbackSparse(
+            [FAR](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& /*v*/) {
+              mna.addVoltageSource(1, 0, FAR);
+            });
+        rig.solver.setAcceptCallback([&](const std::vector<double>&) {
+          ++asked;
+          return true;
+        });
+        rig.solver.setNewtonDampingVolts(1.0);
+        rig.solver.setNewtonIterationLimit(LIMIT);
+        const std::vector<double> BEFORE = {0.0, -FAR};
+        rig.state.nodeVoltages = BEFORE;
+        rig.solver.prevVoltages() = BEFORE;
+        const TransientStatus STATUS = rig.solver.step(1.0, rig.state);
+        EXPECT_EQ(asked, 0) << LIMIT << CUTTING << FAR;
+        EXPECT_TRUE(std::isfinite(rig.state.nodeVoltages[1])) << LIMIT << CUTTING << FAR;
+        if (HELD && !CUTTING) {
+          EXPECT_EQ(STATUS, TransientStatus::SUCCESS) << LIMIT;
+          EXPECT_EQ(rig.solver.unconvergedStepCount(), 1U) << LIMIT;
+          EXPECT_EQ(rig.solver.time(), 1.0) << LIMIT;
+          continue;
+        }
+        EXPECT_EQ(STATUS,
+                  HELD ? TransientStatus::ERROR_CONVERGENCE : TransientStatus::ERROR_STEP_FAILED)
+            << LIMIT << CUTTING;
+        EXPECT_EQ(rig.state.nodeVoltages, BEFORE) << LIMIT << CUTTING << FAR;
+        EXPECT_EQ(rig.solver.prevVoltages(), BEFORE) << LIMIT << CUTTING << FAR;
+        EXPECT_EQ(rig.solver.time(), 0.0) << LIMIT << CUTTING << FAR;
+        EXPECT_EQ(rig.solver.unconvergedStepCount(), 0U) << LIMIT << CUTTING << FAR;
+        EXPECT_EQ(rig.solver.failedStepCount(), 1U) << LIMIT << CUTTING << FAR;
+      }
+    }
+  }
+}
+
+/**
+ * @test A solve is not settled against a starting voltage that is not finite.
+ *
+ * An ampere into a net whose device carries the square of its voltage, so the net rests at
+ * 1 V, and whose stamp linearizes no further out than 10 V and no nearer than 0.1 V, as a
+ * device that limits its voltage does. From a start that is not a number the first solve
+ * is 5.05 V, linearized at 10 V, and no comparison with the start says it moved; from an
+ * infinite start the tolerance is infinite. Neither is taken for the solution: the step
+ * goes on to 1 V, or, where the damping voltage has to scale an infinite move, is refused
+ * as unsolvable with the state as it was. No step ends at 5.05 V.
+ */
+TEST(NonlinearStepTest, SolveIsNotSettledAgainstAStartThatIsNotFinite) {
+  const double INFINITE = std::numeric_limits<double>::infinity();
+  for (const double START : {std::numeric_limits<double>::quiet_NaN(), INFINITE, -INFINITE}) {
+    for (const bool DAMPED : {true, false}) {
+      OneNet rig(false);
+      rig.solver.setNewtonIterationLimit(50);
+      if (!DAMPED) {
+        rig.solver.setNewtonDampingVolts(INFINITE);
+      }
+      rig.solver.setStatefulStampCallbackSparse(
+          [](MnaSystemSparse& mna, double /*time*/, const std::vector<double>& v) {
+            const double AT = v[1] < 0.1 ? 0.1 : (v[1] < 10.0 ? v[1] : 10.0);
+            mna.addConductance(1, 0, 2.0 * AT);
+            mna.addCurrent(1, 0, 1.0 + AT * AT);
+          });
+      rig.state.nodeVoltages = {0.0, 0.25};
+      rig.solver.prevVoltages() = {0.0, START};
+      const TransientStatus STATUS = rig.solver.step(1.0, rig.state);
+      EXPECT_EQ(rig.solver.unconvergedStepCount(), 0U) << START << DAMPED;
+      if (std::isinf(START) && DAMPED) {
+        EXPECT_EQ(STATUS, TransientStatus::ERROR_STEP_FAILED) << START;
+        EXPECT_DOUBLE_EQ(rig.state.nodeVoltages[1], 0.25) << START;
+        EXPECT_EQ(rig.solver.time(), 0.0) << START;
+        continue;
+      }
+      EXPECT_EQ(STATUS, TransientStatus::SUCCESS) << START << DAMPED;
+      EXPECT_NEAR(rig.state.nodeVoltages[1], 1.0, 1e-5) << START << DAMPED;
+    }
+  }
 }

@@ -211,14 +211,16 @@ public:
 
   /**
    * @brief Execute a single time step.
-   * @param dt Time step size in seconds: above zero, finite, and long
-   *        enough that time() + dt is later than time().
+   * @param dt Time step size in seconds: above zero, finite, and such
+   *        that time() + dt is later than time() and is a finite time.
    * @param state Current state (updated in place). A sparse step solved by
-   *        Newton iteration brings its node voltages to one per net: a
-   *        longer vector is cut and a shorter one filled with 0 V.
+   *        Newton iteration holds one node voltage per net: a shorter
+   *        vector, or a shorter prevVoltages(), is filled with 0 V, and a
+   *        longer one of either is refused.
    * @return Status code. ERROR_INVALID_CONFIG for a dt outside those
-   *         values, with nothing stamped or solved and the state as it
-   *         was; the step is counted and reported to the observer as failed.
+   *         values or a state or prevVoltages() longer than the circuit
+   *         has nets, with nothing stamped or solved and both as they
+   *         were; the step is counted and reported to the observer as failed.
    *
    * @note NOT RT-safe: the dense paths construct their stamping system at
    *       each call, and the sparse paths analyse and factorize.
@@ -264,6 +266,9 @@ public:
    * which is the operating point to within that conductance's current, so
    * its Newton step lands far inside the convergence tolerance.
    *
+   * The present voltages are prevVoltages(): a net it holds no voltage
+   * for, and every net when it is empty, starts from 0 V.
+   *
    * On success the solution is in @p state, becomes the solver's previous
    * voltages, and initializes the capacitors and inductors.
    *
@@ -274,9 +279,10 @@ public:
    * @return SUCCESS; ERROR_CONVERGENCE if the stages cannot be made to
    *         converge; ERROR_DC_FAILED if a stage's matrix cannot be
    *         factorized or its voltages or source currents are not finite;
-   *         ERROR_INVALID_CONFIG without the sparse stamp callback or
-   *         with a floor outside those values. On an error the solver's
-   *         state is as it was.
+   *         ERROR_INVALID_CONFIG without the sparse stamp callback,
+   *         with a floor outside those values, or with more voltages in
+   *         prevVoltages() than the circuit has nets. On an error the
+   *         solver's state and prevVoltages() are as they were.
    * @pre The sparse stamp callback is set (setStatefulStampCallbackSparse).
    * @note NOT RT-safe.
    */
@@ -348,7 +354,10 @@ public:
    * came out. An attempt has a fixed number of iterations, so a net cannot
    * travel more than that number times this voltage in one attempt, a
    * source's own net included: a circuit with large voltages needs a
-   * damping voltage in proportion.
+   * damping voltage in proportion. A move that no double holds (two finite
+   * voltages further apart than the largest one) cannot be scaled: that
+   * iterate is not a solve, and ends the attempt like one that is not
+   * finite.
    * @param volts The largest move, above zero.
    * @note RT-safe.
    */
@@ -415,7 +424,9 @@ public:
    * returns SUCCESS, or is refused when convergence is required
    * (setRequireConvergence()). Accepted, this count is how a caller learns
    * that its result is not a converged solution. With step cutting such an
-   * attempt is cut and rejectedAttemptCount() counts it.
+   * attempt is cut and rejectedAttemptCount() counts it. A step whose
+   * iterate cannot be solved or is not finite is not one of these: it
+   * returns ERROR_STEP_FAILED under either setting and is not counted here.
    * @note RT-safe.
    */
   [[nodiscard]] std::size_t unconvergedStepCount() const noexcept { return unconvergedStepCount_; }
@@ -423,23 +434,32 @@ public:
   /**
    * @brief Retry a nonlinear step in shorter pieces when its Newton loop does not converge.
    *
-   * Off: a step that uses every Newton iteration is accepted as it stands
-   * and counted by unconvergedStepCount(). On: it is discarded and the
-   * interval is covered by shorter attempts, each an eighth of the one that
-   * failed and no shorter than the floor, doubling again after an attempt
-   * that converges in fewer than five iterations. The floor is the step's
-   * first attempt / 262144 (the first attempt is dt, or the cap of
+   * Off: a step is one attempt. One that uses every Newton iteration with
+   * every iterate finite is accepted as it stands and counted by
+   * unconvergedStepCount(), or refused with ERROR_CONVERGENCE where
+   * convergence is required (setRequireConvergence()). One with an iterate
+   * that cannot be solved or is not finite, as the solve gave it or as
+   * damping or the limiting callback left it, is refused with
+   * ERROR_STEP_FAILED under either setting. On: such an attempt is discarded
+   * and the interval is covered by shorter attempts, each an eighth of the
+   * one that failed and no shorter than the floor, doubling again after an
+   * attempt that converges in fewer than five iterations. The floor is the
+   * step's first attempt / 262144 (the first attempt is dt, or the cap of
    * setFirstAttempt()), and no less than twice the spacing of time at the
    * step's end, so that every attempt moves time(). The attempts' lengths
    * add up to dt and the step ends at time() + dt exactly: what would be
    * left after an attempt, when under a million-millionth of dt, is taken
    * with that attempt, and what is left of a step when shorter than the
-   * floor is attempted once at its own length. An attempt that does not
-   * converge with no shorter one left ends the step with
-   * ERROR_CONVERGENCE: the state and time() are those of the last attempt
-   * that converged, and unsettledNet() says where the Newton loop was
-   * furthest from settling. One that cannot be solved at all there ends it
-   * with ERROR_STEP_FAILED, from the same state.
+   * floor is attempted once at its own length. A retry is shorter than the
+   * attempt it replaces and is not lengthened: what it would leave is
+   * attempted after it. A shorter attempt is left while the cut length is
+   * under the attempt's own and leaves, of the step, at least twice the
+   * spacing of time; so each discarded attempt is followed by a shorter one
+   * or ends the step. An attempt that does not converge with no shorter one
+   * left ends the step with ERROR_CONVERGENCE: the state and time() are
+   * those of the last attempt that converged, and unsettledNet() says where
+   * the Newton loop was furthest from settling. One that cannot be solved at
+   * all there ends it with ERROR_STEP_FAILED, from the same state.
    * This is the iteration-count timestep control of SPICE2, with its
    * figures: an eighth after ten iterations that do not settle (the limit
    * unless set), twice after fewer than five; how short an attempt may get
@@ -512,9 +532,14 @@ public:
    * would be iterated to the limit and cut. One step() only; attempts
    * after the first double as usual. A step without step cutting is one
    * attempt of its whole length and leaves the cap for the first step
-   * taken with it. A cap longer than the step changes nothing. A cap
-   * shorter than the step and than twice the spacing of time at the
-   * step's end cannot be told from no move of time(): that step() returns
+   * taken with it. A cap as long as the step or longer changes nothing.
+   * Under a shorter cap the first attempt is no longer than the cap and
+   * ends at least twice the spacing of time at the step's end before
+   * that end, so that the rest of the step is an attempt of its own: a
+   * cap nearer the end than that gives a first attempt that much short
+   * of the end. A cap shorter than twice that spacing cannot be told
+   * from no move of time(), and a step shorter than four times it cannot
+   * be divided: under a shorter cap that step() returns
    * ERROR_INVALID_CONFIG with nothing solved, and the cap is spent.
    *
    * @param seconds The cap; zero or less for none.
@@ -758,7 +783,8 @@ private:
 
 public:
   /// The voltages the next step starts from: those of the last solved step, or the starting
-  /// voltages a caller writes here before the first.
+  /// voltages a caller writes here before the first. One for each net: a Newton step and the
+  /// operating point take a net without one as 0 V and refuse more than the circuit has nets.
   /// @note RT-safe: accessor.
   std::vector<double>& prevVoltages() { return prevVoltages_; }
   /**
@@ -889,7 +915,10 @@ public:
    * voltage limiting (e.g., fetlim for MOSFETs) by modifying the new node
    * voltages in-place. This matches ngspice's per-device limiting approach.
    * Where the callback leaves the nets is judged like the solve: an iterate
-   * it moved further than the tolerance from the last has not settled.
+   * it moved further than the tolerance from the last has not settled, and
+   * one with a net it left at no finite voltage is not a solve. That
+   * attempt is cut or ends the step with ERROR_STEP_FAILED, and neither the
+   * accept callback nor the attempt-accepted callback is called for it.
    * @note NOT RT-safe: moves std::function (may allocate).
    */
   void setNrLimitCallback(NrLimitCallback cb) { nrLimitCallback_ = std::move(cb); }

@@ -258,16 +258,18 @@ inline TransientStatus TransientSolver::operatingPointBySources(double gminFloor
 
 inline TransientStatus TransientSolver::computeOperatingPoint(TransientState& state,
                                                               double gminFloor) {
+  const std::size_t N = netCount_;
+  // More starting voltages than nets are not this circuit's.
   if (!statefulStampCallbackSparse_ || !(gminFloor > 0.0) ||
-      !std::isfinite(gminFloor * FIRST_GMIN_FACTOR)) {
+      !std::isfinite(gminFloor * FIRST_GMIN_FACTOR) || prevVoltages_.size() > N) {
     return TransientStatus::ERROR_INVALID_CONFIG;
   }
   if (!sparseMna_) {
     sparseMna_ = std::make_unique<MnaSystemSparse>(netCount_);
   }
-  const std::size_t N = netCount_;
-  std::vector<double> solution(prevVoltages_.begin(),
-                               prevVoltages_.begin() + static_cast<std::ptrdiff_t>(N));
+  // A net without a starting voltage starts from 0 V.
+  std::vector<double> solution(N, 0.0);
+  std::copy(prevVoltages_.begin(), prevVoltages_.end(), solution.begin());
   std::vector<double> branch;
 
   // The stages factorize matrices of their own: factors kept for a linear
@@ -306,11 +308,12 @@ inline TransientStatus TransientSolver::step(double dt, TransientState& state) {
   const std::size_t ITERATIONS_BEFORE = newtonIterationCount_;
   const std::size_t UNCONVERGED_BEFORE = unconvergedStepCount_;
 
-  // A step has a finite length that moves time forward. Zero, a negative
-  // length, one that is not a number or not finite, and one lost in the
-  // rounding of time() + dt are refused with nothing stamped or solved.
+  // A step has a finite length that moves time forward to a finite time.
+  // Zero, a negative length, one that is not a number or not finite, one
+  // lost in the rounding of time() + dt and one that ends past the largest
+  // time are refused with nothing stamped or solved.
   TransientStatus status = TransientStatus::ERROR_INVALID_CONFIG;
-  if (std::isfinite(dt) && time_ + dt > time_) {
+  if (std::isfinite(dt) && time_ + dt > time_ && std::isfinite(time_ + dt)) {
     // Factors are of a matrix that holds the companions' conductances: C/dt
     // and dt/L, scaled by a factor of the method that GEAR2 changes with the
     // step before. They serve a step of the same length and the same factor.
@@ -355,6 +358,13 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
     std::size_t n = netCount_;
 
+    // A Newton step holds one voltage for each net. A state or a set of
+    // previous voltages with more is not this circuit's: the step is refused
+    // with both as they came.
+    if (alwaysReanalyze_ && (state.nodeVoltages.size() > n || prevVoltages_.size() > n)) {
+      return TransientStatus::ERROR_INVALID_CONFIG;
+    }
+
     // Resize output arrays
     if (state.nodeVoltages.size() < n) {
       state.nodeVoltages.resize(n);
@@ -363,12 +373,9 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
     // Newton-Raphson iteration for nonlinear devices (alwaysReanalyze_ path).
     // Linearize around current voltages, solve, check convergence, repeat.
     if (alwaysReanalyze_) {
-      // Everything below holds one voltage for each net: a state or a set of
-      // previous voltages of another length is brought to the circuit's.
-      if (state.nodeVoltages.size() != n) {
-        state.nodeVoltages.resize(n);
-      }
-      if (prevVoltages_.size() != n) {
+      // A set of previous voltages with fewer than one for each net is
+      // filled with 0 V, as the state was above.
+      if (prevVoltages_.size() < n) {
         prevVoltages_.resize(n);
       }
       if (nrPrevIterV_.size() < n) {
@@ -390,11 +397,22 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
       // where it was.
       const double RESOLUTION = 2.0 * END * std::numeric_limits<double>::epsilon();
       double h = dt;
+      // An attempt held at its length is not lengthened by what it would
+      // leave of the step: a step's first attempt under a cap, and the retry
+      // of a discarded attempt at the shorter length it was cut to.
+      bool held = false;
       if (firstAttempt_ > 0.0 && stepCutting_) {
-        h = std::min(dt, firstAttempt_);
+        const double CAP = firstAttempt_;
         firstAttempt_ = 0.0;
-        if (h < dt && h < RESOLUTION) {
-          return TransientStatus::ERROR_INVALID_CONFIG;
+        if (CAP < dt) {
+          // No longer than the cap, and short of the step's end by a length
+          // time resolves, so that the rest of the step is an attempt of
+          // its own. A step too short to be divided so is refused.
+          h = std::min(CAP, dt - RESOLUTION);
+          if (h < RESOLUTION) {
+            return TransientStatus::ERROR_INVALID_CONFIG;
+          }
+          held = true;
         }
       }
       // The floor is a fraction of the step's first attempt, so that a step
@@ -404,15 +422,23 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
           std::max({h * MIN_STEP_FRACTION, RESOLUTION, std::numeric_limits<double>::denorm_min()});
       // What would be left after an attempt, when shorter than this, is taken
       // with the attempt: it is rounding's leftover, not a length to solve.
+      // An attempt held at its length is not lengthened, and what it leaves
+      // is attempted at its own length.
       const double SLIVER = std::max(dt * SLIVER_FRACTION, RESOLUTION);
       double done = 0.0; // Of dt, covered by the attempts accepted.
       while (done < dt) {
         const double LEFT = dt - done;
         h = std::min(h, LEFT);
-        const bool LAST = LEFT - h < SLIVER;
-        if (LAST) {
+        if (LEFT - h < SLIVER && !held) {
           h = LEFT;
         }
+        const bool LAST = h == LEFT;
+        // A discarded attempt is retried at a length that is shorter than it
+        // and leaves, of the step, a length time resolves. Without one the
+        // attempt is the shortest there is, whatever its length.
+        const auto SHORTER_IS_LEFT = [h, LEFT, RESOLUTION](double shorter) {
+          return shorter < h && LEFT - shorter >= RESOLUTION;
+        };
         // Where the attempt ends, in the step and on the clock. The last one
         // ends on the step's end itself, not on a sum of lengths.
         const double COVERED = LAST ? dt : done + h;
@@ -533,7 +559,10 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
           // Settling is judged by the solve as it came out: every net within
           // the tolerance of the iterate it was linearized at. What follows
           // only shapes the next iterate, and an iterate it had to shape has
-          // not settled, however short it made the move.
+          // not settled, however short it made the move. Nor has one whose
+          // distance from the last is not finite: a starting voltage that is
+          // not a number compares as within any tolerance, and an infinite
+          // one makes the tolerance infinite.
           bool moved = false;
           double maxChange = 0.0;
           for (std::size_t i = 0; i < n; ++i) {
@@ -549,7 +578,7 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
             const double TOL =
                 nrRelativeTolerance_ * std::max(std::fabs(SOLVED), std::fabs(nrPrevIterV_[i])) +
                 nrVoltageTolerance_;
-            moved = moved || CHANGE > TOL;
+            moved = moved || CHANGE > TOL || !std::isfinite(CHANGE);
           }
           if (unsolvable) {
             break;
@@ -560,24 +589,42 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
           // ends otherwise overshoot each other. Device limiting in the
           // stamps does most of this; here is the bound for the circuit as a
           // whole.
+          // A move too large for a double (two finite voltages further
+          // apart than the largest one) scales to no number: the iterate is
+          // then not a solve, like one the equations did not give.
           const bool DAMPED = maxChange > newtonDampingVolts_;
           if (DAMPED) {
             const double DAMP = newtonDampingVolts_ / maxChange;
+            bool finite = true;
             for (std::size_t i = 0; i < n; ++i) {
-              state.nodeVoltages[i] =
+              const double SHAPED =
                   nrPrevIterV_[i] + DAMP * (state.nodeVoltages[i] - nrPrevIterV_[i]);
+              state.nodeVoltages[i] = SHAPED;
+              finite = finite && std::isfinite(SHAPED);
+            }
+            if (!finite) {
+              unsolvable = true;
+              break;
             }
           }
 
           // A limiting callback may put a net anywhere: where it leaves the
-          // nets is judged like the solve.
+          // nets is judged like the solve, and a net it leaves at no finite
+          // voltage is no solve either.
           if (nrLimitCallback_) {
             nrLimitCallback_(state.nodeVoltages, nrPrevIterV_);
+            bool finite = true;
             for (std::size_t i = 0; i < n; ++i) {
-              const double TOL = nrRelativeTolerance_ * std::max(std::fabs(state.nodeVoltages[i]),
-                                                                 std::fabs(nrPrevIterV_[i])) +
-                                 nrVoltageTolerance_;
-              moved = moved || std::fabs(state.nodeVoltages[i] - nrPrevIterV_[i]) > TOL;
+              const double LIMITED = state.nodeVoltages[i];
+              finite = finite && std::isfinite(LIMITED);
+              const double TOL =
+                  nrRelativeTolerance_ * std::max(std::fabs(LIMITED), std::fabs(nrPrevIterV_[i])) +
+                  nrVoltageTolerance_;
+              moved = moved || std::fabs(LIMITED - nrPrevIterV_[i]) > TOL;
+            }
+            if (!finite) {
+              unsolvable = true;
+              break;
             }
           }
 
@@ -621,12 +668,14 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         // eighth of its length, and no shorter than the floor. What is left
         // of a step can be shorter than the floor, and is then attempted
         // once at its own length.
-        if (!converged && stepCutting_ && h > H_MIN) {
+        const double CUT = std::max(H_MIN, h / STEP_CUT_FACTOR);
+        if (!converged && stepCutting_ && SHORTER_IS_LEFT(CUT)) {
           ++rejectedAttemptCount_;
           if (observer_ != nullptr) {
             observer_->onAttemptRejected(time_, h);
           }
-          h = std::max(H_MIN, h / STEP_CUT_FACTOR);
+          h = CUT;
+          held = true;
           DISCARD_ATTEMPT();
           continue;
         }
@@ -658,7 +707,8 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
 
         // The furthest any net moved in this attempt. Over the bound, the
         // attempt is retried shorter in proportion to the overshoot, and no
-        // shorter than the floor; at the floor it is accepted over the bound.
+        // shorter than the floor; with no shorter one left it is accepted
+        // over the bound.
         double largestMove = 0.0;
         if (maxVoltageStep_ > 0.0 && stepCutting_) {
           for (std::size_t i = 0; i < n; ++i) {
@@ -668,13 +718,18 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
             largestMove =
                 std::max(largestMove, std::fabs(state.nodeVoltages[i] - prevVoltages_[i]));
           }
-          if (largestMove > maxVoltageStep_ && h > H_MIN) {
+          const double BOUNDED =
+              largestMove > maxVoltageStep_
+                  ? std::max(H_MIN,
+                             h * std::clamp(0.8 * maxVoltageStep_ / largestMove, 1.0 / 16.0, 0.5))
+                  : h;
+          if (SHORTER_IS_LEFT(BOUNDED)) {
             ++voltageStepRejectionCount_;
             if (observer_ != nullptr) {
               observer_->onAttemptRejected(time_, h);
             }
-            h = std::max(H_MIN,
-                         h * std::clamp(0.8 * maxVoltageStep_ / largestMove, 1.0 / 16.0, 0.5));
+            h = BOUNDED;
+            held = true;
             DISCARD_ATTEMPT();
             continue;
           }
@@ -690,6 +745,7 @@ inline TransientStatus TransientSolver::solveStep(double dt, TransientState& sta
         }
         time_ = NEXT;
         done = COVERED;
+        held = false;
         if (attemptIterations < EASY_ITERATIONS &&
             (maxVoltageStep_ <= 0.0 || largestMove < 0.5 * maxVoltageStep_)) {
           h *= 2.0;

@@ -180,14 +180,16 @@ steps leaves over. What the span leaves within the tolerance of a whole
 count is not a step: 1e-9 of a step, or the count's own rounding where
 that is larger. A count that is a whole number is taken as it stands.
 
-`step()` takes a finite length that moves time forward. Zero, a negative
-length, one that is not a number or not finite, and one so short that
-`time() + dt` rounds to `time()` return `ERROR_INVALID_CONFIG` with nothing
-stamped or solved. The call is counted as a step that failed and reported
-to the observer as one.
+`step()` takes a finite length that moves time forward to a finite time.
+Zero, a negative length, one that is not a number or not finite, one so
+short that `time() + dt` rounds to `time()` and one so long that
+`time() + dt` is past the largest `double` return `ERROR_INVALID_CONFIG`
+with nothing stamped or solved. The call is counted as a step that failed
+and reported to the observer as one.
 
 Without step cutting, a Newton step that reaches its iteration limit
-without converging is counted by `unconvergedStepCount()` and accepted.
+without converging, every iterate finite, is counted by
+`unconvergedStepCount()` and accepted.
 With `setRequireConvergence(true)` it is counted and refused:
 `ERROR_CONVERGENCE`, with time and companions as before the step, the node
 voltages the solver holds and the branch currents the state came with, and
@@ -196,8 +198,8 @@ voltages the solver holds and the branch currents the state came with, and
 converge whether convergence is required or not. The iteration limit is
 for one attempt, and a restart (`restartIterations()`) starts its count
 again. The Newton path holds one voltage for each net: a state or
-`prevVoltages()` of another length is brought to the circuit's net count
-by the step.
+`prevVoltages()` with fewer is filled with 0 V by the step, and with more
+the step returns `ERROR_INVALID_CONFIG` with both as they came.
 `setNewtonTolerances()` returns true and sets both tolerances, or returns
 false and changes neither when one of them is negative or not finite.
 
@@ -513,8 +515,16 @@ tolerance of the iterate it was linearized at. What shapes the next
 iterate does not count as settling: an update that damping scaled down
 has not settled, however short the scaled move is, and where a limiting
 callback is set the nets are judged again where it leaves them. A solve
+is not settled against an iterate that is not finite, which a starting
+voltage that is not a number would otherwise make of the first one. A solve
 with a voltage or a source current that is not finite is not a solution:
-its attempt is one that could not be solved.
+its attempt is one that could not be solved. So is an iterate that
+damping or the limiting callback leaves with a net at no finite voltage:
+a limiting callback that writes one, or a damped move between two finite
+voltages further apart than the largest `double`. Such an attempt is cut
+or ends the step before the accept callback is asked. Without step
+cutting that step returns `ERROR_STEP_FAILED`, whether convergence is
+required or not: only an iterate that is finite is accepted unconverged.
 
 A shorter attempt makes each net's capacitor dominate its row of the
 matrix, which brings a state far from the solution back within Newton's
@@ -524,7 +534,12 @@ the spacing of `double` at the step's end time, below which time does not
 resolve an attempt. Every cut stops at that floor: the retry is an eighth
 of the attempt that failed or the floor, whichever is longer. What is
 left of a step can be shorter than the floor, and is attempted once at
-its own length. An attempt at the floor that still does not converge ends
+its own length. A retry is always shorter than the attempt it replaces:
+it is made only where the cut length is under the attempt's own and
+leaves, of the step, at least twice the spacing of time, and it is not
+lengthened by what it leaves, which is attempted after it. An attempt
+with no such retry left is the step's shortest, whatever its length. One
+there that still does not converge ends
 the step with `ERROR_CONVERGENCE`, and one that cannot be solved there
 ends it with `ERROR_STEP_FAILED`: nothing unconverged is ever accepted
 with step cutting on. That happens where shortening changes nothing, a
@@ -535,7 +550,8 @@ The attempts cover the step exactly. A stamp callback is given the time
 its attempt ends at, measured from the step's start, and the last attempt
 ends on `time() + dt` as it was before the step, not on a sum of attempt
 lengths. What an attempt would leave of the step, when under a part in
-10^12 of it, is taken with that attempt.
+10^12 of it, is taken with that attempt, except by a retry and by a
+first attempt under a cap, which are no longer than the cut and the cap.
 
 Attempt lengths follow Newton's iteration alone: an eighth after an
 attempt that does not settle, twice after one that settles in fewer than
@@ -549,11 +565,14 @@ discarded and retried shorter in proportion (between a half and a
 sixteenth of its length), and attempts double only after one that moved
 every net by less than half the bound. Attempts then shorten while the
 circuit switches and lengthen while it rests. Nets marked in `ignore` are
-left out, for a net a source steps. An attempt at the shortest length is
-accepted whatever it moved. `setFirstAttempt(seconds)` makes the first
+left out, for a net a source steps. An attempt with no shorter one left
+is accepted whatever it moved. `setFirstAttempt(seconds)` makes the first
 attempt of the next step no longer than that, for the step that follows a
-source's edge. A cap shorter than the step and shorter than time resolves
-at the step's end is not an attempt: that step returns
+source's edge. Under a cap shorter than the step the first attempt also
+ends at least twice the spacing of time before the step's end, so that
+the rest is an attempt of its own. A cap shorter than time resolves at
+the step's end is not an attempt, and a step shorter than four spacings
+cannot be divided: under a shorter cap that step returns
 `ERROR_INVALID_CONFIG` with nothing solved, and the cap is spent. Both act
 with step cutting on: without it a step is one attempt of its length
 whatever a net moves in it, and a cap set then is left for the first step
@@ -580,7 +599,9 @@ is stepped down to nothing. Where that does not converge it starts again
 from 0 V with the sources at nothing and raises them in stages; the stamp
 takes part by multiplying each of its sources by `sourceScale()`. It names
 the net the same way when both fail to converge, and leaves the state and
-the solver's voltages as they were. Where the last stage tried could not
+the solver's voltages as they were. It starts from `prevVoltages()`: a
+net that holds no voltage there starts from 0 V, and more voltages than
+the circuit has nets are `ERROR_INVALID_CONFIG`. Where the last stage tried could not
 be solved, or solved to a voltage or a source current that is not finite,
 the status is `ERROR_DC_FAILED` and no net is named. The floor is above
 zero and small enough that ten decades above it is finite; any other is

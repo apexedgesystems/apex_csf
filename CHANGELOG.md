@@ -316,8 +316,9 @@ entry that begins with **Breaking:**.
   ([#237](https://github.com/apexedgesystems/apex_csf/pull/237))
 - **Breaking:** `TransientSolver::step` returns `ERROR_INVALID_CONFIG`, with
   nothing solved, for a length that is not finite or does not move `time()`
-  forward, and a sparse Newton step brings a state of another length to the
-  circuit's net count. Pass a length above zero that time resolves.
+  forward to a finite time, and a sparse Newton step for a state or
+  `prevVoltages()` with more voltages than the circuit has nets. Pass a
+  length above zero that time resolves and one voltage for each net.
   ([#237](https://github.com/apexedgesystems/apex_csf/pull/237))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
