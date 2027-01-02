@@ -3,17 +3,40 @@
 # pass --build-arg TOOLKEEPER=<an image holding /toolkeeper>.
 ARG TOOLKEEPER=toolkeeper-source
 FROM rust:1.89-slim-bullseye@sha256:a7a758a6c8493b507a3d75fa4dc3f41e2902f8f2eeb124ae5527df3d625539e6 AS toolkeeper-source
-RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '94d474c87bfdd58784321016728ba48ab6364403' toolkeeper \
+RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '9f815c71d03c791a20940df75fdc39f61df5e49f' toolkeeper \
  && mv /usr/local/bin/toolkeeper /toolkeeper
 FROM ${TOOLKEEPER} AS toolkeeper
+FROM rust:1.98.0-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS rust
+RUN rustup component add cargo \
+      clippy \
+      llvm-tools-preview \
+      rustfmt \
+ && mv "$(rustc --print sysroot)" /opt/rust
 FROM node:26.13.0-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS node
 RUN npm install --global --prefix /opt/toolkeeper/node \
       markdownlint-cli@0.42.0 \
       prettier@3.1.0 \
  && cp /usr/local/bin/node /opt/toolkeeper/node/bin/
-FROM rust:1.98.0-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS rust
-RUN rustup component add rustfmt \
- && mv "$(rustc --print sysroot)" /opt/rust
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS python
+# hadolint ignore=DL3008,DL3009
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-venv
+RUN python3 -m venv /opt/toolkeeper/python \
+ && /opt/toolkeeper/python/bin/pip install --no-cache-dir \
+      black==24.8.0 \
+      'cmakelang[YAML]==0.6.13' \
+      flake8-bugbear \
+      flake8-comprehensions \
+      flake8==7.1.1 \
+      isort==7.0.0 \
+      mypy==1.14.1 \
+      pre-commit-hooks==5.0.0 \
+      types-toml
+FROM scratch AS amd64-cargo-llvm-cov
+ADD --checksum=sha256:9a75fe29538d3800b3da57f6f6efb64cba5c720a257bf0cb8b51f39d495a9168 https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.8.7/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz /archive
+FROM scratch AS arm64-cargo-llvm-cov
+ADD --checksum=sha256:8f399d84993d13998b63fbe1084377713c719b00655c7d88d5b56c8c29105d90 https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.8.7/cargo-llvm-cov-aarch64-unknown-linux-gnu.tar.gz /archive
+FROM ${TARGETARCH}-cargo-llvm-cov AS cargo-llvm-cov-archive
 FROM scratch AS amd64-upx
 ADD --checksum=sha256:946b7269d0f7fcc1c5da0f771ea7fe9c0fed3534cf41d285980830019b4bc95e https://github.com/upx/upx/releases/download/v5.1.0/upx-5.1.0-amd64_linux.tar.xz /archive
 FROM scratch AS arm64-upx
@@ -24,6 +47,17 @@ FROM ${TARGETARCH}-upx AS upx-archive
 # /opt/toolkeeper and nothing else: an image that builds the project
 # copies it and runs the apt.sh there.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build-tools
+# hadolint ignore=DL3008,DL3009
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xz-utils
+RUN --mount=type=bind,from=cargo-llvm-cov-archive,source=/archive,target=/tmp/archive \
+    mkdir -p /opt/toolkeeper/bin \
+ && tar -xOf /tmp/archive "cargo-llvm-cov" >/opt/toolkeeper/bin/cargo-llvm-cov \
+ && chmod 755 /opt/toolkeeper/bin/cargo-llvm-cov
+RUN --mount=type=bind,from=upx-archive,source=/archive,target=/tmp/archive \
+    mkdir -p /opt/toolkeeper/bin \
+ && tar -xOf /tmp/archive "upx-5.1.0-$(dpkg --print-architecture)_linux/upx" >/opt/toolkeeper/bin/upx \
+ && chmod 755 /opt/toolkeeper/bin/upx
 COPY <<'EOF' /opt/toolkeeper/apt.sh
 #!/bin/sh
 # Written by toolkeeper: installs the distribution packages of the tools
@@ -32,6 +66,7 @@ COPY <<'EOF' /opt/toolkeeper/apt.sh
 set -eu
 packages=
 repos=
+links=
 if [ $# -eq 0 ]; then
   packages=""
   set -- ccache clang-tidy doxygen include-what-you-use llvm-cov
@@ -39,10 +74,10 @@ fi
 for tool in "$@"; do
   case $tool in
   ccache) packages="$packages ccache" ;;
-  clang-tidy) packages="$packages clang-tidy-21" repos="$repos a792d6c504c8035f" ;;
-  doxygen) packages="$packages doxygen" ;;
+  clang-tidy) packages="$packages clang-tidy-21" repos="$repos a792d6c504c8035f" links="$links clang-tidy-21" ;;
+  doxygen) packages="$packages graphviz doxygen" ;;
   include-what-you-use) packages="$packages iwyu" ;;
-  llvm-cov) packages="$packages llvm-21" repos="$repos a792d6c504c8035f" ;;
+  llvm-cov) packages="$packages llvm-21" repos="$repos a792d6c504c8035f" links="$links llvm-cov-21" ;;
   *)
     echo "apt.sh: $tool is not a tool this script installs" >&2
     exit 2
@@ -67,31 +102,19 @@ set -f
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $packages
 set +f
 rm -rf /var/lib/apt/lists/*
-EOF
-
-COPY <<'EOF' /tmp/unpack.sh
-#!/bin/sh
-# Written by toolkeeper: takes each tool that comes as a release archive
-# out of its archive, which the build mounts. $1 is the architecture the
-# image is built for.
-set -eu
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xz-utils
 mkdir -p /opt/toolkeeper/bin
-tar -xOf /tmp/upx "upx-5.1.0-$1_linux/upx" >/opt/toolkeeper/bin/upx
-chmod 755 /opt/toolkeeper/bin/upx
+for name in $links; do
+  ln -sf "/usr/bin/$name" "/opt/toolkeeper/bin/${name%-*}"
+done
 EOF
 
-ARG TARGETARCH
-RUN --mount=type=bind,from=upx-archive,source=/archive,target=/tmp/upx \
-    sh /tmp/unpack.sh "${TARGETARCH}"
 COPY --from=toolkeeper /toolkeeper /opt/toolkeeper/bin/toolkeeper
 RUN /opt/toolkeeper/bin/toolkeeper cmake --package /opt/toolkeeper/lib/cmake/Toolkeeper
 FROM scratch AS build
 COPY --from=build-tools /opt/toolkeeper /opt/toolkeeper
 # The tools image: toolkeeper and the checks that need the project's files
 # alone. What needs its build is the share's, above.
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS tools
 COPY <<'EOF' /opt/toolkeeper/apt.sh
 #!/bin/sh
 # Written by toolkeeper: installs the distribution packages of the tools
@@ -100,13 +123,14 @@ COPY <<'EOF' /opt/toolkeeper/apt.sh
 set -eu
 packages=
 repos=
+links=
 if [ $# -eq 0 ]; then
   packages="ca-certificates git libatomic1 make python3-venv"
   set -- clang-format cppcheck
 fi
 for tool in "$@"; do
   case $tool in
-  clang-format) packages="$packages clang-format-21" repos="$repos a792d6c504c8035f" ;;
+  clang-format) packages="$packages clang-format-21" repos="$repos a792d6c504c8035f" links="$links clang-format-21" ;;
   cppcheck) packages="$packages cppcheck" ;;
   *)
     echo "apt.sh: $tool is not a tool this script installs" >&2
@@ -132,10 +156,28 @@ set -f
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $packages
 set +f
 rm -rf /var/lib/apt/lists/*
+mkdir -p /opt/toolkeeper/bin
+for name in $links; do
+  ln -sf "/usr/bin/$name" "/opt/toolkeeper/bin/${name%-*}"
+done
 EOF
 
 RUN sh /opt/toolkeeper/apt.sh \
  && git config --system --add safe.directory '*'
+COPY --from=rust /opt/rust /opt/toolkeeper/rust
+COPY --from=node /opt/toolkeeper/node /opt/toolkeeper/node
+COPY --from=python /opt/toolkeeper/python /opt/toolkeeper/python
+COPY --from=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f --chown=0:0 --chmod=755 /usr/bin/gitleaks /opt/toolkeeper/bin/gitleaks
+COPY --from=hadolint/hadolint:v2.14.0@sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e --chown=0:0 --chmod=755 /bin/hadolint /opt/toolkeeper/bin/hadolint
+COPY --from=koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb --chown=0:0 --chmod=755 /bin/shellcheck /opt/toolkeeper/bin/shellcheck
+COPY --from=mvdan/shfmt:v3.12.0@sha256:307d265ffd25ce832899ae17c93ed5062fc3375c514bba8f52cbf52792735c4d --chown=0:0 --chmod=755 /bin/shfmt /opt/toolkeeper/bin/shfmt
+COPY --from=build /opt/toolkeeper/bin /opt/toolkeeper/bin
+COPY --from=build /opt/toolkeeper/lib /opt/toolkeeper/lib
+ENV PATH="/opt/toolkeeper/bin:/opt/toolkeeper/rust/bin:${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
+USER 1000:1000
+# The full image: the tools image and the tools it leaves out.
+FROM tools AS full
+USER root
 RUN python3 -m venv /opt/toolkeeper/python \
  && /opt/toolkeeper/python/bin/pip install --no-cache-dir \
       black==24.8.0 \
@@ -146,14 +188,11 @@ RUN python3 -m venv /opt/toolkeeper/python \
       isort==7.0.0 \
       mypy==1.14.1 \
       pre-commit-hooks==5.0.0 \
+      semgrep==1.165.0 \
       types-toml
-COPY --from=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f /usr/bin/gitleaks /opt/toolkeeper/bin/gitleaks
-COPY --from=hadolint/hadolint:v2.14.0@sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e /bin/hadolint /opt/toolkeeper/bin/hadolint
-COPY --from=koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb /bin/shellcheck /opt/toolkeeper/bin/shellcheck
-COPY --from=mvdan/shfmt:v3.12.0@sha256:307d265ffd25ce832899ae17c93ed5062fc3375c514bba8f52cbf52792735c4d /bin/shfmt /opt/toolkeeper/bin/shfmt
-COPY --from=node /opt/toolkeeper/node /opt/toolkeeper/node
-COPY --from=rust /opt/rust /opt/toolkeeper/rust
-COPY --from=build /opt/toolkeeper/bin /opt/toolkeeper/bin
-COPY --from=build /opt/toolkeeper/lib /opt/toolkeeper/lib
-ENV PATH="/opt/toolkeeper/bin:/opt/toolkeeper/rust/bin:${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
+COPY --from=ghcr.io/google/osv-scanner:v2.3.8@sha256:64e86bec6df2466feea5137fc7c78fb3b7c21ec077f014d7130f64810e50676b --chown=0:0 --chmod=755 /osv-scanner /opt/toolkeeper/bin/osv-scanner
+COPY --from=ghcr.io/aquasecurity/trivy:0.71.0@sha256:016eae51fdcf989332a5404af7e8f625cd5d95d7c0907a221d080a996f556500 --chown=0:0 --chmod=755 /usr/local/bin/trivy /opt/toolkeeper/bin/trivy
+USER 1000:1000
+# A build that names no stage makes the tools image.
+FROM tools
 USER 1000:1000

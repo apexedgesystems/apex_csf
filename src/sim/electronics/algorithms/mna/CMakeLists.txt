@@ -117,13 +117,6 @@ if (CMAKE_CROSSCOMPILING)
 elseif (TARGET CUDA::cusolver)
   target_link_libraries(${LIB_NAME}_cuda PRIVATE CUDA::cusolver)
 endif ()
-apex_standard_optins(${LIB_NAME}_cuda)
-
-# ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen, UPX)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(${LIB_NAME})
 
 # ------------------------------------------------------------------------------
 # Subdirectories

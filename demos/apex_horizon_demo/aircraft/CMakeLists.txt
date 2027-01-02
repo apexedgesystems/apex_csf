@@ -35,6 +35,4 @@ apex_add_interface_library(
   fmt::fmt
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst)

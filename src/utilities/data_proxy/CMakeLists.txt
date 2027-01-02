@@ -26,12 +26,6 @@ apex_module(utilities_data_proxy)
 apex_add_interface_library(NAME ${LIB_NAME} INC "${INC_DIR}" DEPS_INTERFACE utilities_compatibility)
 
 # ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen, UPX)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(${LIB_NAME})
-
-# ------------------------------------------------------------------------------
 # Subdirectories
 # ------------------------------------------------------------------------------
 

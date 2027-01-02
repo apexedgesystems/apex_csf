@@ -123,7 +123,7 @@ differs:
 | Binary           | `x86_64` ELF    | `aarch64` ELF (cross-compiled)     |
 | TPRM             | `master.tprm`   | `master_thor.tprm`                 |
 
-No code changes, no #ifdefs, no platform-specific branches. The RT safety
+No code changes, no `#ifdef` blocks, no platform-specific branches. The RT safety
 guarantee is architectural, not platform-dependent.
 
 ### 5. GPU telemetry catches real thermal events

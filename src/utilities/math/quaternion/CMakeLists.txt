@@ -32,13 +32,6 @@ apex_add_interface_library(NAME ${LIB_NAME} INC "${INC_DIR}" DEPS_INTERFACE util
 apex_add_library_cuda(NAME ${LIB_NAME}_cuda CORE ${LIB_NAME} SRC ${CUDA_SOURCES})
 
 # ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen, UPX)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(${LIB_NAME})
-apex_standard_optins(${LIB_NAME}_cuda)
-
-# ------------------------------------------------------------------------------
 # Subdirectories
 # ------------------------------------------------------------------------------
 

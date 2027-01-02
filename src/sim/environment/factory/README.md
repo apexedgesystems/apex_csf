@@ -154,9 +154,7 @@ per-model setup (`load()` / `init(coeffSource)`) is deliberately left to
 the caller and runs off the real-time path.
 
 Because the call is one-shot and trivial, a throughput benchmark is not
-meaningful for this library; see
-[`docs/optimization/2026-06-17/factory/baseline_analysis.md`](../../../../docs/optimization/2026-06-17/factory/baseline_analysis.md)
-for the rationale. The returned models carry their own real-time
+meaningful for this library. The returned models carry their own real-time
 guarantees, documented in the gravity / terrain / atmosphere READMEs.
 
 ---

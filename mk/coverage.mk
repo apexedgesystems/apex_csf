@@ -1,8 +1,8 @@
 # ==============================================================================
 # mk/coverage.mk - Code coverage instrumentation and reporting
 #
-# LLVM source-based coverage using Clang. Generates per-library HTML reports,
-# text summaries, and LCOV exports for CI integration.
+# LLVM source-based coverage using Clang: annotated sources in HTML, the figures
+# of each library's directory, and an LCOV export for CI integration.
 #
 # Coverage builds get their own CMake preset and build directory so they
 # don't invalidate the normal `make debug` build.
@@ -38,41 +38,20 @@ COVERAGE_MIN_REGION ?= 62
 coverage: prep
 	$(call _build,Coverage,$(COVERAGE_PRESET),$(COVERAGE_DIR))
 	$(call log,coverage,Running coverage tests)
+	@toolkeeper coverage --clean --profiles "$(COVERAGE_DIR)/profiles" >/dev/null
 	@ctest --preset $(COVERAGE_PRESET) -L Coverage -j1 || true
 	$(call log,coverage,Generating reports)
 	@cmake --build "$(COVERAGE_DIR)" --target coverage-report
 
 # Same as `coverage` but fails if aggregate region/line % drops below floor.
 coverage-check: coverage
-	$(call log,coverage-check,Checking thresholds (region >= $(COVERAGE_MIN_REGION)% / line >= $(COVERAGE_MIN_LINE)%))
-	@status="$(COVERAGE_DIR)/coverage/.coverage-status"; \
-	  if [ ! -f "$$status" ]; then \
-	    printf '$(TERM_RED)[coverage-check]$(TERM_RESET) status file not found: %s\n' "$$status"; \
-	    exit 1; \
-	  fi; \
-	  region=$$(awk -F= '/^REGION_COVERAGE=/{print $$2}' "$$status"); \
-	  line=$$(awk -F= '/^LINE_COVERAGE=/{print $$2}' "$$status"); \
-	  libs=$$(awk -F= '/^LIB_COUNT=/{print $$2}' "$$status"); \
-	  if [ -z "$$region" ] || [ -z "$$line" ]; then \
-	    printf '$(TERM_RED)[coverage-check]$(TERM_RESET) status file is malformed:\n%s\n' "$$(cat "$$status")"; \
-	    exit 1; \
-	  fi; \
-	  bad=0; \
-	  awk "BEGIN {exit !($$region >= $(COVERAGE_MIN_REGION))}" || { \
-	    printf '$(TERM_RED)[coverage-check]$(TERM_RESET) region %s%% below floor %s%%\n' "$$region" "$(COVERAGE_MIN_REGION)"; \
-	    bad=1; \
-	  }; \
-	  awk "BEGIN {exit !($$line >= $(COVERAGE_MIN_LINE))}" || { \
-	    printf '$(TERM_RED)[coverage-check]$(TERM_RESET) line %s%% below floor %s%%\n' "$$line" "$(COVERAGE_MIN_LINE)"; \
-	    bad=1; \
-	  }; \
-	  if [ "$$bad" -ne 0 ]; then exit 1; fi; \
-	  printf '[coverage-check] OK -- %s libs, %s%% regions, %s%% lines\n' "$$libs" "$$region" "$$line"
+	@toolkeeper coverage --input "$(COVERAGE_DIR)/coverage/summary.json" \
+	  --floor regions=$(COVERAGE_MIN_REGION) --floor lines=$(COVERAGE_MIN_LINE)
 
+# Runs on a host without toolkeeper too: `make clean` calls it.
 coverage-clean:
 	$(call log,coverage,Cleaning coverage artifacts)
-	@cmake --build "$(COVERAGE_DIR)" --target coverage-clean 2>/dev/null || true
-	@find "$(COVERAGE_DIR)" -name '*.profraw' -delete 2>/dev/null || true
+	@rm -rf "$(COVERAGE_DIR)/coverage" "$(COVERAGE_DIR)/profiles"
 
 # ------------------------------------------------------------------------------
 # Phony Declarations

@@ -30,9 +30,9 @@ All modules are included via `All.cmake` in strict dependency order:
 | `Targets.cmake`           | `apex_add_library`, `apex_add_app`, `apex_add_tool`                   |
 | `Manifest.cmake`          | `lib.manifest` support contracts: per-platform probe targets          |
 | `BuildInfo.cmake`         | Build identity source regenerated every build (`apex_add_build_info`) |
-| `Coverage.cmake`          | Code coverage instrumentation and reporting                           |
+| `Coverage.cmake`          | What code coverage measures: build, targets, ignored files            |
 | `Testing.cmake`           | GTest/GMock unit, performance, and component tests                    |
-| `Docs.cmake`              | Doxygen per-library HTML + docs landing page                          |
+| `Docs.cmake`              | The `docs` and `docs-check` targets                                   |
 | `DataDefinitions.cmake`   | Struct dictionary manifest registration                               |
 | `Packaging.cmake`         | Application deployment packaging (`package_<APP>`)                    |
 | `Firmware.cmake`          | Bare-metal firmware targets (STM32, AVR, Pico, ESP32)                 |
@@ -48,17 +48,17 @@ toolkeeper's CMake package, whose functions the modules call:
 | Function                     | Called from                         |
 | ---------------------------- | ----------------------------------- |
 | `toolkeeper_ccache`          | `BuildAcceleration.cmake`           |
-| `toolkeeper_upx`             | `Core.cmake` (`apex_add_upx_copy`)  |
+| `toolkeeper_upx`             | `Targets.cmake` (`apex_add_app`)    |
 | `toolkeeper_sanitizers`      | root `CMakeLists.txt` (`SANITIZER`) |
 | `toolkeeper_clang_tidy`      | root `CMakeLists.txt`               |
-| `toolkeeper_clang_tidy_cuda` | `Core.cmake` (standard opt-ins)     |
+| `toolkeeper_clang_tidy_cuda` | `Targets.cmake` (CUDA libraries)    |
 | `toolkeeper_coverage`        | `Coverage.cmake`                    |
 | `toolkeeper_coverage_report` | `Coverage.cmake`                    |
 | `toolkeeper_doxygen`         | `Docs.cmake`                        |
 
 What the modules keep is this project's own: which targets get a packed copy
-and where it goes, which libraries a coverage figure is attributed to, and
-which directories a library's pages are written from.
+and where it goes, which libraries and tests a coverage report covers, and
+which directories the pages are written from.
 
 ## Configuration Options
 
@@ -76,7 +76,6 @@ cmake -DCMAKE_BUILD_TYPE=Release  # Full optimization, NDEBUG defined
 | `APEX_TARGETS_VERBOSE` | OFF     | Print per-target details at configure |
 | `ENABLE_COVERAGE`      | OFF     | Enable code coverage (Debug only)     |
 | `ENABLE_UPX`           | ON      | Create UPX-compressed binaries        |
-| `UPX_COMPRESS_SHARED`  | OFF     | Pack shared libraries as well         |
 | `ENABLE_CLANG_TIDY`    | OFF     | Run clang-tidy during build           |
 | `PROJECT_BUILD_DOCS`   | ON      | Generate Doxygen documentation        |
 
@@ -226,7 +225,7 @@ Test output directories:
 
 ## Code Coverage
 
-The coverage system provides per-library HTML reports using LLVM's source-based
+The coverage system writes one HTML report over the libraries under test using LLVM's source-based
 coverage. Coverage auto-detects project libraries from `LINK` dependencies.
 
 ### Requirements
@@ -261,19 +260,17 @@ This will:
 
 1. Build with coverage instrumentation (`ENABLE_COVERAGE=ON`)
 2. Run only tests labeled `Coverage` (`ctest -L Coverage`)
-3. Generate per-library reports
+3. Write the report and print the figures of each library's directory
 
 ### Output
 
 Reports are generated in `build/<preset>/coverage/`:
 
-| File               | Purpose                                         |
-| ------------------ | ----------------------------------------------- |
-| `index.html`       | Landing page: per-library and aggregate figures |
-| `html/index.html`  | Annotated source report (browser)               |
-| `lcov.info`        | LCOV format (Codecov, Coveralls, GitLab CI)     |
-| `summary.json`     | Per-file summary the figures are derived from   |
-| `.coverage-status` | Aggregate figures `make coverage-check` reads   |
+| File              | Purpose                                               |
+| ----------------- | ----------------------------------------------------- |
+| `html/index.html` | Annotated sources, with the figures of each directory |
+| `lcov.info`       | LCOV format (Codecov, Coveralls, GitLab CI)           |
+| `summary.json`    | Per-file summary `make coverage-check` reads          |
 
 ### CUDA Limitations
 
@@ -491,10 +488,10 @@ commands, so the tool's owner declares them and the package states them.
 `<command>: <use>` for one that only that use needs. This repository's tools
 declare them where each language declares a tool:
 
-| Kind  | Declared in                                                                                                |
-| ----- | ---------------------------------------------------------------------------------------------------------- |
-| Rust  | `[package.metadata.apex.requires]` in the crate's `Cargo.toml`: `<binary> = ["upx", "tar: --archive-dir"]` |
-| Shell | the `# Requires:` line of the script's header, separated by commas: `# Requires: cp, sed, tar`             |
+| Kind  | Declared in                                                                                       |
+| ----- | ------------------------------------------------------------------------------------------------- |
+| Rust  | `[package.metadata.apex.requires]` in the crate's `Cargo.toml`: `<binary> = ["<command>: <use>"]` |
+| Shell | the `# Requires:` line of the script's header, separated by commas: `# Requires: cp, sed, tar`    |
 
 `tools/REQUIREMENTS.txt` in the package lists each staged tool with its
 interpreter and these commands, and the package step prints each tool's staged
@@ -607,8 +604,7 @@ build/
   nvcc/             # CUDA intermediates (if enabled)
   packages/         # Release packages (per-app bin/ + lib/)
   coverage/         # Coverage report
-    index.html      # Per-library and aggregate figures
-    html/           # Annotated sources
+    html/           # Annotated sources and figures per directory
     lcov.info       # LCOV export
     summary.json    # Per-file summary
 ```

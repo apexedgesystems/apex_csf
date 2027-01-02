@@ -301,9 +301,8 @@ function (apex_add_gtest)
 
     add_test(NAME ${GT_TARGET}_coverage COMMAND $<TARGET_FILE:${GT_TARGET}>)
     set_tests_properties(
-      ${GT_TARGET}_coverage
-      PROPERTIES LABELS "${_cov_labels}" WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" ENVIRONMENT
-                 "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/${GT_TARGET}.coverage.profraw"
+      ${GT_TARGET}_coverage PROPERTIES LABELS "${_cov_labels}" WORKING_DIRECTORY
+                                       "${CMAKE_BINARY_DIR}"
     )
   endif ()
 

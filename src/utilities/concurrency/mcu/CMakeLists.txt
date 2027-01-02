@@ -11,5 +11,3 @@ include(apex/All)
 apex_module(utilities_concurrency_mcu)
 
 apex_add_interface_library(NAME ${LIB_NAME} INC "${INC_DIR}")
-
-apex_standard_optins(${LIB_NAME})

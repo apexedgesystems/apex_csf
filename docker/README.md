@@ -58,8 +58,8 @@ layer). Dev images extend `apex.base` (CPU-derived) or `apex.dev.cuda`
 Includes: LLVM toolchain, formatters (clang-format, black, shfmt, hadolint),
 math/crypto libraries (OpenBLAS, LAPACK, SuiteSparse, OpenSSL), Doxygen, UPX,
 FlameGraph, google-perftools, bpftrace. The tools `toolkeeper.toml` names
-(ccache, UPX, Doxygen, clang-tidy, llvm-cov and the formatters among them)
-are installed by what toolkeeper writes, not by a line of
+(ccache, UPX, Doxygen, clang-tidy, llvm-cov, the formatters and the scanners
+among them) are installed by what toolkeeper writes, not by a line of
 `docker/base.Dockerfile`.
 
 ### CI Tiers
@@ -76,12 +76,14 @@ registries again and writes both:
 | `apex.build-base` | Ubuntu 24.04 | Compile, link and test: the toolchain and the baked dependencies, offline. The builders inherit it.                                |
 | `apex.lint`       | Ubuntu 24.04 | `make format-check` and `make gitleaks`: toolkeeper and the tools `toolkeeper.toml` names. No C++ or CUDA compiler stack, no bake. |
 
-`docker/toolkeeper.Dockerfile` has two parts, and the base images take
-both from it. Its stage `build` holds toolkeeper, its CMake package and what
+The base images take their tools from two stages of
+`docker/toolkeeper.Dockerfile`. Its stage `build` holds toolkeeper, its CMake package and what
 the build calls (the `build-tools` service): `apex.build-base` copies it and
 installs the compiler cache and llvm-cov from it, `apex.base` Doxygen and
-clang-tidy as well. `apex.base` also copies its format tools from the lint
-image, so a dev shell and the CI lint job format with the same files. Build
+clang-tidy as well. Its stage `full` (the `lint-full` service) is the lint
+image with trivy, osv-scanner and semgrep added: `apex.base` copies its format
+tools and scanners from there, so a dev shell and the CI lint job format with
+the same tools. The Rust version is `tools/rust-toolchain.toml`'s in both. Build
 one with `docker compose build build-base` or `docker compose build lint`.
 
 ### Development Shells

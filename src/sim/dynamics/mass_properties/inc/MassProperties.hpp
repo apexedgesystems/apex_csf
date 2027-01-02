@@ -30,16 +30,11 @@ namespace sim::dynamics::mass_properties {
 
 /* ------------------------------ Contributor ------------------------------ */
 
-/**
- * One rigid mass contributor.
- *
- * @var mass_kg               mass of this part (kg)
- * @var cg_m                  CG location in the common body reference frame (m)
- * @var inertia_about_own_cg  inertia tensor about this part's own CG, body axes
- */
+/** One rigid mass contributor. */
 struct MassContributor {
-  double mass_kg = 0.0;
-  rigid_body::Vec3 cg_m{};
+  double mass_kg = 0.0;    ///< Mass of this part (kg).
+  rigid_body::Vec3 cg_m{}; ///< CG location in the common body reference frame (m).
+  /// Inertia tensor about this part's own CG, body axes.
   rigid_body::InertiaTensor inertia_about_own_cg{};
 };
 

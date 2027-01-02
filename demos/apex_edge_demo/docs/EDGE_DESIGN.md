@@ -147,7 +147,7 @@ Computes statistics over large sensor arrays using parallel reduction.
 - Input: 1M float32 values (4 MB default), partitioned into groups of 4096
 - Operation: Min, max, mean, variance per group + per-group histogram
 - Output: GroupStats struct per group + histogram bins
-- GPU pattern: Warp-shuffle reduction (\_\_shfl_down_sync), shared memory cross-warp, atomicAdd histogram
+- GPU pattern: Warp-shuffle reduction (`__shfl_down_sync`), shared memory cross-warp, atomicAdd histogram
 - Tunable via TPRM: elementCount, groupSize, histogramBins, histogramMin/Max
 - Measured: 1M elements in ~2 ms (dev GPU)
 - Tests: 8 CUDA (single/multi group, histogram, null params, large array) + 13 CPU
@@ -161,7 +161,7 @@ classify them.
 - Input: 2048x2048 float32 field (16 MB default), synthetic noise + injected features
 - Operation: Single-pass warp-ballot compact + separate classify kernel
 - Output: Compacted array + per-class histogram counts
-- GPU pattern: Warp-level inclusive prefix sum (\_\_shfl_up_sync), atomicAdd for
+- GPU pattern: Warp-level inclusive prefix sum (`__shfl_up_sync`), atomicAdd for
   global offset reservation, atomic histogram for classification
 - Tunable via TPRM: fieldWidth, fieldHeight, threshold, classCount, classMin/Max
 - Measured: 4M element compact + classify in <1 ms (dev GPU)

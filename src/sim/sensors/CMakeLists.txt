@@ -22,6 +22,4 @@ apex_add_interface_library(
   utilities_math_celestial
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

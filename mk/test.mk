@@ -132,17 +132,12 @@ test-py:
 	  (uv run --no-sync pytest -v */py/*/tests $(addprefix $(CURDIR)/,$(PY_DEMO_TEST_DIRS)) || test $$? -eq 5)
 
 # Rust tools unit tests, by role. ROLES names the roles whose crates are tested
-# (default: every role, which is the whole workspace). A crate is a member
-# manifest under tools/<role>/rust/, so a new crate needs no entry here.
+# (default: every role, which is the whole workspace).
 # check-ci-crates first: CI runs one role's tests for a change in that role,
 # which is only sound while no crate of another role links it unannounced.
 test-rust: check-ci-crates
 	$(call log,test,Running Rust tools tests ($(ROLES)))
-	@cd tools && for role in $(ROLES); do \
-	  for manifest in "$$role"/rust/*/Cargo.toml; do \
-	    cargo test --locked --manifest-path "$$manifest" || exit 1; \
-	  done; \
-	done
+	@toolkeeper run --tool cargo-test -- $(ROLE_CRATES)
 
 # Shell tools smoke: exercises ops_sdk_package.sh end to end against a
 # synthetic build tree (a stub struct dictionary) and asserts the SDK
@@ -508,10 +503,10 @@ coverage-py:
 
 coverage-rust:
 	$(call log,coverage,Measuring Rust tools coverage)
-	@cd tools && cargo llvm-cov --workspace --no-report && \
-	  cargo llvm-cov report --lcov --output-path coverage-rust.lcov && \
-	  cargo llvm-cov report \
-	    $(if $(filter 1,$(SCAN_GATE)),--fail-under-lines $(COVERAGE_RUST_MIN_LINE),)
+	@toolkeeper run --tool cargo-llvm-cov -- --workspace --no-report
+	@toolkeeper run --tool cargo-llvm-cov -- report --lcov --output-path coverage-rust.lcov
+	@toolkeeper run --tool cargo-llvm-cov -- report \
+	  $(if $(filter 1,$(SCAN_GATE)),--fail-under-lines $(COVERAGE_RUST_MIN_LINE))
 
 # ------------------------------------------------------------------------------
 # Demo smoke tests

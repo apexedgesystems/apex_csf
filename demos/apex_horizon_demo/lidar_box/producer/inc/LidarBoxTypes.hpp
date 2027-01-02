@@ -130,7 +130,7 @@ static_assert(sizeof(LidarBoxTunables) == 120, "LidarBoxTunables layout drift");
 
 /* ----------------------------- LidarBoxState (STATE) ----------------------------- */
 
-/** @struct LidarBoxState @brief Internal kinematic state. 40 bytes. */
+/** @brief Internal kinematic state. 40 bytes. */
 struct LidarBoxState {
   double t_s{0.0}; ///< sim time since init [s]
   double pos_x_m{0.0};

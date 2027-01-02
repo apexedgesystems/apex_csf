@@ -45,10 +45,10 @@ services:
       dockerfile: docker/base.Dockerfile
       target: dev-base
       # The toolchain stage copies the build's tools from toolkeeper's share,
-      # and the dev stage the rest from the lint image.
+      # and the dev stage the rest from the full lint image.
       additional_contexts:
         "tools:build": service:build-tools
-        "tools:lint": service:lint
+        "tools:full": service:lint-full
       args:
         <<: *build-args
     profiles: ["build-only"]
@@ -102,6 +102,16 @@ services:
     environment:
       HOME: /tmp
     command: bash
+
+  # The lint image with the scanners the nightly run calls (`full_only` in
+  # toolkeeper.toml), built and never run: dev-base copies its tools. It is in
+  # no profile for the reason build-tools is in none.
+  lint-full:
+    image: apex.lint-full
+    build:
+      context: docker
+      dockerfile: toolkeeper.Dockerfile
+      target: full
 
   # ============================================================================
   # Interactive development shells - Primary

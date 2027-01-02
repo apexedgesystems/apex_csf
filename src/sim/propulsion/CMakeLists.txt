@@ -20,6 +20,4 @@ target_link_libraries(
             sim_dynamics_mass_properties # FuelTankMassSource (the fuel link)
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

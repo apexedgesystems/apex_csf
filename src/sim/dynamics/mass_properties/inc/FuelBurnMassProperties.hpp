@@ -84,17 +84,12 @@ struct FuelBurnMassPropertiesParams {
  *
  * Holds the tank parameters plus the current fuel state. `current()`
  * reports the tank as a `MassContributor`; `step` advances the burn.
- *
- * @var params               tank reference configuration (location, inertia, TSFC)
- * @var fuel_kg              current usable fuel mass (kg)
- * @var fuel_burned_total_kg cumulative fuel burned (kg) -- diagnostic
- * @var last_m_dot_fuel_kg_s instantaneous burn rate from the last `step` -- diagnostic
  */
 struct FuelTankMassSource : DynamicMassSource {
-  FuelBurnMassPropertiesParams params;
-  double fuel_kg = 1000.0;
-  double fuel_burned_total_kg = 0.0;
-  double last_m_dot_fuel_kg_s = 0.0;
+  FuelBurnMassPropertiesParams params; ///< Reference configuration: location, inertia, TSFC.
+  double fuel_kg = 1000.0;             ///< Current usable fuel mass (kg).
+  double fuel_burned_total_kg = 0.0;   ///< Cumulative fuel burned (kg), a diagnostic.
+  double last_m_dot_fuel_kg_s = 0.0;   ///< Burn rate of the last `step` (kg/s), a diagnostic.
 
   /** Current fuel fraction in [0, 1] (0 when capacity is non-positive). */
   [[nodiscard]] double fuelFraction() const noexcept {

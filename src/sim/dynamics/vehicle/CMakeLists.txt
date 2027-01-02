@@ -17,6 +17,4 @@ target_link_libraries(
   INTERFACE sim_dynamics_rigid_body sim_dynamics_mass_properties sim_dynamics_wrench
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

@@ -139,7 +139,6 @@ static constexpr UBaseType_t EXEC_TASK_PRIORITY = 3;
 
 /**
  * @brief LED blink task at 2 Hz (heartbeat).
- * @param ctx Unused.
  * @note RT-safe: single GPIO toggle.
  */
 static void ledBlinkTask(void* /*ctx*/) noexcept {
@@ -162,7 +161,6 @@ static uint8_t channelDecodeBuf[encryptor::MAX_INPUT_FRAME];
  *   CHANNEL_CMD  -> CommandDeck::processFrame()     (frame minus prefix)
  * Frames with an unknown prefix are dropped.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded by the UART buffer and frame sizes (except flash ops).
  */
 static void channelTask(void* /*ctx*/) noexcept {
@@ -213,7 +211,6 @@ static void channelTask(void* /*ctx*/) noexcept {
  * Polls the data UART for incoming SLIP frames, validates CRC-16,
  * encrypts with AES-256-GCM, and transmits the result.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded execution time per poll.
  */
 static void dataChannelTask(void* /*ctx*/) noexcept { engine.poll(); }
@@ -224,7 +221,6 @@ static void dataChannelTask(void* /*ctx*/) noexcept { engine.poll(); }
  * Polls the command UART for incoming command frames, validates CRC-16,
  * dispatches commands, and transmits responses.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded execution time per poll (except flash ops).
  */
 static void commandTask(void* /*ctx*/) noexcept { commandDeck.poll(); }
@@ -288,8 +284,6 @@ static void registerSchedulerTasks() {
  *
  * Configures scheduler tasks, initializes executive, and enters the
  * executive main loop. Uses FreeRtosTickSource for timing (vTaskDelayUntil).
- *
- * @param param Unused.
  */
 static void executiveTask(void* /*param*/) {
   registerSchedulerTasks();

@@ -73,6 +73,8 @@ cpp rust_build rust_ops rust_analysis py sh images | docker/dev/cuda.Dockerfile
 # The lint image's own definition, which the base file's dev stage copies from.
 cpp rust_build rust_ops rust_analysis py sh images | docker/toolkeeper.Dockerfile
 cpp rust_build rust_ops rust_analysis py sh images | docker-compose.yml
+# The Rust version, which the toolchain stage installs.
+cpp rust_build rust_ops rust_analysis py sh images | tools/rust-toolchain.toml
 # How CI rebuilds them: the registry-cache overlay and the image setup action.
 cpp rust_build rust_ops rust_analysis py sh images | docker-compose.ci-cache.yml
 cpp rust_build rust_ops rust_analysis py sh images | .github/actions/dev-setup/action.yml

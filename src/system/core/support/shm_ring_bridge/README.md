@@ -168,7 +168,7 @@ Default `sink_enabled = 0` -- existing apps see no behavior change.
    is the cleanest pattern -- the bridge is pure memcpy.
 3. Configure `ShmRingBridgeTunables`:
    - `app_magic` / `app_version` = wire-format ID (e.g.
-     `'ROVR'` / 1)
+     the character constant `ROVR`, and 1)
    - `payload_size` = `sizeof(RoverFrame)`
    - `source_uid` = the producer's `fullUid()`
    - `source_category` = `DataCategory::OUTPUT` (4)

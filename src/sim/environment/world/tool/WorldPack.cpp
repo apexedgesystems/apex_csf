@@ -2,7 +2,7 @@
  * @file WorldPack.cpp
  * @brief World bundle packer/verifier CLI.
  *
- * Pack mode assembles role-keyed artifacts into a <body>.world.tprm
+ * Pack mode assembles role-keyed artifacts into a `<body>.world.tprm`
  * and prints the content hash (the value a consumer tprm pins).
  * Verify mode re-opens a bundle, checks the full content hash, and
  * prints the identity block. The tool is a thin argument layer over

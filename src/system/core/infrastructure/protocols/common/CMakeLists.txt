@@ -15,12 +15,6 @@ add_library(apex::system_core_protocols_common ALIAS system_core_protocols_commo
 target_include_directories(system_core_protocols_common INTERFACE ${PROJECT_SOURCE_DIR})
 
 # ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen, UPX)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(system_core_protocols_common)
-
-# ------------------------------------------------------------------------------
 # Subdirectories
 # ------------------------------------------------------------------------------
 

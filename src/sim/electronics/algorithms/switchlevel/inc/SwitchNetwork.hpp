@@ -91,6 +91,9 @@ public:
 
   /**
    * @brief Add a transistor: its channel joins @p a and @p b while @p gate is high.
+   * @param gate Node that switches the channel.
+   * @param a One end of the channel.
+   * @param b The other end.
    * @param closesOnLow P-channel: the channel is joined while @p gate is low.
    * @pre The three are nodes of the network, and finish() has not been called.
    * @note NOT RT-safe: allocates.

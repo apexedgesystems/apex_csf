@@ -34,10 +34,4 @@ if (NOT APEX_PLATFORM_BAREMETAL)
     ${CPP_SOURCES}
   )
 
-  # ------------------------------------------------------------------------------
-  # Opt-ins (coverage, doxygen, UPX)
-  # ------------------------------------------------------------------------------
-
-  apex_standard_optins(${LIB_NAME})
-
 endif ()

@@ -20,6 +20,4 @@ target_link_libraries(
             utilities_math_vecmat # wind-axes DCM builder
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

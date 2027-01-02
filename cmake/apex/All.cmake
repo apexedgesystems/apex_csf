@@ -31,9 +31,6 @@ include(apex/Coverage)
 # Testing infrastructure
 include(apex/Testing)
 
-# Documentation (Doxygen)
-include(apex/Docs)
-
 # Data definitions (struct dictionaries for C2)
 include(apex/DataDefinitions)
 

@@ -231,7 +231,6 @@ static void processFrame(const uint8_t* data, size_t len, hil::FlightController*
 
 /**
  * @brief LED blink task at 2 Hz (heartbeat).
- * @param ctx Unused.
  * @note RT-safe: single GPIO toggle.
  */
 static void ledBlinkTask(void* /*ctx*/) noexcept {
@@ -289,7 +288,6 @@ static void controlTask(void* ctx) noexcept {
  *
  * Sends HeartbeatData with cycle count, step count, and DWT overhead.
  *
- * @param ctx Unused.
  * @note RT-safe: Bounded execution time.
  */
 static void heartbeatTask(void* /*ctx*/) noexcept {
@@ -303,14 +301,12 @@ static void heartbeatTask(void* /*ctx*/) noexcept {
 
 /**
  * @brief Profiler start task (highest priority, runs first).
- * @param ctx Unused.
  * @note RT-safe: single register read.
  */
 static void profilerStartTask(void* /*ctx*/) noexcept { tickStartCycles = DWT->CYCCNT; }
 
 /**
  * @brief Profiler end task (lowest priority, runs last).
- * @param ctx Unused.
  * @note RT-safe: single register read + subtraction.
  */
 static void profilerEndTask(void* /*ctx*/) noexcept {

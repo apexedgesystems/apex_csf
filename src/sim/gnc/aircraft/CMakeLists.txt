@@ -21,6 +21,4 @@ target_link_libraries(
             utilities_math_vecmat # angle constants
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

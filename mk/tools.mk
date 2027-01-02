@@ -45,6 +45,9 @@ TOOL_ROLES := build ops analysis
 # The roles a by-role target covers (test-rust, clippy): every role unless
 # the caller narrows it, as in `make test-rust ROLES=ops`.
 ROLES ?= $(TOOL_ROLES)
+# Their crates, as cargo's -p arguments: a member is the directory under
+# tools/<role>/rust/ of the crate's own name, so a new crate needs no entry.
+ROLE_CRATES = $(foreach r,$(ROLES),$(patsubst tools/$(r)/rust/%/Cargo.toml,-p %,$(wildcard tools/$(r)/rust/*/Cargo.toml)))
 
 $(foreach r,$(TOOL_ROLES),$(eval $(call _tool_build,$(r),$(r))))
 
@@ -225,7 +228,9 @@ STATIC_DIR    := build/$(STATIC_PRESET)
 # WarningsAsErrors; modernize-avoid-c-arrays stays advisory, and --verbose
 # keeps what the advisory checks print in the log of a run that passes.
 # toolkeeper.toml names the files: first-party sources under src/ -- fetched
-# dependencies are excluded. One stream, so the result ends the log.
+# dependencies are excluded. One stream, so the result ends the log. A compile
+# database that holds none of those files fails the target (--no-skip): the
+# gate has then analyzed nothing.
 static: prep
 	$(call _configure,$(STATIC_PRESET),$(STATIC_DIR))
 	@command -v nvcc >/dev/null 2>&1 || printf '%s\n' \
@@ -233,7 +238,7 @@ static: prep
 	  '[static] from the compile database. CI runs this lens in dev-cuda; use' \
 	  '[static] `make compose-dev-cuda` + `make static` there for full coverage.'
 	$(call log,static,Running clang-tidy)
-	@toolkeeper run --tool clang-tidy --build-dir "$(STATIC_DIR)" --verbose 2>&1
+	@toolkeeper run --tool clang-tidy --build-dir "$(STATIC_DIR)" --verbose --no-skip 2>&1
 
 # include-what-you-use, invoked manually. It reads the compile database
 # `make static` does: the tool cannot load a precompiled header. Advice: what
@@ -241,20 +246,16 @@ static: prep
 lint-iwyu: prep
 	$(call _configure,$(STATIC_PRESET),$(STATIC_DIR))
 	$(call log,static,Running include-what-you-use)
-	@toolkeeper run --tool include-what-you-use --build-dir "$(STATIC_DIR)" 2>&1
+	@toolkeeper run --tool include-what-you-use --build-dir "$(STATIC_DIR)" --no-skip 2>&1
 
 # clippy: rust static analysis over the tools workspace, deny-all-warnings --
 # the rust counterpart of clang-tidy's WarningsAsErrors gate. Deterministic:
-# the clippy version is pinned by the image toolchain, so a finding is a code
-# change, never rule drift. Runs on the PR rust job and nightly.
-# ROLES narrows it to the crates of those roles (default: every role).
+# the clippy version is the toolchain's (tools/rust-toolchain.toml), so a
+# finding is a code change, never rule drift. Runs on the PR rust job and
+# nightly. ROLES narrows it to the crates of those roles (default: every role).
 clippy:
 	$(call log,clippy,Running clippy -- deny warnings ($(ROLES)))
-	@cd tools && for role in $(ROLES); do \
-	  for manifest in "$$role"/rust/*/Cargo.toml; do \
-	    cargo clippy --manifest-path "$$manifest" --all-targets --locked -- -D warnings || exit 1; \
-	  done; \
-	done
+	@toolkeeper run --tool clippy -- $(ROLE_CRATES)
 
 # cppcheck: an independent static-analysis engine that catches different defects
 # than clang-tidy (warning/style/performance/portability). Advisory for now --
@@ -263,7 +264,7 @@ clippy:
 # dedicated tool and is tracked separately.
 cppcheck: prep
 	$(call log,cppcheck,Running cppcheck static analysis)
-	@toolkeeper run --tool cppcheck 2>&1
+	@toolkeeper run --tool cppcheck --no-skip 2>&1
 
 # ------------------------------------------------------------------------------
 # Phony Declarations

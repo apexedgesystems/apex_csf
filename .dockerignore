@@ -40,7 +40,7 @@ Jenkinsfile
 
 # Documentation (built separately)
 docs/
-!docs/Doxyfile.common.in
+!docs/Doxyfile
 *.pdf
 *.docx
 

@@ -14,5 +14,4 @@ apex_module(utilities_math_vecmat)
 # links the same small algebra the sim uses.
 apex_add_interface_library(NAME ${LIB_NAME} INC "${INC_DIR}" DEPS_INTERFACE utilities_compatibility)
 
-apex_standard_optins(${LIB_NAME})
 apex_add_test_subdirs()

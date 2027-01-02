@@ -25,6 +25,4 @@ apex_add_library(
   NO_PCH
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs()

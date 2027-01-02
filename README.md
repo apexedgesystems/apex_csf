@@ -211,10 +211,16 @@ make compose-testp
 ### Build Without Docker
 
 The host needs what [Requirements](#7-requirements) lists, toolkeeper and
-its CMake package among it.
+its CMake package among it, at the revision `toolkeeper.toml` pins:
 
 ```bash
-cmake --preset hosted-x86_64-debug
+rev=$(sed -n 's/^toolkeeper_rev *= *"\(.*\)"/\1/p' toolkeeper.toml)
+cargo install --locked --root ~/.local \
+  --git https://github.com/apexedgesystems/toolkeeper --rev "$rev" toolkeeper
+# with ~/.local/bin on PATH
+toolkeeper cmake --package ~/.local/lib/cmake/Toolkeeper
+
+cmake --preset hosted-x86_64-debug -DCMAKE_PREFIX_PATH="$HOME/.local"
 cmake --build --preset hosted-x86_64-debug -j$(nproc)
 ctest --test-dir build/hosted-x86_64-debug --output-on-failure
 ```
@@ -410,7 +416,7 @@ make test-rust
 make test-py
 make test-sh
 
-# Code coverage (report: build/hosted-x86_64-coverage/coverage/index.html)
+# Code coverage (report: build/hosted-x86_64-coverage/coverage/html/index.html)
 make compose-coverage
 
 # Sanitizers
@@ -543,7 +549,6 @@ describes the layout and how to add one.
 | `tprm_template`      | ops      | Generate TOML templates for tunable parameters       |
 | `serial_dev_checker` | ops      | Scan serial device status                            |
 | `serial_dev_tester`  | ops      | Serial loopback verification                         |
-| `upx_tool`           | ops      | UPX compression/decompression helper                 |
 | `ops-deck`           | ops      | Generate operations display decks (Python)           |
 | `zenith-target`      | ops      | Generate Zenith target configuration (Python)        |
 | `rdat_tool`          | analysis | Analyze registry RDAT files                          |

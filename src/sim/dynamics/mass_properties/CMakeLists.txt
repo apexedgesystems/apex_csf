@@ -19,6 +19,4 @@ target_link_libraries(
   INTERFACE sim_dynamics_rigid_body # InertiaTensor + Vec3
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

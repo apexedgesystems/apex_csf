@@ -314,12 +314,22 @@ entry that begins with **Breaking:**.
   a build on a bare host needs toolkeeper installed, and sccache named in
   `CMAKE_<LANG>_COMPILER_LAUNCHER`.
   ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- **Breaking:** `make docs` writes the pages of a directory under
+  `docs/<directory>/html` of the build tree, and the `<library>_docs` targets
+  are removed: update a link to `docs/lib<library>/doxygen/html`.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- **Breaking:** `make coverage` opens at `coverage/html/index.html`, with the
+  figures of each directory; `coverage/index.html` and
+  `coverage/.coverage-status` are no longer written. The figures count a
+  header that several tests compile once and count code that runs on several
+  threads exactly, so they move.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - **Breaking:** The format tools, their versions and the commit hook are
-  stated in `toolkeeper.toml` and run by toolkeeper in place of pre-commit;
-  `PC_SCOPE` is removed, and `make format-check` reports without rewriting a
-  file. Drop `PC_SCOPE` from commands, since the tools read every file the
-  manifest includes, and in a checkout that has the old hook run
-  `make PRE_COMMIT_INSTALL=yes prep` again, which replaces it.
+  stated in `toolkeeper.toml` and run by toolkeeper in place of pre-commit,
+  and `make format-check` reports without rewriting a file. The Python
+  workspace's `dev` group no longer installs pre-commit or the linters. In a
+  checkout that has the old hook run `make PRE_COMMIT_INSTALL=yes prep`
+  again, which replaces it.
   ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - **Breaking:** A sparse Newton step of `TransientSolver` stamps the reactive
   elements once, so what a stamp callback changes in one during a step takes
@@ -468,10 +478,11 @@ entry that begins with **Breaking:**.
   (`totalDispatchDrops()`) and logged.
   ([#133](https://github.com/apexedgesystems/apex_csf/pull/133),
   [#135](https://github.com/apexedgesystems/apex_csf/pull/135))
-- Build images pin the Rust toolchain (`RUST_VERSION`) in place of the current
-  stable, so `make clippy` and `cargo fmt` results change only with a
-  deliberate bump.
-  ([#129](https://github.com/apexedgesystems/apex_csf/pull/129))
+- The Rust toolchain is pinned, in `tools/rust-toolchain.toml`, in place of the
+  current stable, so `make clippy` and `cargo fmt` results change only with a
+  deliberate bump. On a host, rustup fetches that version for the tools.
+  ([#129](https://github.com/apexedgesystems/apex_csf/pull/129),
+  [#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - Executive clock after a stall: missed cycles are run to catch up, and past
   one second of backlog the clock re-anchors and counts the dropped ticks
   (`resyncDroppedTicks`).
@@ -532,6 +543,9 @@ entry that begins with **Breaking:**.
 
 ### Removed
 
+- **Breaking:** `make clean-upx` and the CMake option `UPX_COMPRESS_SHARED`.
+  `ninja clean` removes the packed copies.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - **Breaking:** `PoolStatus::EXCEPTION_STD` and
   `PoolStatus::EXCEPTION_UNKNOWN`. Pool tasks are `noexcept` delegates and
   report failure through their return code.
@@ -564,8 +578,16 @@ entry that begins with **Breaking:**.
   `ApexInterface::stats()` use `statsSnapshot()`, and `getHealthPacket()`
   returns a value; rebuild dependent code.
   ([#151](https://github.com/apexedgesystems/apex_csf/pull/151))
-- `make docs-check` fails when the documentation build fails, where it
-  passed a build that had stopped.
+- `make docs-check` fails on a Doxygen warning and when the documentation
+  build fails, where it passed both.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- A release build fails when UPX fails on an application, where it left an
+  unpacked copy under the `.upx` name, and packs a removed copy again; a file
+  UPX declines to pack is still copied as it is.
+  ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
+- `make static`, `make lint-iwyu`, `make cppcheck` and `make docker-lint` fail
+  when their tool is given no file, and `make format-check` shows the TOML
+  formatting check as skipped where taplo is not installed; each passed.
   ([#229](https://github.com/apexedgesystems/apex_csf/pull/229))
 - A build with `-DENABLE_CLANG_TIDY=ON` checks this project's sources and
   completes, where it stopped in a fetched dependency that read the same

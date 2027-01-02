@@ -234,7 +234,7 @@ private:
   bool autoCleanupOnDestroy_{false};
   std::filesystem::path customArchivePath_{};
 
-  /// Exclusive advisory lock fd on <root>/.apex_fs.lock, held for this object's
+  /// Exclusive advisory lock fd on `<root>/.apex_fs.lock`, held for this object's
   /// lifetime so only one executive can own a filesystem root. -1 when unheld.
   /// Released automatically on close and on process exit (including crash).
   int rootLockFd_{-1};

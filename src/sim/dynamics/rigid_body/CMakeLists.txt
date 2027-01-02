@@ -18,6 +18,4 @@ target_link_libraries(
             utilities_math_vecmat # Vec3 helper + inertia delegation
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

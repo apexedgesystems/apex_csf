@@ -1,6 +1,10 @@
 # Written by `toolkeeper image --lock`. Do not edit.
+"ghcr.io/aquasecurity/trivy:0.71.0" = "sha256:016eae51fdcf989332a5404af7e8f625cd5d95d7c0907a221d080a996f556500"
 "ghcr.io/gitleaks/gitleaks:v8.30.1" = "sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+"ghcr.io/google/osv-scanner:v2.3.8" = "sha256:64e86bec6df2466feea5137fc7c78fb3b7c21ec077f014d7130f64810e50676b"
 "hadolint/hadolint:v2.14.0" = "sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e"
+"https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.8.7/cargo-llvm-cov-aarch64-unknown-linux-gnu.tar.gz" = "sha256:8f399d84993d13998b63fbe1084377713c719b00655c7d88d5b56c8c29105d90"
+"https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.8.7/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" = "sha256:9a75fe29538d3800b3da57f6f6efb64cba5c720a257bf0cb8b51f39d495a9168"
 "https://github.com/upx/upx/releases/download/v5.1.0/upx-5.1.0-amd64_linux.tar.xz" = "sha256:946b7269d0f7fcc1c5da0f771ea7fe9c0fed3534cf41d285980830019b4bc95e"
 "https://github.com/upx/upx/releases/download/v5.1.0/upx-5.1.0-arm64_linux.tar.xz" = "sha256:222dde34dfa3244a31b06c97820ee651515270e524736f532ac8456783afe76e"
 "koalaman/shellcheck:v0.10.0" = "sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"

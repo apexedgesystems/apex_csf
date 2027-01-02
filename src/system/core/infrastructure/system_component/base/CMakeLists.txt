@@ -20,12 +20,6 @@ apex_add_interface_library(NAME system_component_base INC "${PROJECT_SOURCE_DIR}
 # No source files - header-only interface library
 
 # ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(system_component_base)
-
-# ------------------------------------------------------------------------------
 # Subdirectories
 # ------------------------------------------------------------------------------
 

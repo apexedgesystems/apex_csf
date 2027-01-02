@@ -29,32 +29,21 @@ namespace sim::dynamics::wrench {
 
 /* ------------------------------ AppliedWrench ------------------------------ */
 
-/**
- * A force applied at a point, plus an optional pure couple.
- *
- * @var force    force vector (N), body frame
- * @var point_m  application point (m), body frame
- * @var moment   pure couple applied by this part (N*m), body frame --
- *               independent of the reference point (a couple is the same
- *               about any point)
- */
+/** A force applied at a point, plus an optional pure couple. */
 struct AppliedWrench {
-  rigid_body::Vec3 force{};
-  rigid_body::Vec3 point_m{};
+  rigid_body::Vec3 force{};   ///< Force vector (N), body frame.
+  rigid_body::Vec3 point_m{}; ///< Application point (m), body frame.
+  /// Pure couple applied by this part (N*m), body frame: the same about any
+  /// point, so independent of the reference point.
   rigid_body::Vec3 moment{};
 };
 
 /* ------------------------------ Wrench ------------------------------ */
 
-/**
- * Net force + net moment about a reference point.
- *
- * @var force   sum of applied forces (N), body frame
- * @var moment  net moment about the reference point (N*m), body frame
- */
+/** Net force + net moment about a reference point. */
 struct Wrench {
-  rigid_body::Vec3 force{};
-  rigid_body::Vec3 moment{};
+  rigid_body::Vec3 force{};  ///< Sum of applied forces (N), body frame.
+  rigid_body::Vec3 moment{}; ///< Net moment about the reference point (N*m), body frame.
 };
 
 namespace detail {

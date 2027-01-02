@@ -171,6 +171,8 @@ struct CapacitorCompanion {
    * For a caller that steps many elements whose last step was the same: the
    * weights depend on the two step lengths alone and are worked out once.
    *
+   * @param dt Length of the step (s).
+   * @param method Integration method of the step.
    * @param gear gear2Weights(dt, prevStep) of this element. Read under GEAR2
    *        only.
    * @note RT-safe.
@@ -335,6 +337,8 @@ struct InductorCompanion {
 
   /**
    * @brief Both terms of a step, with Gear's weights given.
+   * @param dt Length of the step (s).
+   * @param method Integration method of the step.
    * @param gear gear2Weights(dt, prevStep) of this element. Read under GEAR2
    *        only.
    * @note RT-safe.
@@ -867,6 +871,10 @@ private:
    * declaring for it is the caller's, outside them. A call that could grow the system's entries
    * inside the loop would make every iteration load the entries' storage again.
    *
+   * @param mna System stamped into.
+   * @param dt Length of the step (s).
+   * @param method Integration method of the step.
+   * @param gear Gear's weights of the pass.
    * @param at In: the first companion to stamp, capacitors before inductors. Out: the companion
    *           that is between other nets, when the return is false.
    * @return True when every companion from `at` on is stamped.
@@ -911,6 +919,9 @@ private:
 
   /**
    * @brief Stamp every element's conductance and source into a dense or a sparse system.
+   * @param mna System stamped into.
+   * @param dt Length of the step (s).
+   * @param method Integration method of the step.
    * @param keep Called for each element before it is stamped, with its nets,
    *        its terms and the voltage or current they were taken from.
    */

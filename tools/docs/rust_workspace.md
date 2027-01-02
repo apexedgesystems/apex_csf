@@ -113,7 +113,7 @@ per build tree and per role, so compiled artifacts never cross trees.
 | `make tools-build`                      | the build role: what the apex build stands on                             |
 | `make tools-ops`, `make tools-analysis` | the other roles, on request                                               |
 | `make tools`                            | every tool (all roles)                                                    |
-| `make test-rust`                        | `cargo test --locked` for every member; `ROLES="ops"` for those roles'    |
+| `make test-rust`                        | `cargo test --locked` over every member; `ROLES="ops"` for those roles'   |
 | `make clippy`                           | `cargo clippy --all-targets --locked -- -D warnings`, by `ROLES` likewise |
 | `make compat-tprm`                      | the TPRM contract: `-p apex-tprm --test golden_vectors` plus the C++ side |
 | `make coverage-rust`                    | `cargo llvm-cov --workspace`; report at `tools/coverage-rust.lcov`        |

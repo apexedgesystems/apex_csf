@@ -7,9 +7,9 @@
  * Exposes float/double overloads in `apex::compat`:
  *  - `sqrt`, `sin`, `cos`, `asin`, `acos`, `atan2`, `fabs`, `copysign`
  *  - `epsilon<T>()` : machine epsilon (replaces std::numeric_limits<T>::epsilon()
- *    where <limits> is unavailable)
+ *    where `<limits>` is unavailable)
  *
- * Maps to the std:: functions when <cmath> is available. Freestanding
+ * Maps to the std:: functions when `<cmath>` is available. Freestanding
  * toolchains without a C++ standard library (avr-gcc) get the C <math.h>
  * functions instead -- avr-libc provides the full set; the float overloads
  * dispatch to the f-suffixed forms so single-precision FPU targets never

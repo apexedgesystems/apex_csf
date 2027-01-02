@@ -34,7 +34,7 @@ namespace rover_controller {
 
 /* ----------------------------- Constants ----------------------------- */
 
-/// Freestanding min / max / clamp (the firmware has no <algorithm>).
+/// Freestanding min / max / clamp (the firmware has no `<algorithm>`).
 inline double guidanceMin(double a, double b) noexcept { return (b < a) ? b : a; }
 inline double guidanceMax(double a, double b) noexcept { return (a < b) ? b : a; }
 inline double guidanceClamp(double v, double lo, double hi) noexcept {

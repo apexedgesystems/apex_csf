@@ -105,7 +105,6 @@ static void writeBuildLine(apex::hal::IUart& uart) noexcept {
 
 /**
  * @brief LED blink task at 2 Hz (heartbeat).
- * @param ctx Unused.
  * @note RT-safe: single GPIO toggle.
  */
 static void ledBlinkTask(void* /*ctx*/) noexcept {
@@ -120,7 +119,6 @@ static void ledBlinkTask(void* /*ctx*/) noexcept {
  * Polls UART0 for incoming SLIP frames, validates CRC-16,
  * encrypts with AES-256-GCM, and transmits the result.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded execution time per poll.
  */
 static void dataChannelTask(void* /*ctx*/) noexcept { engine.poll(); }
@@ -131,7 +129,6 @@ static void dataChannelTask(void* /*ctx*/) noexcept { engine.poll(); }
  * Polls USB CDC for incoming command frames, validates CRC-16,
  * dispatches commands, and transmits responses.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded execution time per poll (except flash ops).
  */
 static void commandTask(void* /*ctx*/) noexcept { commandDeck.poll(); }

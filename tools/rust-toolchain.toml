@@ -1,0 +1,9 @@
+# The Rust toolchain of the tools, and the one statement of its version: the
+# image build installs it from here, and toolkeeper holds cargo fmt, clippy and
+# the tests to it. clippy's rule set and rustfmt's output move with it and CI
+# treats both as code defects, so bump it deliberately, with the tree clean
+# under the new version.
+[toolchain]
+channel = "1.98.0"
+profile = "minimal"
+components = ["clippy", "rustfmt", "llvm-tools-preview"]

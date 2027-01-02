@@ -1,8 +1,8 @@
 # ==============================================================================
 # mk/clean.mk - Artifact cleanup
 #
-# Provides targets for cleaning build artifacts, UPX outputs, documentation,
-# and coverage data across all build directories.
+# Provides targets for cleaning build artifacts, documentation and coverage
+# data across all build directories.
 # ==============================================================================
 
 ifndef CLEAN_MK_GUARD
@@ -29,13 +29,6 @@ clean-ninja:
 	    'printf "  -> %s\n" "{}" && cd "{}" && ninja clean 2>/dev/null || true' \; ; \
 	else \
 	  printf '  -> build/ not found; skipping\n'; \
-	fi
-
-# Remove UPX-compressed outputs across all builds
-clean-upx:
-	$(call log,clean,Removing UPX artifacts)
-	@if [ -d build ]; then \
-	  find build -type f \( -name '*.upx' -o -name '*.so.upx' \) -delete 2>/dev/null || true; \
 	fi
 
 # Remove generated docs across all builds
@@ -119,7 +112,7 @@ clean-tools: clean-tools-build clean-rust-local clean-py-src
 # ------------------------------------------------------------------------------
 
 # Main clean target
-clean: clean-ninja clean-upx clean-docs clean-tools coverage-clean
+clean: clean-ninja clean-docs clean-tools coverage-clean
 	$(call log,clean,Done)
 
 # Refuse distclean when non-default build dirs are present unless SURE=1.
@@ -164,7 +157,7 @@ clean-cross: $(foreach p,$(_CLEAN_PLATFORMS),clean-$(p))
 # Phony Declarations
 # ------------------------------------------------------------------------------
 
-.PHONY: clean clean-ninja clean-upx clean-docs distclean distclean-guard
+.PHONY: clean clean-ninja clean-docs distclean distclean-guard
 .PHONY: clean-py clean-py-src clean-py-build
 .PHONY: clean-rust clean-rust-build clean-rust-local
 .PHONY: clean-sh-build clean-tools-build clean-tools

@@ -36,7 +36,9 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 # package is the build machine's, so a cross toolchain's sysroot is not where
 # to look for it.
 find_package(Toolkeeper REQUIRED NO_CMAKE_FIND_ROOT_PATH)
-toolkeeper_init()
+# The checks are reached through make, so the build directories get no
+# check-<tool> targets: a second name for each.
+toolkeeper_init(NO_TARGETS)
 
 # Build-tier classification (hosted / cross-linux / baremetal / rtos)
 include(apex/Tiers)
@@ -126,7 +128,6 @@ endif ()
 # ------------------------------------------------------------------------------
 option(PROJECT_BUILD_DOCS "Enable Doxygen doc targets" ON)
 option(ENABLE_UPX "Create UPX-compressed copies" ON)
-option(UPX_COMPRESS_SHARED "Allow UPX on shared libraries" OFF)
 option(ENABLE_CLANG_TIDY "Enable clang-tidy integration" OFF)
 option(APEX_BUILD_TOOLS "Build CLI tools (Rust, Python, Shell)" ON)
 
@@ -413,9 +414,6 @@ if (NOT APEX_PLATFORM_BAREMETAL)
 endif ()
 
 # ------------------------------------------------------------------------------
-# Doxygen (cross-library tag-file resolution)
+# Documentation
 # ------------------------------------------------------------------------------
-# Materializes per-library doxygen targets after every apex_add_doxygen() call
-# has registered. Two-pass build: pass 1 produces tag files, pass 2 reads every
-# sibling's tag file so cross-module markdown links resolve.
-apex_finalize_doxygen()
+include(apex/Docs)

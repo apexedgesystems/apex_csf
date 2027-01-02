@@ -1,10 +1,8 @@
-# The settings every library's documentation shares. cmake/apex/Docs.cmake
-# gives each library its own through toolkeeper_doxygen(): the name, the
-# input directories, the main page, the output directory, the theme's style
-# sheets and the other libraries' tag files. Doxygen runs in this file's
-# directory, where a relative path here leads.
+# The settings of the project's documentation. cmake/apex/Docs.cmake
+# names what is documented and the theme's style sheets. Doxygen runs in the
+# repository's root, where a relative path here leads.
 
-HTML_OUTPUT            = .
+PROJECT_NAME           = apex_csf
 
 RECURSIVE              = YES
 
@@ -33,9 +31,9 @@ HAVE_DOT               = YES
 DOT_IMAGE_FORMAT       = png
 DOT_GRAPH_MAX_NODES    = 100
 
-# The repository's root.
-STRIP_FROM_PATH        = ..
-
 QUIET                  = YES
 
 FILE_PATTERNS          = *.cpp *.hpp *.tpp *.cu *.cuh *.md
+
+# The tests and probes are not documented.
+EXCLUDE_PATTERNS       = */utst/* */ptst/* */dtst/* */probe/*

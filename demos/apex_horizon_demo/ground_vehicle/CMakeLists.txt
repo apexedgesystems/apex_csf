@@ -23,12 +23,6 @@ apex_add_interface_library(
   fmt::fmt
 )
 
-# ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen, UPX)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(${LIB_NAME})
-
 # Struct dictionary for zenith (make apex-data-db)
 apex_add_data_manifest(MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ground_vehicle_data.toml")
 

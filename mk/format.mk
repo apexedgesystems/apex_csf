@@ -11,25 +11,28 @@ ifndef FORMAT_MK_GUARD
 FORMAT_MK_GUARD := 1
 
 # ------------------------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------------------------
+
+# Directories to read (override: make format PC_SCOPE="src tools")
+PC_SCOPE ?= .
+
+FORMAT_RUN := toolkeeper run --tier format $(addprefix --path ,$(PC_SCOPE))
+
+# ------------------------------------------------------------------------------
 # Targets
 # ------------------------------------------------------------------------------
 
-# Auto-fix formatting issues, then report what a fix cannot repair: the tools
-# with no fix mode run in the second pass only. Findings in the first pass
-# are what it is there to fix, so the second pass says what is left and gives
-# the target its status. A first pass that could not run (a tool that is
-# missing, a manifest it cannot read, an interrupt) ends the target with its
-# own status, and nothing is checked after it.
+# Auto-fix formatting issues; the tools with no fix mode then check, so the
+# target fails on what a fix cannot repair.
 format:
 	$(call log,format,Running formatters with auto-fix)
-	@toolkeeper run --tier format --fix; fixed=$$?; \
-	  [ "$$fixed" -le 1 ] || exit "$$fixed"; \
-	  toolkeeper run --tier format
+	@$(FORMAT_RUN) --fix
 
 # Check-only mode (no fixes), show diffs on failure
 format-check:
 	$(call log,format,Checking formatting (no fixes))
-	@toolkeeper run --tier format
+	@$(FORMAT_RUN)
 
 # ------------------------------------------------------------------------------
 # Phony Declarations

@@ -289,7 +289,7 @@ make ubsan
 make coverage
 
 # View report
-open build/hosted-x86_64-coverage/coverage/index.html
+open build/hosted-x86_64-coverage/coverage/html/index.html
 ```
 
 ### Cross-Compilation
@@ -442,8 +442,8 @@ LD_LIBRARY_PATH=$PWD/lib ctest -R MySpecificTest
 # Check stats
 make ccache-stats
 
-# Verify it's configured
-grep CMAKE_CXX_COMPILER_LAUNCHER build/hosted-x86_64-debug/CMakeCache.txt
+# Verify it's configured: each compile command starts with ccache
+grep -c ccache build/hosted-x86_64-debug/compile_commands.json
 ```
 
 ### Commit Hook

@@ -19,6 +19,4 @@ target_link_libraries(
   INTERFACE sim_dynamics_rigid_body # Vec3 + cross
 )
 
-apex_standard_optins(${LIB_NAME})
-
 apex_add_test_subdirs(utst ptst)

@@ -164,7 +164,11 @@ ser.close()
 "
 ```
 
-Expected: `b'OK\r\n'`
+Expected:
+
+```
+b'OK\r\n'
+```
 
 ### Encrypt and Verify
 

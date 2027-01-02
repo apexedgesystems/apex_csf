@@ -6,7 +6,7 @@
  *
  * A world bundle collects the content artifacts that construct one
  * simulated world (gravity coefficient table, terrain tiling,
- * atmosphere table) into a single packed binary (<body>.world.tprm).
+ * atmosphere table) into a single packed binary (`<body>.world.tprm`).
  * It is the content sibling of the component tprm family: same
  * identity discipline (magic, version, uid, hash), different
  * container because bulk demands role-keyed in-place access (a full

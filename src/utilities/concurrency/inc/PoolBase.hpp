@@ -232,6 +232,8 @@ protected:
    *        delegate returns zero from its call, so it runs as a task that
    *        succeeds.
    * @param tally The calling worker's own tally.
+   * @param label Names the task in the error recorded when it fails.
+   * @param task The delegate called.
    * @note RT-safe unless the task fails: two plain stores around the call.
    *       Recording a failure takes the error mutex and may allocate.
    */

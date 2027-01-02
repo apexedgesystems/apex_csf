@@ -14,5 +14,3 @@ apex_module(utilities_time_mcu)
 apex_add_interface_library(
   NAME ${LIB_NAME} INC "${INC_DIR}" DEPS_INTERFACE utilities_concurrency_mcu
 )
-
-apex_standard_optins(${LIB_NAME})

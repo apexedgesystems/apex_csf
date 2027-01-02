@@ -5,11 +5,28 @@
 name: toolkeeper
 services:
   toolkeeper:
-    image: ${TOOLKEEPER_IMAGE:-apex.lint}:77ceb2196beb65df
+    image: ${TOOLKEEPER_IMAGE:-apex.lint}:cbb1c91e089be077
     build:
       context: .
       dockerfile: toolkeeper.Dockerfile
     init: true
+    network_mode: bridge
+    user: "${TOOLKEEPER_UID:-1000}:${TOOLKEEPER_GID:-1000}"
+    environment:
+      HOME: /tmp
+    working_dir: /work
+    volumes:
+      - ..:/work
+    entrypoint: ["toolkeeper"]
+  toolkeeper-full:
+    profiles: ["full"]
+    image: ${TOOLKEEPER_IMAGE:-apex.lint}:cbb1c91e089be077-full
+    build:
+      context: .
+      dockerfile: toolkeeper.Dockerfile
+      target: full
+    init: true
+    network_mode: bridge
     user: "${TOOLKEEPER_UID:-1000}:${TOOLKEEPER_GID:-1000}"
     environment:
       HOME: /tmp

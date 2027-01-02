@@ -373,8 +373,15 @@ function (_apex_add_executable)
     install(TARGETS ${EXE_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif ()
 
-  if (EXE_ENABLE_UPX)
-    apex_add_upx_copy(${EXE_NAME})
+  # A packed copy beside the executable, in release builds; a file UPX does not
+  # pack is copied as it is.
+  if (EXE_ENABLE_UPX AND ENABLE_UPX)
+    toolkeeper_upx(
+      ${EXE_NAME}
+      OUTPUT "${EXE_OUTPUT_DIR}/upx/${EXE_NAME}.upx"
+      CONFIGURATIONS Release MinSizeRel
+      ALLOW_UNPACKED
+    )
   endif ()
 
   if (APEX_TARGETS_VERBOSE)
@@ -637,6 +644,18 @@ function (apex_add_library_cuda)
       list(APPEND _cuda_args NO_CUDART)
     endif ()
     apex_cuda_sources(${ACL_NAME} ${_cuda_args})
+
+    # clang-tidy on the project's own headers and the CUDA sources: what it
+    # finds is printed, and the build goes on.
+    if (ENABLE_CLANG_TIDY)
+      list(FILTER ACL_SRC INCLUDE REGEX "\\.cu$")
+      toolkeeper_clang_tidy_cuda(
+        ${ACL_NAME}
+        FILES ${ACL_SRC}
+        ARGS "--header-filter=^${CMAKE_SOURCE_DIR}/(src|prod)/" --extra-arg=-Wno-everything
+        REPORT
+      )
+    endif ()
 
     # Public cudart linkage for consumers
     if (NOT ACL_NO_CUDART AND TARGET CUDA::cudart)

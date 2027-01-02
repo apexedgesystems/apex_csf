@@ -50,13 +50,6 @@ apex_add_library_cuda(
   DEPS_PRIVATE
   sim_electronics_algorithms_mna_cuda
 )
-apex_standard_optins(${LIB_NAME}_cuda)
-
-# ------------------------------------------------------------------------------
-# Opt-ins (coverage, doxygen, UPX)
-# ------------------------------------------------------------------------------
-
-apex_standard_optins(${LIB_NAME})
 
 # ------------------------------------------------------------------------------
 # Subdirectories

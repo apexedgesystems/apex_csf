@@ -353,7 +353,7 @@ docker-disk-usage:
 
 docker-lint:
 	$(call log,docker,Running hadolint on all Dockerfiles)
-	@toolkeeper run --tool hadolint
+	@toolkeeper run --tool hadolint --no-skip
 
 docker-validate: docker-lint
 	$(call log,docker,Validating docker compose configuration)

@@ -301,6 +301,7 @@ verifyTprmPayload(const std::uint8_t* data, std::size_t size, std::uint32_t expe
  * @param path        Payload file ({fullUid:06x}.tprm).
  * @param expectedUid fullUid the caller expects.
  * @param body        Receives the verified payload body.
+ * @param expectedLayoutHash Layout hash the payload must carry; null accepts any.
  * @return OK or the first failed check.
  */
 [[nodiscard]] inline TprmPayloadCheck

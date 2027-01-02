@@ -23,8 +23,6 @@ apex_add_interface_library(
   fmt::fmt
 )
 
-apex_standard_optins(${LIB_NAME})
-
 # Struct dictionary for zenith (make apex-data-db)
 apex_add_data_manifest(MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/lidar_model_data.toml")
 

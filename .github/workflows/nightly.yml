@@ -293,8 +293,9 @@ jobs:
           FL_REGION=$(floor COVERAGE_MIN_REGION mk/coverage.mk)
           FL_RUST=$(floor COVERAGE_RUST_MIN_LINE mk/test.mk)
           FL_PY=$(floor COVERAGE_PY_MIN_LINE mk/test.mk)
-          idx=$(find cov/coverage-report -path "*/html/index.html" | head -1)
-          read -r CPP_LINE CPP_REGION < <(grep -oE "Totals.*" "$idx" | grep -oE "[0-9]+\.[0-9]+%" | sed -n '2p;3p' | tr -d '%' | paste -sd' ')
+          totals() { jq -r ".data[0].totals.$1.percent * 100 | floor / 100" cov/coverage-report/summary.json; }
+          CPP_LINE=$(totals lines)
+          CPP_REGION=$(totals regions)
           RUST=$(awk -F: '/^LF:/{lf+=$2} /^LH:/{lh+=$2} END{if(lf)printf "%.1f", 100*lh/lf}' $(find cov -name coverage-rust.lcov | head -1))
           PY=$(grep -oE 'line-rate="[0-9.]+"' $(find cov -name coverage-py.xml | head -1) | head -1 | grep -oE "[0-9.]+" | awk '{printf "%.1f", $1*100}')
           {

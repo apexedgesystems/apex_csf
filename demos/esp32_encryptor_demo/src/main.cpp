@@ -190,7 +190,6 @@ static constexpr UBaseType_t EXEC_TASK_PRIORITY = 3;
  * Toggles WS2812 LED between green (on) and off. Low brightness
  * (0, 32, 0) to avoid blinding in close proximity.
  *
- * @param ctx Unused.
  * @note RT-safe: Single RMT transmission (~30 us).
  */
 static void ledBlinkTask(void* /*ctx*/) noexcept {
@@ -205,7 +204,6 @@ static void ledBlinkTask(void* /*ctx*/) noexcept {
  * Polls UART0 for incoming SLIP frames, validates CRC-16,
  * encrypts with AES-256-GCM, and transmits the result.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded execution time per poll.
  */
 static void dataChannelTask(void* /*ctx*/) noexcept { engine.poll(); }
@@ -216,7 +214,6 @@ static void dataChannelTask(void* /*ctx*/) noexcept { engine.poll(); }
  * Polls USB CDC for incoming command frames, validates CRC-16,
  * dispatches commands, and transmits responses.
  *
- * @param ctx Unused.
  * @note RT-safe: bounded execution time per poll (except NVS ops).
  */
 static void commandTask(void* /*ctx*/) noexcept { commandDeck.poll(); }
@@ -253,8 +250,6 @@ static void profilerEndTask(void* ctx) noexcept {
  * Configures scheduler tasks, initializes executive, and enters the
  * executive main loop. Uses Esp32TimerTickSource for timing
  * (esp_timer + FreeRTOS task notification).
- *
- * @param param Unused.
  */
 static void executiveTask(void* /*param*/) {
   // Register scheduler tasks

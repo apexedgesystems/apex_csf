@@ -4,7 +4,9 @@
 # Two published tiers and the stages they are assembled from:
 #
 # toolchain  : compilers, build tools, Rust, uv, system libraries, the user.
-#              Reads no lock and no dependency pin. Not published.
+#              Reads no lock and no dependency pin. Not published. The versions
+#              are stated where each is installed; the format and build tools'
+#              are toolkeeper.toml's and Rust's is tools/rust-toolchain.toml's.
 # bakes      : the dependencies an offline build resolves (cargo registry,
 #              Python wheelhouse and uv cache, FetchContent sources), fetched
 #              on the toolchain. Not published.
@@ -12,7 +14,7 @@
 #              The 10 release builders and the build-test gate inherit only this.
 # dev-base   : toolchain + tooling (scanners, formatters, profilers, docs) +
 #              bakes. The dev shells (`apex.base` consumers) inherit this. Its
-#              format tools are the lint image's, copied from it.
+#              format tools and scanners are copied from the full lint image.
 #
 # The lint image (`apex.lint`: the format check and the secret scan) is not a
 # stage of this file: toolkeeper writes docker/toolkeeper.Dockerfile from
@@ -33,34 +35,21 @@
 #   docker build --target build-base -f this .      # -> the lean compile/test tier
 #
 # The toolchain copies from the `tools:build` build context and dev-base from
-# `tools:lint`; docker-compose.yml points them at the share and the lint image.
-# With plain docker, build docker/toolkeeper.Dockerfile first (--target build
-# for the share) and pass --build-context <name>=docker-image://<its tag>.
+# `tools:full`; docker-compose.yml points them at two stages of
+# docker/toolkeeper.Dockerfile. With plain docker, build those first (--target
+# build and --target full) and pass --build-context <name>=docker-image://<its tag>.
 # ==============================================================================
 
-# ------------------------------------------------------------------------------
-# Versions more than one stage installs
-# ------------------------------------------------------------------------------
-# Declared before the first stage so each has one value; a stage that uses one
-# names it with a bare ARG. The format and build tools' versions are not here:
-# they are toolkeeper.toml's, and docker/toolkeeper.Dockerfile installs them.
-#
-# RUST_VERSION: clippy's rule set and rustfmt's output move with the
-# toolchain, and CI treats both as code defects (-D warnings, the format
-# gate) -- an image rebuild must never change the rules underneath a PR. Bump
-# deliberately, with the tree clean under the new version, and with the
-# cargo-fmt version in toolkeeper.toml.
-ARG RUST_VERSION=1.98.0
-
 # ==============================================================================
-# Stages: build-tools, format-tools - toolkeeper's share and the lint image
+# Stages: build-tools, full-tools - what toolkeeper's Dockerfile installed
 # ==============================================================================
-# `tools:build` and `tools:lint` are build contexts, not registry images:
-# docker-compose.yml points them at the stage `build` of the Dockerfile
-# toolkeeper writes (/opt/toolkeeper and nothing else) and at the lint image
-# built from it. Named here so a later stage copies from them; nothing is added.
+# `tools:build` and `tools:full` are build contexts, not registry images:
+# docker-compose.yml points them at the stages `build` (/opt/toolkeeper and
+# nothing else) and `full` (the lint image and the scanners) of the Dockerfile
+# toolkeeper writes. Named here so a later stage copies from them; nothing is
+# added.
 FROM tools:build AS build-tools
-FROM tools:lint AS format-tools
+FROM tools:full AS full-tools
 
 # ==============================================================================
 # Stage: toolchain - what no lock or dependency pin decides
@@ -182,7 +171,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       lld libc++-dev libc++abi-dev
 
 # Build tools, toolkeeper's share: toolkeeper, its CMake package (found through
-# bin on the path) and UPX, at toolkeeper.toml's versions. Its apt.sh installs
+# bin on the path), UPX and cargo-llvm-cov, at toolkeeper.toml's versions. Its apt.sh installs
 # the two tools both tiers call; dev-base runs it for the rest. It adds LLVM's
 # repository only where the image names none, so it runs after the lines above.
 COPY --from=build-tools /opt/toolkeeper /opt/toolkeeper
@@ -229,15 +218,16 @@ RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error
 # ------------------------------------------------------------------------------
 # Install Rust via rustup to /opt/rust for system-wide access.
 # Using /opt avoids permission issues when COPY --from overlays onto CUDA images.
-# Includes: rustc, cargo, clippy (linter), rustfmt (formatter). The coverage
-# driver (cargo-llvm-cov) is added in dev-base. The version is pinned at the
-# top of this file.
-ARG RUST_VERSION
+# The version and the components (clippy, rustfmt, the llvm tools cargo-llvm-cov
+# calls) are the project's tools/rust-toolchain.toml's.
+COPY tools/rust-toolchain.toml /opt/rust/
 ENV RUSTUP_HOME=/opt/rust/rustup \
     CARGO_HOME=/opt/rust/cargo
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-    sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal && \
-    /opt/rust/cargo/bin/rustup component add clippy rustfmt llvm-tools-preview && \
+    sh -s -- -y --default-toolchain none && \
+    env -C /opt/rust cargo/bin/rustup toolchain install && \
+    /opt/rust/cargo/bin/rustup default \
+      "$(env -C /opt/rust cargo/bin/rustup show active-toolchain | cut -d ' ' -f 1)" && \
     chmod -R a+rwX /opt/rust
 ENV PATH="/opt/rust/cargo/bin:$PATH"
 
@@ -474,13 +464,6 @@ ENV CARGO_NET_OFFLINE=false \
     UV_OFFLINE=false
 
 ARG USER
-ARG OSV_SCANNER_VERSION=2.3.8
-ARG TRIVY_VERSION=0.71.0
-ARG TRIVY_SHA256=30a3d22b23f88c233f1658f562fb477cae3b3e8b4761109d515b7698daf85814
-ARG SEMGREP_VERSION=1.165.0
-# cargo-llvm-cov: prebuilt binary (taiki-e) driving `make coverage-rust`.
-# Pinned; llvm-tools-preview (from the toolchain stage) supplies the profdata tooling.
-ARG CARGO_LLVM_COV_VERSION=0.8.7
 
 LABEL org.opencontainers.image.title="apex.base" \
       org.opencontainers.image.description="Base tooling layer for Apex CSF C++ development" \
@@ -493,13 +476,12 @@ USER root
 # ------------------------------------------------------------------------------
 # Dev System Packages
 # ------------------------------------------------------------------------------
-# Editor, Graphviz for the documentation, shell access, manual CAN tooling.
+# Editor, shell access, manual CAN tooling.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
       vim \
-      graphviz \
       ssh openssh-client \
       can-utils
 
@@ -543,22 +525,18 @@ RUN git init -q /tmp/bloaty && \
 # toolchain stage left out: Doxygen, clang-tidy and include-what-you-use.
 RUN sh /opt/toolkeeper/apt.sh
 
-# What docker/toolkeeper.Dockerfile installed for the lint image: the
-# executables, the Python environment, node with its packages, and that
-# image's script for the distribution's checks (clang-format, cppcheck). The
-# dev shell and the CI lint job so run the same files. cargo fmt is the
-# toolchain's Rust, so the lint image's Rust toolchain is not copied.
-COPY --from=format-tools /opt/toolkeeper/bin /opt/toolkeeper/bin
-COPY --from=format-tools /opt/toolkeeper/python /opt/toolkeeper/python
-COPY --from=format-tools /opt/toolkeeper/node /opt/toolkeeper/node
-COPY --from=format-tools /opt/toolkeeper/apt.sh /opt/toolkeeper/apt.sh
+# What docker/toolkeeper.Dockerfile installed for the lint image and, over it,
+# the scanners (trivy, osv-scanner, semgrep): the executables, the Python
+# environment, node with its packages, and the script for the distribution's
+# checks (clang-format, cppcheck). cargo fmt is the toolchain's Rust, so the
+# lint image's Rust toolchain is not copied.
+COPY --from=full-tools /opt/toolkeeper/bin /opt/toolkeeper/bin
+COPY --from=full-tools /opt/toolkeeper/python /opt/toolkeeper/python
+COPY --from=full-tools /opt/toolkeeper/node /opt/toolkeeper/node
+COPY --from=full-tools /opt/toolkeeper/apt.sh /opt/toolkeeper/apt.sh
 RUN sh /opt/toolkeeper/apt.sh
 ENV PATH="${PATH}:/opt/toolkeeper/python/bin:/opt/toolkeeper/node/bin"
 RUN toolkeeper --version && node --version && black --version && cmake-format --version
-
-# Unversioned names for the two clang tools the distribution installs as -21.
-RUN ln -sf /usr/bin/clang-format-21 /usr/local/bin/clang-format && \
-    ln -sf /usr/bin/clang-tidy-21   /usr/local/bin/clang-tidy
 
 # ------------------------------------------------------------------------------
 # ninjatracing - Convert .ninja_log to chrome-tracing JSON
@@ -569,56 +547,16 @@ RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error
     chmod +x /usr/local/bin/ninjatracing
 
 # ------------------------------------------------------------------------------
-# Static Analysis and Security
+# cbmc - Bounded model checker
 # ------------------------------------------------------------------------------
-# A second static-analysis engine, a bounded model checker, and supply-chain /
-# secret / SAST scanners. Each is exposed as a `make` check target (mk/checks.mk)
-# and runs in this container, so local and CI runs are identical.
-#
-#   cppcheck    : independent static analyzer (+ bundled MISRA C++ addon)
-#   cbmc        : bounded model checker -- proves absence of overflow/OOB/assert
-#   trivy       : vulnerability + secret + SBOM (CycloneDX/SPDX) scanner
-#   gitleaks    : secret scanner (copied from the lint image above)
-#   osv-scanner : dependency vulnerability scanner (OSV database)
-#   semgrep     : pattern-based SAST
+# Proves the absence of overflow, out-of-bounds access and failed assertions.
+# The other analyzers and the scanners are toolkeeper.toml's, installed above.
 # (mull mutation testing is deferred: no LLVM-21 release build yet.)
-
-# cbmc from the distro (cppcheck is toolkeeper's, above)
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
       cbmc
-
-# trivy: the release archive itself, checksum-verified. Upstream's install
-# script resolves the tag through a second GitHub endpoint with no retry and
-# is read from that project's main branch; this needs neither.
-RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --waitretry=15 --timeout=30 -O /tmp/trivy.tar.gz \
-      "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" && \
-    echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c - && \
-    tar -C /usr/local/bin --no-same-owner -xzf /tmp/trivy.tar.gz trivy && \
-    chmod +x /usr/local/bin/trivy && \
-    rm /tmp/trivy.tar.gz
-
-# osv-scanner: static binary from GitHub releases
-RUN wget --progress=dot:giga --tries=5 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --waitretry=15 --timeout=30 -O /usr/local/bin/osv-scanner \
-      "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" && \
-    chmod +x /usr/local/bin/osv-scanner
-
-# semgrep: pattern SAST (pip, matching the Python-tools convention above)
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip3 install --no-cache-dir --break-system-packages \
-      semgrep==${SEMGREP_VERSION}
-
-# ------------------------------------------------------------------------------
-# cargo-llvm-cov - Rust coverage driver (`make coverage-rust`)
-# ------------------------------------------------------------------------------
-# chmod only the new binary: the toolchain stage opened /opt/rust tree-wide, and a
-# repeat -R here would copy the whole toolchain into this layer.
-RUN curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors --connect-timeout 30 \
-      "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" \
-      | tar xzf - -C /opt/rust/cargo/bin && \
-    chmod a+rwX /opt/rust/cargo/bin/cargo-llvm-cov
 
 # ------------------------------------------------------------------------------
 # FlameGraph
