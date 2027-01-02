@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 namespace sim::electronics::devices::nonlinear {
 
@@ -402,6 +403,36 @@ struct Junction {
                             (v * v - shape.straightFrom * shape.straightFrom)) /
                            shape.f2,
             (shape.f3 + shape.grading * v / shape.potential) / shape.f2};
+  }
+
+  /// A junction's current and its slope by the junction's voltage.
+  struct Branch {
+    double current = 0.0;     ///< (A).
+    double conductance = 0.0; ///< (S).
+  };
+
+  /**
+   * @brief One junction's current as SPICE's transistors have it.
+   *
+   * `saturation (exp(v / nVt) - 1)` down to `-3 nVt`, and below it
+   * `-saturation (1 + (3 nVt / (e v))^3)`: a current that keeps a slope far
+   * into reverse and tends to the saturation current's negative. The
+   * exponential is continued along its tangent above an exponent of 80
+   * (exponential()).
+   *
+   * @param v Junction voltage (V), positive forward.
+   * @param saturation Saturation current (A).
+   * @param nVt Emission coefficient times the thermal voltage (V).
+   * @note RT-safe.
+   */
+  [[nodiscard]] static Branch branch(double v, double saturation, double nVt) noexcept {
+    if (v >= -3.0 * nVt) {
+      const Exponential E = exponential(v / nVt);
+      return {saturation * (E.value - 1.0), saturation * E.slope / nVt};
+    }
+    double arg = 3.0 * nVt / (v * std::numbers::e);
+    arg = arg * arg * arg;
+    return {-saturation * (1.0 + arg), saturation * 3.0 * arg / v};
   }
 };
 

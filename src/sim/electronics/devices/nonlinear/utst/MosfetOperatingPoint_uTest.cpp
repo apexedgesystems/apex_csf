@@ -27,6 +27,7 @@ using sim::electronics::algorithms::mna::MnaSystemSparse;
 using sim::electronics::algorithms::mna::NetID;
 using sim::electronics::devices::nonlinear::declareMosfetEntries;
 using sim::electronics::devices::nonlinear::declareMosfetGateEntries;
+using sim::electronics::devices::nonlinear::JunctionDepletion;
 using sim::electronics::devices::nonlinear::MosfetEntries;
 using sim::electronics::devices::nonlinear::MosfetFoldedStamp;
 using sim::electronics::devices::nonlinear::MosfetGateEntries;
@@ -447,4 +448,60 @@ TEST(MosfetSpicePhysicsTest, TemperatureIsFiniteAndAboveZero) {
   EXPECT_FALSE(MosfetSpicePhysics::isTemperature(INF));
   EXPECT_FALSE(MosfetSpicePhysics::isTemperature(-INF));
   EXPECT_FALSE(MosfetSpicePhysics::isTemperature(std::numeric_limits<double>::quiet_NaN()));
+}
+
+/**
+ * @test A junction at the temperature its card was measured at has the card's potential
+ *       and capacitance, at the reference temperature and away from it, and the straight
+ *       continuation's three constants are those of the card's FC and grading.
+ */
+TEST(MosfetSpicePhysicsTest, JunctionAtItsNominalTemperatureIsTheCards) {
+  for (const double KELVIN : {300.15, 248.15, 398.15}) {
+    JunctionDepletion shape;
+    shape.grading = 0.4;
+    const double FARADS =
+        MosfetSpicePhysics::junctionAtTemperature(3.0e-12, 0.8, 0.5, KELVIN, KELVIN, shape);
+    EXPECT_NEAR(FARADS, 3.0e-12, 1e-13 * 3.0e-12) << KELVIN;
+    EXPECT_NEAR(shape.potential, 0.8, 1e-13) << KELVIN;
+    EXPECT_NEAR(shape.straightFrom, 0.4, 1e-13) << KELVIN;
+    EXPECT_NEAR(shape.f1, 0.8 * (1.0 - std::pow(0.5, 0.6)) / 0.6, 1e-13) << KELVIN;
+    EXPECT_NEAR(shape.f2, std::pow(0.5, 1.4), 1e-14) << KELVIN;
+    EXPECT_NEAR(shape.f3, 1.0 - 0.5 * 1.4, 1e-15) << KELVIN;
+    EXPECT_EQ(shape.grading, 0.4);
+  }
+}
+
+/**
+ * @test Heating a junction lowers its potential by one to two and a half millivolts a
+ *       kelvin and raises its capacitance, more for a steeper grading; and the law
+ *       undoes itself: the heated junction as a card measured hot, cooled to where it
+ *       came from, is the first card.
+ */
+TEST(MosfetSpicePhysicsTest, JunctionMovesWithTemperatureAndBack) {
+  constexpr double COLD = 300.15;
+  constexpr double HOT = 360.15;
+  double rise = 0.0;
+  for (const double GRADING : {0.33, 0.5}) {
+    JunctionDepletion hot;
+    hot.grading = GRADING;
+    const double FARADS_HOT =
+        MosfetSpicePhysics::junctionAtTemperature(3.0e-12, 0.75, 0.5, HOT, COLD, hot);
+    const double PER_KELVIN = (hot.potential - 0.75) / (HOT - COLD);
+    EXPECT_LT(PER_KELVIN, -1.0e-3);
+    EXPECT_GT(PER_KELVIN, -2.5e-3);
+    EXPECT_GT(FARADS_HOT, 3.0e-12 * 1.02);
+    EXPECT_LT(FARADS_HOT, 3.0e-12 * 1.2);
+    EXPECT_GT(FARADS_HOT - 3.0e-12, rise);
+    rise = FARADS_HOT - 3.0e-12;
+    EXPECT_NEAR(hot.straightFrom, 0.5 * hot.potential, 1e-15);
+    EXPECT_NEAR(hot.f1, hot.potential * (1.0 - std::pow(0.5, 1.0 - GRADING)) / (1.0 - GRADING),
+                1e-14);
+
+    JunctionDepletion back;
+    back.grading = GRADING;
+    const double FARADS_BACK =
+        MosfetSpicePhysics::junctionAtTemperature(FARADS_HOT, hot.potential, 0.5, COLD, HOT, back);
+    EXPECT_NEAR(FARADS_BACK, 3.0e-12, 1e-13 * 3.0e-12);
+    EXPECT_NEAR(back.potential, 0.75, 1e-13);
+  }
 }

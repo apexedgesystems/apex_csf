@@ -474,3 +474,60 @@ TEST(JunctionTest, DepletionCapacitanceContinuesStraight) {
                 1e-13 * STORED.volts);
   }
 }
+
+/**
+ * @test A junction's current as SPICE's transistors have it is the exponential's down to
+ *       three thermal voltages into reverse, with the exponential's slope.
+ */
+TEST(JunctionTest, BranchIsTheExponentialDownToThreeThermalVoltages) {
+  constexpr double SATURATION = 2.0e-14;
+  constexpr double NVT = 1.2 * 0.02586;
+  for (const double V : {0.75, 0.3, 0.0, -0.01, -1.0 * NVT, -2.5 * NVT, -3.0 * NVT}) {
+    const Junction::Branch AT = Junction::branch(V, SATURATION, NVT);
+    EXPECT_DOUBLE_EQ(AT.current, SATURATION * (std::exp(V / NVT) - 1.0)) << V;
+    EXPECT_DOUBLE_EQ(AT.conductance, SATURATION * std::exp(V / NVT) / NVT) << V;
+  }
+  EXPECT_EQ(Junction::branch(0.0, SATURATION, NVT).current, 0.0);
+}
+
+/**
+ * @test Further into reverse the current is a cubic in one over the voltage that meets
+ *       the exponential's value and slope where it takes over, has the slope its own
+ *       values have, and tends to the saturation current's negative.
+ */
+TEST(JunctionTest, BranchFarIntoReverseKeepsASlope) {
+  constexpr double SATURATION = 2.0e-14;
+  constexpr double NVT = 1.2 * 0.02586;
+  const Junction::Branch AT_TURN = Junction::branch(-3.0 * NVT, SATURATION, NVT);
+  const Junction::Branch BELOW = Junction::branch(-3.0 * NVT * (1.0 + 1e-13), SATURATION, NVT);
+  EXPECT_NEAR(BELOW.current, AT_TURN.current, 1e-12 * SATURATION);
+  EXPECT_NEAR(BELOW.conductance, AT_TURN.conductance, 1e-11 * AT_TURN.conductance);
+
+  for (const double V : {-0.1, -0.5, -4.0}) {
+    const Junction::Branch AT = Junction::branch(V, SATURATION, NVT);
+    const double CUBE = std::pow(3.0 * NVT / (std::exp(1.0) * V), 3);
+    EXPECT_NEAR(AT.current, -SATURATION * (1.0 + CUBE), 1e-14 * SATURATION) << V;
+    const double H = 1e-3 * std::abs(V);
+    const double SLOPE = (Junction::branch(V + H, SATURATION, NVT).current -
+                          Junction::branch(V - H, SATURATION, NVT).current) /
+                         (2.0 * H);
+    EXPECT_NEAR(AT.conductance, SLOPE, 1e-4 * AT.conductance) << V;
+    EXPECT_GT(AT.conductance, 0.0) << V;
+    EXPECT_GT(AT.current, -SATURATION) << V;
+  }
+  const Junction::Branch FAR = Junction::branch(-60.0, SATURATION, NVT);
+  EXPECT_NEAR(FAR.current, -SATURATION, 1e-9 * SATURATION);
+  EXPECT_GT(FAR.current, -SATURATION);
+  EXPECT_GT(FAR.conductance, 0.0);
+}
+
+/** @test Above an exponent of 80 the current follows the exponential's tangent there. */
+TEST(JunctionTest, BranchAboveAnExponentOfEightyIsStraight) {
+  constexpr double SATURATION = 2.0e-14;
+  constexpr double NVT = 0.02586;
+  const Junction::Branch AT_EIGHTY = Junction::branch(80.0 * NVT, SATURATION, NVT);
+  const Junction::Branch ABOVE = Junction::branch(95.0 * NVT, SATURATION, NVT);
+  EXPECT_DOUBLE_EQ(ABOVE.conductance, AT_EIGHTY.conductance);
+  EXPECT_NEAR(ABOVE.current, AT_EIGHTY.current + AT_EIGHTY.conductance * 15.0 * NVT,
+              1e-13 * ABOVE.current);
+}
