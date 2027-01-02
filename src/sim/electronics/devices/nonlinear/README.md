@@ -1473,6 +1473,11 @@ from -2.5 to 0.6 V and drain-source voltages from -1 to 6 V. They are the
 median of eight runs of their own: seven lie within 4 % of the median, and
 one, interrupted by a suspend of the machine, reads up to 69 % above it.
 
+The `MosfetLevel3` row with electrical parameters only follows where a
+build places `channel()`: the same source and the same instructions read
+11.9 ns with the function starting 48 bytes into a 64-byte line and 13.1 ns
+with it starting at 0 or at 32.
+
 | Model           | Card or call                     | Time per evaluation | Evaluations per second |
 | --------------- | -------------------------------- | ------------------- | ---------------------- |
 | `MosfetLevel1`  | `current()`                      | 0.77 ns             | 1310 M                 |
