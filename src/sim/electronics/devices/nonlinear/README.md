@@ -19,7 +19,7 @@ suitable for Newton-Raphson stamping.
    - [Diode family](#diode-family) - Shockley, series resistance, SPICE, Schottky, Zener
    - [JFET family](#jfet-family) - Shichman, Level 2
    - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 2, Level 3, BSIM3
-   - [BJT family](#bjt-family) - Ebers-Moll
+   - [BJT family](#bjt-family) - Ebers-Moll, SPICE
 5. [Common Patterns](#5-common-patterns)
 6. [Real-Time Considerations](#6-real-time-considerations)
 7. [CLI Tools](#7-cli-tools)
