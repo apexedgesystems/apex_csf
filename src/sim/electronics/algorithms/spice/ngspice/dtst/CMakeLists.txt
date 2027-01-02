@@ -18,6 +18,7 @@ set(DEV_TEST_SOURCES
     MosfetChargeVerification_dTest.cpp
     DiodeSpiceVerification_dTest.cpp
     BjtSpiceVerification_dTest.cpp
+    JfetSpiceVerification_dTest.cpp
 )
 
 # ------------------------------------------------------------------------------

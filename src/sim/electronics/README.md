@@ -118,12 +118,13 @@ device library.
 
 #### JFET / BJT
 
-| Header             | Fidelity                                                                      | Use when                                                               |
-| ------------------ | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `JfetShichman.hpp` | Shichman-Hodges 3-region                                                      | Precision op-amps, analog switches                                     |
-| `JfetLevel2.hpp`   | Adds gate leakage, subthreshold                                               | High-impedance inputs, bias near pinch-off                             |
-| `BjtEbersMoll.hpp` | Ebers-Moll 4-parameter                                                        | Op-amps and the `BjtCommonEmitter` topology                            |
-| `BjtSpice.hpp`     | SPICE's bipolar transistor from a `.model NPN` or `PNP` card, held to ngspice | Early effect, high injection, resistances, charge storage, temperature |
+| Header             | Fidelity                                                                                    | Use when                                                               |
+| ------------------ | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `JfetShichman.hpp` | Shichman-Hodges 3-region                                                                    | Precision op-amps, analog switches                                     |
+| `JfetLevel2.hpp`   | Adds gate leakage, subthreshold                                                             | High-impedance inputs, bias near pinch-off                             |
+| `JfetSpice.hpp`    | SPICE's junction field-effect transistor from a `.model NJF` or `PJF` card, held to ngspice | Doping tail, resistances, gate junction charges, temperature           |
+| `BjtEbersMoll.hpp` | Ebers-Moll 4-parameter                                                                      | Op-amps and the `BjtCommonEmitter` topology                            |
+| `BjtSpice.hpp`     | SPICE's bipolar transistor from a `.model NPN` or `PNP` card, held to ngspice               | Early effect, high injection, resistances, charge storage, temperature |
 
 ### topologies/
 

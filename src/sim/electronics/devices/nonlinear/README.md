@@ -17,7 +17,7 @@ suitable for Newton-Raphson stamping.
 3. [Design Principles](#3-design-principles)
 4. [Module Reference](#4-module-reference)
    - [Diode family](#diode-family) - Shockley, series resistance, SPICE, Schottky, Zener
-   - [JFET family](#jfet-family) - Shichman, Level 2
+   - [JFET family](#jfet-family) - Shichman, Level 2, SPICE
    - [MOSFET family](#mosfet-family) - Binary switch, Level 1, Level 2, Level 3, BSIM3
    - [BJT family](#bjt-family) - Ebers-Moll, SPICE
 5. [Common Patterns](#5-common-patterns)
@@ -38,6 +38,7 @@ suitable for Newton-Raphson stamping.
 | How do I model a Schottky diode?                          | `SchottkyDiode`                                               |
 | How do I model a Zener regulator?                         | `ZenerDiode`                                                  |
 | How do I model a JFET?                                    | `JfetShichman` (3-region) or `JfetLevel2` (adds gate leakage) |
+| How do I run a SPICE `.model NJF` or `PJF` card?          | `JfetSpice`                                                   |
 | How do I model a digital MOSFET switch?                   | `MosfetBinarySwitch`                                          |
 | How do I model an analog MOSFET?                          | `MosfetLevel1` (Shichman-Hodges)                              |
 | How do I run a SPICE `LEVEL=2` model card?                | `MosfetLevel2`                                                |
@@ -268,18 +269,178 @@ hold to its formulas, and any voltage that takes an exponent above 80.
 
 ### JFET family
 
-**Headers:** `JfetShichman.hpp`, `JfetLevel2.hpp`
+**Headers:** `JfetShichman.hpp`, `JfetLevel2.hpp`, `JfetSpice.hpp`,
+`JfetSpiceModel.hpp`, `JfetSpiceCard.hpp`
 
-| Model          | Captures                                      |
-| -------------- | --------------------------------------------- |
-| `JfetShichman` | Three-region Shichman-Hodges I-V              |
-| `JfetLevel2`   | Adds gate leakage and subthreshold conduction |
+| Model          | Captures                                        |
+| -------------- | ----------------------------------------------- |
+| `JfetShichman` | Three-region Shichman-Hodges I-V                |
+| `JfetLevel2`   | Adds gate leakage and subthreshold conduction   |
+| `JfetSpice`    | SPICE's transistor from a `.model NJF/PJF` card |
+
+`JfetShichman` and `JfetLevel2`:
 
 ```cpp
 [[nodiscard]] static double current(double vgs, double vds, const Params& p) noexcept;
 static void stamp(MnaSystem& mna, NetID drain, NetID gate, NetID source,
                   double vgs, double vds, const Params& p);
 ```
+
+#### JfetSpice
+
+SPICE's junction field-effect transistor from a `.model NJF` or
+`.model PJF` card, at an area and a temperature, held to ngspice's device.
+`JfetSpiceModel` carries the card with SPICE's parameter names, units and
+defaults:
+
+| Parameters                       | What they set                                               |
+| -------------------------------- | ----------------------------------------------------------- |
+| `VTO`, `BETA`, `LAMBDA`, `B`     | The channel: threshold, square law, its slope, doping tail  |
+| `IS`                             | The two gate junctions' current                             |
+| `RD`, `RS`                       | The drain and source resistances                            |
+| `CGS`, `CGD`, `PB`, `FC`         | The two gate junctions' depletion charges                   |
+| `TCV`, `VTOTC`, `BEX`, `BETATCE` | The threshold's and the transconductance's temperature laws |
+| `EG`, `XTI`, `TNOM`              | The junctions' temperature law, and where the card was read |
+
+`pChannel` chooses the type. `VTO` is negative for a device that conducts
+at zero gate voltage, of either type. `VTOTC`, `BETATCE` and `XTI` are
+optional values: `VTOTC` given stands in place of `TCV` (a rise of the
+threshold per kelvin where `TCV` is a fall), `BETATCE` given stands in
+place of `BEX` (`BETA` times 1.01 to the power `BETATCE` times the kelvins
+from `TNOM`), and `XTI` multiplies `IS` by `(T / TNOM)^XTI` only when
+given. `FC` above 0.95 is taken as 0.95.
+
+`JfetSpiceInstance` gives the area (`AREA`, default 1) and the device
+temperature (default 300.15 K). `BETA`, `IS`, `CGS`, `CGD` and the inverses
+of `RD` and `RS` scale with the area.
+
+```cpp
+#include "src/sim/electronics/devices/nonlinear/inc/JfetSpice.hpp"
+
+using namespace sim::electronics::devices::nonlinear;
+
+JfetSpiceModel card;
+card.vto = -1.4;
+card.beta = 1.3e-3;
+card.lambda = 4e-3;
+card.rd = 12.0;
+card.rs = 9.0;
+card.cgs = 4e-12;
+card.cgd = 2e-12;
+
+JfetSpiceDevice device;
+if (!JfetSpice::prepare(card, {.area = 1.0, .temp = 300.15}, device)) {
+  // the card or the instance is refused
+}
+
+// At a Newton iterate, from the nets' voltages (times device.sign):
+const JfetSpiceVoltages V = JfetSpice::limit(vgsProposed, vgdProposed, vgsPrevious, vgdPrevious, device);
+const JfetSpicePoint AT = JfetSpice::evaluate(V.vgs, V.vgd, device);
+JfetSpice::stamp(mna, nets, V.vgs, V.vgd, AT, device);
+
+// In time: the charges and their capacitances at the same voltages.
+const JfetSpiceCharge Q = JfetSpice::charge(V.vgs, V.vgd, device);
+```
+
+| Function     | What it returns                                                                       |
+| ------------ | ------------------------------------------------------------------------------------- |
+| `prepare()`  | Whether the card and instance are a transistor; fills a `JfetSpiceDevice`             |
+| `evaluate()` | The channel current, the two gate junction currents, and `gm`, `gds`, `ggs`, `ggd`    |
+| `charge()`   | The two gate junctions' charges and their capacitances                                |
+| `limit()`    | The two gate junction voltages to evaluate at, and whether either is not the proposal |
+| `stamp()`    | Nothing: stamps the resistances and the linearized currents into a dense system       |
+
+**The voltages.** `vgs` and `vgd` are the gate above the inner source and
+the inner drain, times the device's sign (`device.sign`, +1 for an
+N-channel device and -1 for a P-channel one), so the same equations serve
+both types. The currents are in that sense too; `stamp()` applies the sign.
+
+**The channel.** With `vds = vgs - vgd`, `vgst = vgs - VTO` and
+`bFac = (1 - B) / (PB - VTO)`, the current from the inner drain to the
+inner source is nothing at `vgst <= 0`,
+`BETA (1 + LAMBDA vds) vgst^2 (B + bFac vgst)` while `vgst < vds`, and
+`BETA (1 + LAMBDA vds) vds (vds (bFac vds - B) + vgst (2 B + 3 bFac (vgst - vds)))`
+otherwise, which at `B` = 1 is the plain square law
+`BETA (1 + LAMBDA vds) vds (2 vgst - vds)`. With the drain below the source
+the two ends of the channel change places. `gm` is the current's slope by
+`vgs` at a fixed `vds` and `gds` its slope by `vds` at a fixed `vgs`, either
+way round. `bFac` is of the card's own `PB` and `VTO` at any temperature.
+
+**The gate junctions.** Each carries `IS (exp(v / vt) - 1)` down to -3 vt
+and `-IS (1 + (3 vt / (e v))^3)` below, and `evaluate()` adds `gmin` across
+each, 1e-12 S unless the caller gives another. The drain current of the
+device is the channel's less the gate-drain junction's, and the gate
+current the two junctions' sum.
+
+**The resistances are nets.** With `RD` or `RS` above zero the channel and
+the junctions are on a net of the device's own on that side, and `stamp()`
+puts the resistance between the terminal and that net: the caller allots
+the nets (`JfetSpiceNets`) and reads the junction voltages across them.
+Where a resistance is zero, pass the terminal's net as the inner one.
+
+**The charges.** Each gate junction stores the depletion charge of a
+junction graded at one half, `2 PB C (1 - sqrt(1 - v / PB))`, continued
+along a straight capacitance above `FC` times `PB`. The power is taken as
+a square root, as ngspice takes it. `charge()` returns each charge and its
+capacitance: integrating them over a time step is the caller's.
+
+**Limiting.** `limit()` limits each junction's step as SPICE limits a
+junction's (`Junction::limitStep`) and then as it limits a gate's about the
+threshold (`MosfetLevel1::fetlim`). Its flag is set when either voltage is
+not the proposal, by either rule.
+
+**Temperature.** `VTO`, `BETA`, `IS`, `PB` and the capacitances move from
+`TNOM` to the device temperature as SPICE moves them, and vt with it.
+
+**The card as text.** `spiceTypeWord(card)` and `spiceCardText(card)`
+(`JfetSpiceCard.hpp`) are the type word and the parameter list of a
+`.model` line, naming every parameter that is off its default and each
+optional one that is given, for running the same card in an external
+simulator. `spiceCardText()` builds a string and is not for a real-time
+path.
+
+**Not modelled.** Noise (`KF`, `AF`, `NLEV`, `GDSNOI`). The instance's
+parallel multiplier `M`: an area is that many devices side by side.
+ngspice's second JFET device, which a card chooses with `LEVEL=2`:
+`JfetSpice` is the device of a card without a level or with `LEVEL=1`, and
+`JfetLevel2` above is not the `LEVEL=2` device either.
+
+**Checked against ngspice 42.** `JfetSpiceVerification_dTest.cpp` (in
+`algorithms/spice/ngspice/dtst`) makes seventeen runs over 28 biases of the
+gate and the drain each, cut off, saturated and linear with the drain to
+either side of the source, a gate junction forward, and both far in
+reverse: the default card, a small-signal transistor with every part of
+the model with and without its resistances, the same as a P-channel
+device, `B` at 0, 0.35, 1 and 1.6, -40, 85 and 125 C by `TCV`, `BEX` and
+`EG`, -40 and 85 C by `VTOTC`, `BETATCE` and `XTI`, a `TNOM` of 50 C, `FC`
+at 0.99 and at zero, and an area of three. At each bias the drain, gate and
+gate-drain currents and `gm`, `gds`, `ggs` and `ggd` from an operating
+point, and the two charges from the end of a run in time, are compared at
+the junction voltages ngspice holds the device at. All agree to 1e-9 of the
+value, with 1e-22 (A, S or C) besides. The largest differences measured,
+relative to the value: currents 4.4e-13, conductances 7.5e-13, charges
+4.3e-16. The first two are at a gate a millivolt from the threshold, where
+the last bit of the gate's voltage is that much of what is above it.
+
+Not compared: `limit()`, which ngspice does not report and the unit tests
+hold to the two rules it is made of; the capacitances, which ngspice does
+not report for this device and the unit tests hold to the charges' own
+differences; a gate at the threshold itself, where the transconductance is
+the last bit of the gate's voltage and the two differ by that bit; and any
+voltage that takes an exponent above 80.
+
+**Where it differs from ngspice's device.**
+
+- Above an exponent of 80 (2.07 V across a gate junction at 27 C) an
+  exponential is continued along its tangent, where ngspice evaluates the
+  exponential itself.
+- `prepare()` refuses a card or an instance that ngspice's device takes: a
+  temperature not above zero; `BETA`, `IS`, `PB` or the area not above
+  zero; a negative `LAMBDA`, `B`, `RD`, `RS`, `CGS` or `CGD`; `FC` outside
+  [0, 1); `PB` equal to `VTO`; and a value that is not a number. What
+  ngspice computes from those was not compared.
+- ngspice warns when it holds `FC` to its limit. `prepare()` makes the same
+  choice and reports nothing.
 
 ### MOSFET family
 
@@ -1188,7 +1349,7 @@ the charge's own differences; and any voltage that takes an exponent above 80.
 [[nodiscard]] static double limitVoltage(double vNew, double vOld,
                                          double nVt, double vCrit) noexcept;
 
-// SPICE's junction: what DiodeSpice and BjtSpice share.
+// SPICE's junction: what DiodeSpice, BjtSpice and JfetSpice share.
 [[nodiscard]] static Exponential exponential(double x) noexcept;
 [[nodiscard]] static double limitStep(double vNew, double vOld, double vt,
                                       double vCritical, bool& limited) noexcept;
@@ -1212,7 +1373,8 @@ as SPICE's transistors have them: the exponential down to three thermal
 voltages into reverse and a cubic in one over the voltage below, which
 keeps a slope there. `MosfetSpicePhysics::junctionAtTemperature()`
 (`MosfetOperatingPoint.hpp`) moves a junction's potential and capacitance
-from a card's nominal temperature to a device's, for `BjtSpice`.
+from a card's nominal temperature to a device's, for `BjtSpice` and
+`JfetSpice`.
 
 ---
 
@@ -1264,8 +1426,9 @@ ZenerDiode::stamp(mna, anode, cathode, /*vDiode=*/-5.5, params);
   `DiodeSpice`. `prepare()` runs at most 25 passes of a fixed-point loop for
   a card with a breakdown voltage.
 - `prepare()`, `evaluate()`, `charge()`, `limit()` and `stamp()` of
-  `BjtSpice`, `Junction::exponential()`, `limitStep()`, `depletion()` and
-  `branch()`, and `MosfetSpicePhysics::junctionAtTemperature()`. None loops.
+  `BjtSpice` and of `JfetSpice`, `Junction::exponential()`, `limitStep()`,
+  `depletion()` and `branch()`, and
+  `MosfetSpicePhysics::junctionAtTemperature()`. None loops.
 - `prepare()`, `channel()`, `evaluate()` and `stamp()` of `MosfetLevel2`,
   `MosfetLevel3` and `MosfetBsim3`, and `MosfetBsim3::body()`,
   `channelCharge()` and `stored()`.
@@ -1304,7 +1467,11 @@ above it. The two `BjtSpice` rows are a card with every part of the
 model, at emitter junction voltages from -0.5 to 0.8 V and collector
 junction voltages from -5 to 0.6 V. They are the median of eight runs of
 their own: six lie within 4 % of the median, and the two taken with other
-work on the machine read up to 101 % above it.
+work on the machine read up to 101 % above it. The two `JfetSpice` rows are
+a small-signal card with every part of the model, at gate-source voltages
+from -2.5 to 0.6 V and drain-source voltages from -1 to 6 V. They are the
+median of eight runs of their own: seven lie within 4 % of the median, and
+one, interrupted by a suspend of the machine, reads up to 69 % above it.
 
 | Model           | Card or call                     | Time per evaluation | Evaluations per second |
 | --------------- | -------------------------------- | ------------------- | ---------------------- |
@@ -1325,6 +1492,8 @@ work on the machine read up to 101 % above it.
 | `BjtEbersMoll`  | `collectorCurrent()`             | 8.02 ns             | 125 M                  |
 | `BjtSpice`      | `evaluate()`                     | 23.8 ns             | 42.0 M                 |
 | `BjtSpice`      | `evaluate()` and `charge()`      | 56.7 ns             | 17.7 M                 |
+| `JfetSpice`     | `evaluate()`                     | 7.51 ns             | 133 M                  |
+| `JfetSpice`     | `evaluate()` and `charge()`      | 10.9 ns             | 91.7 M                 |
 
 The cost of `channel()` follows the effects a card turns on. `MosfetBsim3`
 with the bulk at the source's voltage reuses the body state `prepare()`
