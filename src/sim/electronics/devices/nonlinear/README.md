@@ -46,13 +46,14 @@ suitable for Newton-Raphson stamping.
 | How do I capture short-channel effects?                   | `MosfetLevel2`, `MosfetLevel3` or `MosfetBsim3`               |
 | How do I model weak and moderate inversion?               | `MosfetBsim3`                                                 |
 | How do I model a bipolar transistor?                      | `BjtEbersMoll`                                                |
+| How do I run a SPICE `.model NPN` or `PNP` card?          | `BjtSpice`                                                    |
 
 ### Selection by Circuit Type
 
 | Circuit Type           | Model                                 | Why                                              |
 | ---------------------- | ------------------------------------- | ------------------------------------------------ |
 | Intel 4004 CPU         | `MosfetBinarySwitch` / `MosfetLevel1` | Digital logic, 2,242 transistors, speed critical |
-| Bipolar op-amp (LM741) | `BjtEbersMoll`                        | 4-region BJT model                               |
+| Bipolar op-amp (LM741) | `BjtEbersMoll` / `BjtSpice`           | 4-region BJT model; a vendor's card with charge  |
 | CMOS op-amp            | `MosfetLevel1` / `MosfetBsim3`        | Smooth I-V from weak inversion to strong         |
 | Power supply rectifier | `DiodeShockley` / `DiodeSpice`        | Exponential diode characteristic                 |
 | Voltage reference      | `ZenerDiode`                          | Breakdown-region regulation                      |
@@ -975,7 +976,15 @@ which carries the model's own 1e-14 A, may be any value.
 
 ### BJT family
 
-**Header:** `BjtEbersMoll.hpp`
+**Headers:** `BjtEbersMoll.hpp`, `BjtSpice.hpp`, `BjtSpiceModel.hpp`,
+`BjtSpiceCard.hpp`
+
+| Model          | Description                                     | Parameters                       |
+| -------------- | ----------------------------------------------- | -------------------------------- |
+| `BjtEbersMoll` | Ebers-Moll in transport form, no charge         | Is, Bf, Br, Vt                   |
+| `BjtSpice`     | SPICE's transistor from a `.model NPN/PNP` card | Held to ngspice's device (below) |
+
+#### BjtEbersMoll
 
 ```cpp
 [[nodiscard]] static double collectorCurrent(double vbe, double vbc, const Params& p) noexcept;
@@ -993,6 +1002,182 @@ from the Ebers-Moll equations in transport form,
 reverse-active region has a current gain of `Br`. The stamp linearizes
 around the current (vbe, vbc) operating point for Newton-Raphson.
 
+#### BjtSpice
+
+SPICE's bipolar transistor from a `.model NPN` or `.model PNP` card, at an
+area and a temperature. `BjtSpiceModel` carries the card with SPICE's
+parameter names, units and defaults:
+
+| Parameters                                             | What they set                                             |
+| ------------------------------------------------------ | --------------------------------------------------------- |
+| `IS`, `BF`, `NF`, `BR`, `NR`                           | The transport current and the two ideal base currents     |
+| `ISE`, `NE`, `ISC`, `NC`                               | The two leakage currents of the base                      |
+| `VAF`, `VAR`, `IKF`, `IKR`, `NKF`                      | The base charge: Early voltages and knee currents         |
+| `RB`, `IRB`, `RBM`, `RE`, `RC`                         | The three resistances and the base's fall under current   |
+| `CJE`, `VJE`, `MJE`, `CJC`, `VJC`, `MJC`, `XCJC`, `FC` | The two depletion charges and the collector's split       |
+| `TF`, `XTF`, `VTF`, `ITF`, `TR`                        | The diffusion charges and the forward transit time's rise |
+| `XTB`, `EG`, `XTI`, `TNOM`                             | Temperature                                               |
+
+`pnp` chooses the type. `VAF`, `VAR`, `IKF`, `IKR`, `NKF`, `RBM` and `VTF`
+are optional values: an Early voltage, a knee current or a `VTF` that is
+absent or zero is none, `RBM` defaults to `RB` and `NKF` to a half. A
+leakage current above 1e-4 is a multiple of `IS`, the older form of a card.
+`MJE` and `MJC` above 0.999, `FC` above 0.9999 and `NKF` above 1 are taken
+as those limits.
+
+`BjtSpiceInstance` gives the area (`AREA`, default 1) and the device
+temperature (default 300.15 K). `IS`, `ISE`, `ISC`, the knee currents,
+`IRB`, `ITF`, the capacitances and the inverses of the resistances scale
+with the area.
+
+```cpp
+#include "src/sim/electronics/devices/nonlinear/inc/BjtSpice.hpp"
+
+using namespace sim::electronics::devices::nonlinear;
+
+BjtSpiceModel card;
+card.is = 1.4e-14;
+card.bf = 255.0;
+card.vaf = 74.0;
+card.ikf = 0.28;
+card.rb = 10.0;
+card.cje = 2.2e-11;
+
+BjtSpiceDevice device;
+if (!BjtSpice::prepare(card, {.area = 1.0, .temp = 300.15}, device)) {
+  // the card or the instance is refused
+}
+
+// At a Newton iterate, from the nets' voltages (times device.sign):
+const BjtSpiceVoltages V = BjtSpice::limit(vbeProposed, vbcProposed, vbePrevious, vbcPrevious, device);
+const BjtSpicePoint AT = BjtSpice::evaluate(V.vbe, V.vbc, device);
+BjtSpice::stamp(mna, nets, V.vbe, V.vbc, AT, device);
+
+// In time: the charges and their capacitances at the same voltages.
+const BjtSpiceCharge Q = BjtSpice::charge(V.vbe, V.vbc, vbx, AT, device);
+```
+
+| Function     | What it returns                                                                                                              |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `prepare()`  | Whether the card and instance are a transistor; fills a `BjtSpiceDevice`                                                     |
+| `evaluate()` | Collector and base current, `gm`, `go`, `gpi`, `gmu`, the base resistance's conductance, and the base charge with its slopes |
+| `charge()`   | The three charges and their capacitances, and the emitter junction's charge by the collector voltage                         |
+| `limit()`    | The two junction voltages to evaluate at, and whether either is not the proposal                                             |
+| `stamp()`    | Nothing: stamps the resistances and the linearized currents into a dense system                                              |
+
+**The voltages.** `vbe` and `vbc` are the inner base above the inner
+emitter and the inner collector, times the device's sign (`device.sign`, +1
+for an NPN and -1 for a PNP), so the same equations serve both types. The
+currents are into the collector and the base for an NPN and out of them for
+a PNP; `stamp()` applies the sign.
+
+**The currents.** Each junction carries an ideal current
+`IS (exp(v / (N vt)) - 1)` and a leakage current of the same form; below
+-3 `N` vt each is `-IS (1 + (3 N vt / (e v))^3)`, which tends to `-IS`. The
+transport current is the difference of the two ideal currents over the base
+charge `qb = q1 (1 + (1 + 4 q2)^NKF) / 2`, with
+`q1 = 1 / (1 - vbc / VAF - vbe / VAR)` and `q2 = ibe / IKF + ibc / IKR`.
+`ic = (ibe - ibc) / qb - ibc / BR - ibcn` and
+`ib = ibe / BF + iben + ibc / BR + ibcn`. `evaluate()` adds `gmin` across
+each junction, 1e-12 S unless the caller gives another. `qb` has a pole
+where `vbc / VAF + vbe / VAR` reaches one, as SPICE's has.
+
+**The resistances are nets.** With `RC`, `RE` or `RB` above zero the
+junctions are on a net of the device's own on that side, and `stamp()` puts
+the resistance between the terminal and that net: the caller allots the
+nets (`BjtSpiceNets`) and reads the junction voltages across them. Where a
+resistance is zero, pass the terminal's net as the inner one. The base
+resistance is `RBM + (RB - RBM) / qb`, or with `IRB` the form in the base
+current that is `RB` at none, halfway at `IRB` and `RBM` far above;
+`evaluate()` returns its conductance at the point.
+
+**The charges.** On each junction the depletion charge of a graded junction,
+continued along a straight capacitance above `FC` times its potential, and
+the diffusion charge: `TR` times the collector junction's ideal current;
+`TF` times the emitter junction's, over `qb` and times
+`1 + XTF exp(vbc / (1.44 VTF)) (ibe / (ibe + ITF))^2` while that junction is
+forward. The share `1 - XCJC` of the collector junction's depletion charge
+is between the base terminal and the inner collector, at their voltage
+`vbx`. `charge()` returns each charge and its capacitance, and the emitter
+junction's charge by `vbc`: integrating them over a time step is the
+caller's.
+
+**Temperature.** `IS`, `ISE`, `ISC`, `BF`, `BR`, the junction potentials
+and the capacitances move from `TNOM` to the device temperature as SPICE
+moves them, and vt with it.
+
+**The card as text.** `spiceTypeWord(card)` and `spiceCardText(card)`
+(`BjtSpiceCard.hpp`) are the type word and the parameter list of a `.model`
+line, naming every parameter that is off its default, for running the same
+card in an external simulator. `spiceCardText()` builds a string and is not
+for a real-time path.
+
+**Not modelled.** The card has no substrate junction or terminal (`CJS`,
+`VJS`, `MJS`, `ISS`, `NS`, `SUBS`), no separate saturation currents for the
+two junctions (`IBE`, `IBC`), no excess phase (`PTF`), no quasi-saturation
+of the collector (`RCO`, `VO`, `GAMMA`, `QCO`), no polynomial temperature
+coefficients or second sets of temperature laws (`TLEV`, `TLEVC`), and no
+base or collector area apart from the emitter's (`AREAB`, `AREAC`). Noise
+is not modelled.
+
+**Checked against ngspice 42.** `BjtSpiceVerification_dTest.cpp` (in
+`algorithms/spice/ngspice/dtst`) makes sixteen runs of thirteen cards over
+394 biases of the base and the collector, in cut-off, forward active,
+saturated and reverse active: the default card, a switching transistor with
+every part of the model with and without its resistances, the same as a
+PNP, `IRB`, an `NKF` of the card's own, leakage currents as multiples of
+`IS`, the transit time's rise without and with each of `VTF` and `ITF`,
+-40, 85 and 125 C with `EG`, `XTI` and `XTB` of the card's own, a `TNOM` of
+50 C, `MJE`, `MJC` and `FC` above their limits, and an area of four. At
+each bias the two currents, `gm`, `go`, `gpi`, `gmu` and the base
+resistance's conductance from an operating point, and the charges and
+capacitances from the end of a run in time, are compared at the junction
+voltages ngspice holds the device at. All agree to 1e-9 of the value, with
+1e-22 (A, S, C or F) besides. The largest differences measured at an area
+of one, relative to the value: currents 3.4e-15, conductances 1.3e-14,
+charges 1.1e-15, capacitances 1.0e-15.
+
+ngspice reports no voltage for the outer share of the collector junction's
+charge. With a base resistance that voltage is taken from the capacitance
+ngspice reports for the share and held within 0.1 mV of the base
+resistance's drop, so the share's charge is compared at ngspice's own
+capacitance: within 2.7e-9 of 1e-18 C at a bias where the charge is nothing,
+and within 1e-9 of the value elsewhere.
+
+Not compared: `limit()` and the emitter junction's charge by `vbc`, which
+ngspice does not report and the unit tests hold to their formulas and to
+the charge's own differences; and any voltage that takes an exponent above 80.
+
+**Where it differs from ngspice's device.**
+
+- Above an exponent of 80 (2.07 V across a junction of `N` = 1 at 27 C) an
+  exponential is continued along its tangent, where ngspice evaluates the
+  exponential itself.
+- The collector junction's ideal current scales with the area once. ngspice
+  42 scales it by the emitter's area and by the base's, which is the
+  emitter's again unless the instance gives `AREAB`: at an area of four its
+  collector junction carries four times the model's ideal current
+  (`CollectorJunctionAreaIsCountedOnce` measures exactly that factor,
+  reverse active). The two agree at an area of one. Well forward at an area
+  of four the rest agrees: currents within 5.3e-11, conductances 4.8e-12
+  (`gmu`, which is gmin and the collector junction's own slope, within
+  1e-5), charges 4.7e-10, capacitances 2.0e-12.
+- ngspice keeps a conductance `gmin` from the inner collector (for a PNP,
+  by its default, from the inner base) to a substrate node, grounded when
+  the instance names none. The model has no substrate and stamps nothing to
+  ground.
+- `prepare()` refuses a card or an instance that ngspice's device takes: a
+  temperature not above zero; `IS`, `BF`, `BR`, an emission coefficient, a
+  junction potential or the area not above zero; a negative current,
+  resistance, capacitance, transit time, `XTF` or `FC`; a negative `VAF`,
+  `VAR`, `IKF`, `IKR`, `RBM` or `VTF`; an `NKF` not above zero; `RBM` above
+  `RB`; `XCJC` outside [0, 1]; a value that is not a number; and knee
+  currents so near the saturation current that `1 + 4 q2` could reach zero
+  (four times `IS` at temperature, over `IKF` and over `IKR`, summing to
+  one or more). What ngspice computes from those was not compared.
+- ngspice warns when it holds `MJE`, `MJC` or `FC` to its limit.
+  `prepare()` makes the same choices and reports nothing.
+
 ### Junction helpers
 
 **Header:** `Junction.hpp`
@@ -1003,11 +1188,12 @@ around the current (vbe, vbc) operating point for Newton-Raphson.
 [[nodiscard]] static double limitVoltage(double vNew, double vOld,
                                          double nVt, double vCrit) noexcept;
 
-// SPICE's junction, as DiodeSpice uses it.
+// SPICE's junction: what DiodeSpice and BjtSpice share.
 [[nodiscard]] static Exponential exponential(double x) noexcept;
 [[nodiscard]] static double limitStep(double vNew, double vOld, double vt,
                                       double vCritical, bool& limited) noexcept;
 [[nodiscard]] static JunctionStored depletion(double v, const JunctionDepletion& shape) noexcept;
+[[nodiscard]] static Branch branch(double v, double saturation, double nVt) noexcept;
 ```
 
 A Newton-Raphson loop over a circuit with a junction passes each junction
@@ -1021,7 +1207,12 @@ SPICE's limiting of a junction's step, which also holds a step into reverse
 to twice the previous voltage less a volt; it sets its flag where the
 result is not the proposal. `depletion()` is a graded junction's depletion
 charge and capacitance per farad of zero-bias capacitance, straight above
-`FC` times the potential.
+`FC` times the potential. `branch()` is a junction's current and its slope
+as SPICE's transistors have them: the exponential down to three thermal
+voltages into reverse and a cubic in one over the voltage below, which
+keeps a slope there. `MosfetSpicePhysics::junctionAtTemperature()`
+(`MosfetOperatingPoint.hpp`) moves a junction's potential and capacitance
+from a card's nominal temperature to a device's, for `BjtSpice`.
 
 ---
 
@@ -1072,7 +1263,9 @@ ZenerDiode::stamp(mna, anode, cathode, /*vDiode=*/-5.5, params);
 - `prepare()`, `evaluate()`, `charge()`, `limit()` and `stamp()` of
   `DiodeSpice`. `prepare()` runs at most 25 passes of a fixed-point loop for
   a card with a breakdown voltage.
-- `Junction::exponential()`, `limitStep()` and `depletion()`. None loops.
+- `prepare()`, `evaluate()`, `charge()`, `limit()` and `stamp()` of
+  `BjtSpice`, `Junction::exponential()`, `limitStep()`, `depletion()` and
+  `branch()`, and `MosfetSpicePhysics::junctionAtTemperature()`. None loops.
 - `prepare()`, `channel()`, `evaluate()` and `stamp()` of `MosfetLevel2`,
   `MosfetLevel3` and `MosfetBsim3`, and `MosfetBsim3::body()`,
   `channelCharge()` and `stored()`.
@@ -1107,7 +1300,11 @@ up to 20 % above it. The two `DiodeSpice` rows are a card with a breakdown
 voltage and both knee currents, at junction voltages from -1 to 0.8 V.
 They are the median of ten runs of their own: seven lie within 4 % of the
 median, and the three taken with other work on the machine read up to 86 %
-above it.
+above it. The two `BjtSpice` rows are a card with every part of the
+model, at emitter junction voltages from -0.5 to 0.8 V and collector
+junction voltages from -5 to 0.6 V. They are the median of eight runs of
+their own: six lie within 4 % of the median, and the two taken with other
+work on the machine read up to 101 % above it.
 
 | Model           | Card or call                     | Time per evaluation | Evaluations per second |
 | --------------- | -------------------------------- | ------------------- | ---------------------- |
@@ -1126,6 +1323,8 @@ above it.
 | `DiodeSpice`    | `evaluate()`                     | 8.28 ns             | 121 M                  |
 | `DiodeSpice`    | `evaluate()` and `charge()`      | 16.2 ns             | 61.9 M                 |
 | `BjtEbersMoll`  | `collectorCurrent()`             | 8.02 ns             | 125 M                  |
+| `BjtSpice`      | `evaluate()`                     | 23.8 ns             | 42.0 M                 |
+| `BjtSpice`      | `evaluate()` and `charge()`      | 56.7 ns             | 17.7 M                 |
 
 The cost of `channel()` follows the effects a card turns on. `MosfetBsim3`
 with the bulk at the source's voltage reuses the body state `prepare()`

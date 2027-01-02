@@ -14,6 +14,7 @@
 
 #include "src/bench/inc/Perf.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/BjtEbersMoll.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/BjtSpice.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeShockley.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeSpice.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
@@ -29,6 +30,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace ub = vernier::bench;
@@ -37,6 +39,11 @@ using sim::electronics::algorithms::mna::MnaSystemSparse;
 using sim::electronics::algorithms::mna::NetID;
 using sim::electronics::devices::nonlinear::BjtEbersMoll;
 using sim::electronics::devices::nonlinear::BjtEbersMollParams;
+using sim::electronics::devices::nonlinear::BjtSpice;
+using sim::electronics::devices::nonlinear::BjtSpiceCharge;
+using sim::electronics::devices::nonlinear::BjtSpiceDevice;
+using sim::electronics::devices::nonlinear::BjtSpiceModel;
+using sim::electronics::devices::nonlinear::BjtSpicePoint;
 using sim::electronics::devices::nonlinear::declareMosfetEntries;
 using sim::electronics::devices::nonlinear::declareMosfetGateEntries;
 using sim::electronics::devices::nonlinear::DiodeShockley;
@@ -1016,3 +1023,129 @@ PERF_TEST(NonlinearPerf, BjtEbersMollEval_500) {
 }
 
 PERF_MAIN()
+
+/* ----------------------------- BjtSpice ----------------------------- */
+
+namespace {
+
+/// A switching transistor's card with every part of the model present.
+BjtSpiceDevice spiceSwitchingTransistor() {
+  BjtSpiceModel card;
+  card.is = 1.4e-14;
+  card.bf = 255.0;
+  card.nf = 1.02;
+  card.vaf = 74.0;
+  card.ikf = 0.28;
+  card.ise = 1.4e-14;
+  card.ne = 1.31;
+  card.br = 6.1;
+  card.nr = 1.01;
+  card.var = 28.0;
+  card.ikr = 0.012;
+  card.isc = 3.0e-13;
+  card.nc = 1.9;
+  card.rb = 10.0;
+  card.rbm = 2.5;
+  card.re = 0.4;
+  card.rc = 1.0;
+  card.cje = 2.2e-11;
+  card.vje = 0.71;
+  card.mje = 0.38;
+  card.tf = 4.1e-10;
+  card.xtf = 3.0;
+  card.vtf = 1.7;
+  card.itf = 0.6;
+  card.cjc = 7.3e-12;
+  card.vjc = 0.68;
+  card.mjc = 0.34;
+  card.xcjc = 0.6;
+  card.tr = 4.6e-8;
+  BjtSpiceDevice device;
+  if (!BjtSpice::prepare(card, {}, device)) {
+    std::printf("  the benchmark's transistor card is refused\n");
+  }
+  return device;
+}
+
+/// Junction voltage pairs from cut-off through forward active to saturation.
+std::vector<std::pair<double, double>> transistorVolts(std::size_t count) {
+  std::mt19937 gen(42);
+  std::uniform_real_distribution<double> vbeDist(-0.5, 0.8);
+  std::uniform_real_distribution<double> vbcDist(-5.0, 0.6);
+  std::vector<std::pair<double, double>> voltages(count);
+  for (auto& v : voltages) {
+    v = {vbeDist(gen), vbcDist(gen)};
+  }
+  return voltages;
+}
+
+} // namespace
+
+/**
+ * @brief SPICE transistor: the currents and conductances at a pair of junction voltages.
+ */
+PERF_TEST(NonlinearPerf, BjtSpiceEval_1000) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 1000;
+  const BjtSpiceDevice DEVICE = spiceSwitchingTransistor();
+  const std::vector<std::pair<double, double>> VOLTAGES = transistorVolts(COUNT);
+  volatile double sink = 0.0;
+
+  std::printf("\n=== BjtSpice::evaluate() (%zu evaluations) ===\n", COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (const auto& [VBE, VBC] : VOLTAGES) {
+      const BjtSpicePoint AT = BjtSpice::evaluate(VBE, VBC, DEVICE);
+      sum +=
+          AT.collectorCurrent + AT.baseCurrent + AT.gm + AT.go + AT.gpi + AT.gmu + AT.baseSiemens;
+    }
+    sink = sum;
+  };
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+  auto result = perf.throughputLoop(BATCH, "bjt_spice_eval_1000");
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu transistors: %8.0f batches/s  (%.2f ns/transistor)\n", COUNT,
+              result.callsPerSecond, PER_DEVICE);
+}
+
+/**
+ * @brief SPICE transistor: what a step in time evaluates, the currents and the charges.
+ */
+PERF_TEST(NonlinearPerf, BjtSpiceEvalAndCharge_1000) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 1000;
+  const BjtSpiceDevice DEVICE = spiceSwitchingTransistor();
+  const std::vector<std::pair<double, double>> VOLTAGES = transistorVolts(COUNT);
+  volatile double sink = 0.0;
+
+  std::printf("\n=== BjtSpice::evaluate() and charge() (%zu evaluations) ===\n", COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (const auto& [VBE, VBC] : VOLTAGES) {
+      const BjtSpicePoint AT = BjtSpice::evaluate(VBE, VBC, DEVICE);
+      const BjtSpiceCharge STORED = BjtSpice::charge(VBE, VBC, VBC, AT, DEVICE);
+      sum += AT.collectorCurrent + AT.baseCurrent + STORED.be + STORED.beFarads +
+             STORED.beByVbcFarads + STORED.bc + STORED.bcFarads + STORED.bx + STORED.bxFarads;
+    }
+    sink = sum;
+  };
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+  auto result = perf.throughputLoop(BATCH, "bjt_spice_eval_and_charge_1000");
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu transistors: %8.0f batches/s  (%.2f ns/transistor)\n", COUNT,
+              result.callsPerSecond, PER_DEVICE);
+}

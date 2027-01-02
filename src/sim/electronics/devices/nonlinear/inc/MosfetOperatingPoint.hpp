@@ -20,6 +20,7 @@
 
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystem.hpp"
 #include "src/sim/electronics/algorithms/mna/inc/MnaSystemSparse.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/Junction.hpp"
 
 #include <array>
 #include <cmath>
@@ -486,6 +487,49 @@ struct MosfetSpicePhysics {
         -gapAt / (KT + KT) + 1.1150877 / (BOLTZMANN * (REFERENCE_KELVIN + REFERENCE_KELVIN));
     return -2.0 * kelvin * BOLTZMANN_OVER_CHARGE *
            (1.5 * std::log(kelvin / REFERENCE_KELVIN) + CHARGE * ARG);
+  }
+
+  /// Fall of a junction capacitance's reference per kelvin (1/K).
+  static constexpr double JUNCTION_CAPACITANCE_PER_KELVIN = 400e-6;
+
+  /**
+   * @brief One junction's potential and capacitance at a device temperature,
+   *        as SPICE's bipolar and junction field-effect transistors move them.
+   *
+   * From the nominal temperature to the reference one and from there to the
+   * device's.
+   *
+   * @param cj Zero-bias capacitance of the card (F).
+   * @param vj Junction potential of the card (V).
+   * @param fc Fraction of the potential above which the capacitance is straight.
+   * @param t Device temperature (K).
+   * @param tnom Nominal temperature (K).
+   * @param shape Its grading is read; its potential, straightFrom and f1 to f3 are set.
+   * @return The zero-bias capacitance at the device temperature (F).
+   * @note RT-safe.
+   */
+  [[nodiscard]] static double junctionAtTemperature(double cj, double vj, double fc, double t,
+                                                    double tnom,
+                                                    JunctionDepletion& shape) noexcept {
+    const double M = shape.grading;
+    const double FACT1 = tnom / REFERENCE_KELVIN;
+    const double FACT2 = t / REFERENCE_KELVIN;
+    const double PBFACT1 = potentialTerm(tnom, gap(tnom));
+    const double PBFACT = potentialTerm(t, gap(t));
+    const double PBO = (vj - PBFACT1) / FACT1;
+    const double GMA_OLD = (vj - PBO) / PBO;
+    double capacitance =
+        cj / (1.0 + M * (JUNCTION_CAPACITANCE_PER_KELVIN * (tnom - REFERENCE_KELVIN) - GMA_OLD));
+    shape.potential = FACT2 * PBO + PBFACT;
+    const double GMA_NEW = (shape.potential - PBO) / PBO;
+    capacitance *= 1.0 + M * (JUNCTION_CAPACITANCE_PER_KELVIN * (t - REFERENCE_KELVIN) - GMA_NEW);
+
+    const double XFC = std::log(1.0 - fc);
+    shape.straightFrom = fc * shape.potential;
+    shape.f1 = shape.potential * (1.0 - std::exp((1.0 - M) * XFC)) / (1.0 - M);
+    shape.f2 = std::exp((1.0 + M) * XFC);
+    shape.f3 = 1.0 - fc * (1.0 + M);
+    return capacitance;
   }
 };
 
