@@ -40,7 +40,7 @@ dir            = "docker"
 node           = "26.13.0-bookworm-slim"
 packages       = ["make"]
 full_only      = ["osv-scanner", "semgrep", "trivy"]
-toolkeeper_rev = "9f815c71d03c791a20940df75fdc39f61df5e49f"
+toolkeeper_rev = "127792f2ac82d136abd6d340c9911e72b2a3d591"
 
 # --- Formatters and linters (catalogue tools, run on files) --------------
 

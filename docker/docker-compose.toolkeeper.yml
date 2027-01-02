@@ -5,7 +5,7 @@
 name: toolkeeper
 services:
   toolkeeper:
-    image: ${TOOLKEEPER_IMAGE:-apex.lint}:cbb1c91e089be077
+    image: ${TOOLKEEPER_IMAGE:-apex.lint}:5487434050e85ea1
     build:
       context: .
       dockerfile: toolkeeper.Dockerfile
@@ -20,7 +20,7 @@ services:
     entrypoint: ["toolkeeper"]
   toolkeeper-full:
     profiles: ["full"]
-    image: ${TOOLKEEPER_IMAGE:-apex.lint}:cbb1c91e089be077-full
+    image: ${TOOLKEEPER_IMAGE:-apex.lint}:5487434050e85ea1-full
     build:
       context: .
       dockerfile: toolkeeper.Dockerfile

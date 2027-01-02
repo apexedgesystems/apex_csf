@@ -3,7 +3,7 @@
 # pass --build-arg TOOLKEEPER=<an image holding /toolkeeper>.
 ARG TOOLKEEPER=toolkeeper-source
 FROM rust:1.89-slim-bullseye@sha256:a7a758a6c8493b507a3d75fa4dc3f41e2902f8f2eeb124ae5527df3d625539e6 AS toolkeeper-source
-RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '9f815c71d03c791a20940df75fdc39f61df5e49f' toolkeeper \
+RUN cargo install --locked --root /usr/local --git 'https://github.com/apexedgesystems/toolkeeper' --rev '127792f2ac82d136abd6d340c9911e72b2a3d591' toolkeeper \
  && mv /usr/local/bin/toolkeeper /toolkeeper
 FROM ${TOOLKEEPER} AS toolkeeper
 FROM rust:1.98.0-slim@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS rust
