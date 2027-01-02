@@ -12,6 +12,8 @@ set(UNIT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/DiodeSpiceCard_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/JfetLevel2_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/JfetShichman_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/JfetSpice_uTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/JfetSpiceCard_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Junction_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetBinarySwitch_uTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/MosfetLevel1_uTest.cpp"

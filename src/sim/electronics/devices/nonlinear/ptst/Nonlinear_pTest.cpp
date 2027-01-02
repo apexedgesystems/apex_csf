@@ -17,6 +17,7 @@
 #include "src/sim/electronics/devices/nonlinear/inc/BjtSpice.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeShockley.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/DiodeSpice.hpp"
+#include "src/sim/electronics/devices/nonlinear/inc/JfetSpice.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetBsim3Charge.hpp"
 #include "src/sim/electronics/devices/nonlinear/inc/MosfetCharge.hpp"
@@ -53,6 +54,11 @@ using sim::electronics::devices::nonlinear::DiodeSpiceCharge;
 using sim::electronics::devices::nonlinear::DiodeSpiceDevice;
 using sim::electronics::devices::nonlinear::DiodeSpiceModel;
 using sim::electronics::devices::nonlinear::DiodeSpicePoint;
+using sim::electronics::devices::nonlinear::JfetSpice;
+using sim::electronics::devices::nonlinear::JfetSpiceCharge;
+using sim::electronics::devices::nonlinear::JfetSpiceDevice;
+using sim::electronics::devices::nonlinear::JfetSpiceModel;
+using sim::electronics::devices::nonlinear::JfetSpicePoint;
 using sim::electronics::devices::nonlinear::MosfetBsim3;
 using sim::electronics::devices::nonlinear::MosfetBsim3ChargeStep;
 using sim::electronics::devices::nonlinear::MosfetBsim3Device;
@@ -1022,8 +1028,6 @@ PERF_TEST(NonlinearPerf, BjtEbersMollEval_500) {
               PER_DEVICE);
 }
 
-PERF_MAIN()
-
 /* ----------------------------- BjtSpice ----------------------------- */
 
 namespace {
@@ -1149,3 +1153,116 @@ PERF_TEST(NonlinearPerf, BjtSpiceEvalAndCharge_1000) {
   std::printf("  %zu transistors: %8.0f batches/s  (%.2f ns/transistor)\n", COUNT,
               result.callsPerSecond, PER_DEVICE);
 }
+
+/* ----------------------------- JfetSpice ----------------------------- */
+
+namespace {
+
+/// A small-signal transistor's card with every part of the model present.
+JfetSpiceDevice spiceSmallSignalJfet() {
+  JfetSpiceModel card;
+  card.vto = -1.4;
+  card.beta = 1.3e-3;
+  card.lambda = 4.0e-3;
+  card.b = 0.8;
+  card.rd = 12.0;
+  card.rs = 9.0;
+  card.is = 3.0e-14;
+  card.cgs = 4.0e-12;
+  card.cgd = 2.0e-12;
+  card.pb = 0.8;
+  JfetSpiceDevice device;
+  if (!JfetSpice::prepare(card, {}, device)) {
+    std::printf("  the benchmark's transistor card is refused\n");
+  }
+  return device;
+}
+
+/// Gate junction voltage pairs: cut off, saturated and linear, the drain to either side
+/// of the source, and a gate junction forward now and then.
+std::vector<std::pair<double, double>> jfetVolts(std::size_t count) {
+  std::mt19937 gen(42);
+  std::uniform_real_distribution<double> vgsDist(-2.5, 0.6);
+  std::uniform_real_distribution<double> vdsDist(-1.0, 6.0);
+  std::vector<std::pair<double, double>> voltages(count);
+  for (auto& v : voltages) {
+    const double VGS = vgsDist(gen);
+    v = {VGS, VGS - vdsDist(gen)};
+  }
+  return voltages;
+}
+
+} // namespace
+
+/**
+ * @brief SPICE junction field-effect transistor: the currents and conductances at a pair
+ *        of gate junction voltages.
+ */
+PERF_TEST(NonlinearPerf, JfetSpiceEval_1000) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 1000;
+  const JfetSpiceDevice DEVICE = spiceSmallSignalJfet();
+  const std::vector<std::pair<double, double>> VOLTAGES = jfetVolts(COUNT);
+  volatile double sink = 0.0;
+
+  std::printf("\n=== JfetSpice::evaluate() (%zu evaluations) ===\n", COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (const auto& [VGS, VGD] : VOLTAGES) {
+      const JfetSpicePoint AT = JfetSpice::evaluate(VGS, VGD, DEVICE);
+      sum += AT.channelCurrent + AT.gateSourceCurrent + AT.gateDrainCurrent + AT.gm + AT.gds +
+             AT.ggs + AT.ggd;
+    }
+    sink = sum;
+  };
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+  auto result = perf.throughputLoop(BATCH, "jfet_spice_eval_1000");
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu transistors: %8.0f batches/s  (%.2f ns/transistor)\n", COUNT,
+              result.callsPerSecond, PER_DEVICE);
+}
+
+/**
+ * @brief SPICE junction field-effect transistor: what a step in time evaluates, the
+ *        currents and the charges.
+ */
+PERF_TEST(NonlinearPerf, JfetSpiceEvalAndCharge_1000) {
+  UB_PERF_GUARD(perf);
+
+  const std::size_t COUNT = 1000;
+  const JfetSpiceDevice DEVICE = spiceSmallSignalJfet();
+  const std::vector<std::pair<double, double>> VOLTAGES = jfetVolts(COUNT);
+  volatile double sink = 0.0;
+
+  std::printf("\n=== JfetSpice::evaluate() and charge() (%zu evaluations) ===\n", COUNT);
+
+  const auto BATCH = [&] {
+    double sum = 0.0;
+    for (const auto& [VGS, VGD] : VOLTAGES) {
+      const JfetSpicePoint AT = JfetSpice::evaluate(VGS, VGD, DEVICE);
+      const JfetSpiceCharge STORED = JfetSpice::charge(VGS, VGD, DEVICE);
+      sum += AT.channelCurrent + AT.gateSourceCurrent + AT.gateDrainCurrent + STORED.gs +
+             STORED.gsFarads + STORED.gd + STORED.gdFarads;
+    }
+    sink = sum;
+  };
+  perf.warmup([&] {
+    for (int i = 0; i < perf.cycles(); ++i) {
+      BATCH();
+    }
+  });
+  auto result = perf.throughputLoop(BATCH, "jfet_spice_eval_and_charge_1000");
+
+  const double PER_DEVICE = 1.0e9 / (result.callsPerSecond * static_cast<double>(COUNT));
+  std::printf("  %zu transistors: %8.0f batches/s  (%.2f ns/transistor)\n", COUNT,
+              result.callsPerSecond, PER_DEVICE);
+}
+
+PERF_MAIN()
